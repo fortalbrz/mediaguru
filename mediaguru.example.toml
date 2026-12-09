@@ -1,0 +1,20 @@
+# Copy to ./mediaguru.toml or ~/.mediaguru/config.toml. NO secrets here: they are environment variables.
+data_dir = "~/.mediaguru"          # tokens.json, queue.json, history.jsonl
+platforms = ["x", "linkedin"]      # default targets of `mediaguru post`
+
+[server]
+host = "127.0.0.1"
+port = 8083
+public_url = "http://127.0.0.1:8083"   # redirect URIs become <public_url>/x/auth and <public_url>/linkedin/auth
+# media_dir = "~/media"                # MCP image_path must live inside this directory (unset: no confinement)
+
+[http]
+timeout = 30
+max_retries = 2
+
+[x]
+scopes = ["tweet.read", "tweet.write", "users.read", "media", "offline.access"]
+
+[linkedin]
+version = "202611"                 # Linkedin-Version header (YYYYMM)
+scopes = ["openid", "profile", "w_member_social"]

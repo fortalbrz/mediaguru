@@ -1,5 +1,8 @@
 # Media Guru
 
+
+![media guru](docs/img/logo.jpg)
+
 Publish to **X** and **LinkedIn** from one small Python package: text, Markdown-style formatting, images and video,
 sent to both platforms **concurrently**. Use it as a library, a CLI, a local REST API or an MCP server for AI agents.
 
@@ -25,9 +28,16 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 
 ## Contents
 
-[Install](#install) · [Set up the platforms](#set-up-the-platforms) · [Configuration](#configuration) ·
-[Authorize](#authorize) · [SDK](#sdk) · [CLI](#cli) · [REST API](#rest-api) · [MCP server](#mcp-server) ·
-[Testing](#testing) · [Project docs](#project-docs)
+- [Install](#install) 
+- [Set up the platforms](#set-up-the-platforms)
+- [Configuration](#configuration)
+- [Authorize](#authorize)
+- [SDK](#sdk)
+- [CLI](#cli)
+- [REST API](#rest-api)
+- [MCP server](#mcp-server)
+- [Testing](#testing)
+- [Project docs](#project-docs)
 
 ## Install
 
@@ -278,6 +288,19 @@ tests need `MEDIAGURU_LIVE_AUTH=1`. They **publish publicly and X bills per post
 | [docs/api-reference.md](docs/api-reference.md) | verified X / LinkedIn API facts |
 | [docs/llms.md](docs/llms.md), [AGENTS.md](AGENTS.md) | map and rules for AI agents |
 
+
+## Author
+
+**[Jorge Albuquerque](mailto:quantamentalguy@gmail.com)**, Ph.D. [ [LinkedIn](https://www.linkedin.com/in/jorgealbuquerque) ] [ [X](https://x.com/quantamentalguy) ]
+
+ - GitHub: [fortalbrz/mediaguru](https://github.com/fortalbrz/mediaguru)
+- Companion project: [fortalbrz/pyllmrouter](https://github.com/fortalbrz/pyllmrouter) (the LLM layer, reusable in other projects)
+
+Also, check out the [ollama2cpp](https://github.com/fortalbrz/ollama2cpp) project for a simple and optimized migration from the local LLM server [ollama](https://ollama.com/) to [llama-cpp](https://llama-cpp.com/) (increase your local token generation rate by tunning algorithm).
+
+
 ## License
 
 [MIT](LICENSE)
+
+The companion project [pyllmrouter](https://github.com/fortalbrz/pyllmrouter) is MIT-licensed too.

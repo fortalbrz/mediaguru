@@ -43,6 +43,7 @@ exposed four ways: the Python SDK, a CLI, an optional REST API and an optional M
 | `client.py` | `MediaGuru`: validate → token refresh → concurrent publish → history; OAuth begin/complete. |
 | `oauth.py` | PKCE/state helpers and the one-shot loopback callback server used by `mediaguru auth`. |
 | `markup.py` | Markdown-ish → platform text (Unicode bold/italic, LinkedIn reserved-character escaping), `split_thread()`. |
+| `drafting.py` | LLM drafting: `DraftSession` (one chat), prompts with the always-on limits, marker parser, one shorten-retry, `Draft`. `pyllmrouter` imported lazily (extra `llm`). |
 | `scheduler.py` | JSON-file queue of future posts; `due()`, `run_once()`, `run_forever()`. |
 | `cli.py` / `__main__.py` | Typer app (`mediaguru`). |
 | `server/` | `routes.py` (shared auth + publish handlers), `api.py` (FastAPI), `mcp.py` (FastMCP), `serve.py` (waitress + a2wsgi). |
@@ -86,6 +87,15 @@ Media: X uses v2 `initialize → append (≤4 MB chunks) → finalize → poll S
 `initializeUpload → PUT (single, or multipart for video) → finalize/poll`. Details and field names live in
 [api-reference.md](api-reference.md) (verified against the official docs; read it before touching a platform).
 
+### Drafting (`mediaguru chat`, `POST /draft`, `draft_post`)
+
+`DraftSession.adraft(instruction)`: one LLM call returns every (language x platform) post delimited by
+`===LINKEDIN:pt-BR===` markers; `parse_reply` splits it, each text is validated with the platform's own `validate`
+(so the X tier limit is the same one publishing uses), over-limit posts get one shorten request, the rest is flagged.
+Drafting never publishes: the CLI publishes only on `/post` (one `MediaGuru.post` per post), REST/MCP only return drafts.
+Localization: the primary language (first of `languages`) is written first, the others are written natively for the
+target culture, not translated literally.
+
 ### Scheduling
 
 `scheduler.py` stores `{id, at, text, media paths, platforms}` in `<data_dir>/queue.json`. `mediaguru schedule run`
@@ -104,9 +114,9 @@ Escape exactly once, at the end of formatting (`format_text` does).
 
 * **REST API** (`pip install mediaguru[api]`): `GET /x/auth`, `GET /linkedin/auth`, `GET /status`,
   `POST /publish` (multipart: `text`, `platforms`, `image`/`video`, `alt`, `dry_run`), `DELETE /{platform}/posts/{id}`,
-  `GET /history`, `GET /health`.
+  `POST /draft` (JSON, LLM drafts, publishes nothing), `GET /history`, `GET /health`.
 * **MCP** (`pip install mediaguru[mcp]`): streamable-HTTP at `/mcp` (stateless, JSON responses) with tools
-  `publish_post`, `delete_post`, `status`, `history`, `preview_post`, plus the same `/x/auth` and `/linkedin/auth`
+  `publish_post`, `delete_post`, `status`, `history`, `preview_post`, `draft_post`, plus the same `/x/auth` and `/linkedin/auth`
   custom routes.
 * **waitress** is WSGI and both frameworks are ASGI. `server/serve.py` bridges with `a2wsgi.ASGIMiddleware` running the
   app on one dedicated event-loop thread **and enters the ASGI lifespan on that loop first** (FastMCP's session
@@ -125,7 +135,7 @@ Escape exactly once, at the end of formatting (`format_text` does).
 ## 5. Configuration
 
 `mediaguru.toml` (see [mediaguru.example.toml](../mediaguru.example.toml)): `data_dir`, `platforms`,
-`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`.
+`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/linkedin_prompt/x_prompt/x_tier/image`.
 Environment: the four client variables, optional `MEDIAGURU_CONFIG`, `MEDIAGURU_HOME`, `MEDIAGURU_API_KEY`,
 and `*_ACCESS_TOKEN` / `*_REFRESH_TOKEN` seeds for CI. A 401 with a refresh token available triggers one refresh and one retry (`MediaGuru._authed`). See `.env.example`.
 

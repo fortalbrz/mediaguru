@@ -791,7 +791,7 @@ wheels = [
 
 [[package]]
 name = "mediaguru"
-version = "0.1.1"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -804,6 +804,7 @@ all = [
     { name = "a2wsgi" },
     { name = "fastapi" },
     { name = "fastmcp" },
+    { name = "pyllmrouter" },
     { name = "python-multipart" },
     { name = "waitress" },
 ]
@@ -812,6 +813,9 @@ api = [
     { name = "fastapi" },
     { name = "python-multipart" },
     { name = "waitress" },
+]
+llm = [
+    { name = "pyllmrouter" },
 ]
 mcp = [
     { name = "a2wsgi" },
@@ -836,14 +840,15 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115" },
     { name = "fastmcp", marker = "extra == 'mcp'", specifier = ">=2.0" },
     { name = "httpx", specifier = ">=0.28" },
-    { name = "mediaguru", extras = ["api", "mcp"], marker = "extra == 'all'" },
+    { name = "mediaguru", extras = ["api", "mcp", "llm"], marker = "extra == 'all'" },
+    { name = "pyllmrouter", marker = "extra == 'llm'", specifier = ">=0.4.2" },
     { name = "python-multipart", marker = "extra == 'api'", specifier = ">=0.0.9" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "typer", specifier = ">=0.29.2" },
     { name = "waitress", marker = "extra == 'api'", specifier = ">=3.0" },
     { name = "waitress", marker = "extra == 'mcp'", specifier = ">=3.0" },
 ]
-provides-extras = ["api", "mcp", "all"]
+provides-extras = ["api", "mcp", "llm", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1111,6 +1116,18 @@ wheels = [
 [package.optional-dependencies]
 crypto = [
     { name = "cryptography" },
+]
+
+[[package]]
+name = "pyllmrouter"
+version = "0.4.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/36/b2/3659f6b5b925169f07848e5090e1e1077e2e534805de864664151285a729/pyllmrouter-0.4.2.tar.gz", hash = "sha256:6c5fbc00218c1cb945f7544619eed92a6a8d6392965cd60f21cb8ba85107fcf7", size = 3477172, upload-time = "2026-11-30T08:16:03.219Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bb/66/e3d87f6f497f3cfb0b955a5a7a920117442e0d15f6546cd01af809739cdb/pyllmrouter-0.4.2-py3-none-any.whl", hash = "sha256:523e418c17215e8bc944f883df017a8ee6b25d8b0a193e4ab3bdf0b56255741a", size = 70241, upload-time = "2026-11-30T08:16:01.072Z" },
 ]
 
 [[package]]

@@ -14,8 +14,10 @@ from mediaguru.errors import MediaGuruError
 
 def main() -> None:
     """Configure logging and run the CLI; library errors become one red line (exit 2)."""
-    for stream in (sys.stdout, sys.stderr):  # styled Unicode text must not crash legacy (cp1252) consoles
-        if hasattr(stream, "reconfigure"):
+    # Redirected streams must not crash on legacy (cp1252) encodings. A real Windows console is left alone:
+    # Python writes it as UTF-16, whereas forcing UTF-8 bytes there is decoded via the OEM code page (mojibake).
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and not stream.isatty():
             stream.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     try:

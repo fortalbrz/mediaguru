@@ -1,7 +1,8 @@
 """REST API (FastAPI). Install with ``pip install "mediaguru[api]"``; serve with ``mediaguru serve``.
 
-Endpoints: ``GET /{platform}/auth``, ``GET /status``, ``POST /publish`` (multipart), ``DELETE /{platform}/posts/{id}``,
-``GET /history``, ``GET /health``. Every route except the OAuth redirect and ``/health`` requires
+Endpoints: ``GET /{platform}/auth``, ``GET /status``, ``POST /publish`` (multipart), ``POST /draft`` (JSON: LLM-drafted
+posts, publishes nothing), ``DELETE /{platform}/posts/{id}``, ``GET /history``, ``GET /health``. Every route except
+the OAuth redirect and ``/health`` requires
 ``Authorization: Bearer $MEDIAGURU_API_KEY`` when that variable is set (mandatory off loopback, see ``serve``);
 starting an OAuth flow also accepts ``?key=`` (browsers cannot set headers). Requests with a foreign ``Host`` or
 ``Origin`` are refused (403).
@@ -147,6 +148,17 @@ def _add_routes(app: FastAPI, mg: MediaGuru, settings: Settings) -> None:
                 )
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
+
+    @app.post("/draft")
+    async def draft(request: Request) -> dict[str, object]:
+        """Draft posts with the LLM (JSON ``{"instruction": "..."}``); nothing is published."""
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise ValidationError("body must be JSON") from exc
+        if not isinstance(body, dict):
+            raise ValidationError("body must be a JSON object")
+        return await routes.draft(mg, body.get("instruction"))
 
 
 TRUE = frozenset({"1", "true", "yes", "on"})

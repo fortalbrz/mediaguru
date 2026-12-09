@@ -34,6 +34,7 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 - [Authorize](#authorize)
 - [SDK](#sdk)
 - [CLI](#cli)
+- [Draft posts with an LLM](#draft-posts-with-an-llm)
 - [REST API](#rest-api)
 - [MCP server](#mcp-server)
 - [Testing](#testing)
@@ -45,6 +46,7 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 pip install mediaguru            # SDK + CLI
 pip install "mediaguru[api]"     # + REST API  (fastapi, waitress)
 pip install "mediaguru[mcp]"     # + MCP server (fastmcp, waitress)
+pip install "mediaguru[llm]"     # + LLM drafting: `mediaguru chat`, POST /draft (pyllmrouter)
 pip install "mediaguru[all]"
 ```
 
@@ -128,6 +130,9 @@ port = 8083
 # media_dir = "~/media"                # optional: MCP image_path must be inside this directory
 [linkedin]
 version = "202611"
+[llm]                                  # LLM drafting, see "Draft posts with an LLM"
+languages = ["pt-BR", "en-US"]
+x_tier = "free"                        # or "premium"
 ```
 
 Environment variables:
@@ -205,6 +210,7 @@ mediaguru auth <x|linkedin> [--no-browser]
 mediaguru post TEXT [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
                     [--file PATH] [--markdown|--plain] [--dry-run]
 mediaguru thread TEXT            # split a long text into an X thread
+mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X posts and publishes them on request
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
 mediaguru status                 # authorization state and account per platform
 mediaguru delete <x|linkedin> POST_ID
@@ -224,6 +230,42 @@ Exit codes: `0` success · `1` at least one platform failed · `2` bad arguments
 dies mid-publish the job stays `running` and is **never re-posted automatically** (check `schedule list` and the
 history, then re-queue by hand if it did not go out).
 
+## Draft posts with an LLM
+
+Needs `pip install "mediaguru[llm]"` ([pyllmrouter](https://pypi.org/project/pyllmrouter/): it uses whichever LLM you
+have, such as a Claude/Gemini/Codex login, an API key, Ollama or llama.cpp).
+
+```text
+$ mediaguru chat
+you > create a post about market risk management
+[one panel per post: platform | language | length/limit]
+you > make the X ones shorter and funnier
+you > /post            # asks "Publish 4 posts (2 LinkedIn, 2 X)? [y/N]"
+```
+
+The LLM writes a professional LinkedIn post and an informal X post, both with plenty of emoji. Chat commands:
+`/post [x|linkedin] [lang ...]` publishes (all drafts, or only those matching the filters, e.g. `/post x pt-BR`) after
+a confirmation (`--yes` skips it), `/dry` only validates, `/help`, `/quit`. Every post is published by itself to its
+own platform, a failure never stops the others, and **nothing is ever published without `/post`**.
+
+Settings in the `[llm]` section of `mediaguru.toml`:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `languages` | e.g. `["pt-BR", "en-US"]`. The first is the primary language; the post is localized (not translated word for word) for every other one, as a native of that country would write it. Each language yields its own post on each platform | `[]`: one post per platform, in the language you write in |
+| `linkedin_prompt` | style instructions for LinkedIn | built-in professional prompt |
+| `x_prompt` | style instructions for X | built-in informal prompt |
+| `x_tier` | `"free"` (280 characters) or `"premium"` (25000) | `"free"` |
+| `image` | create a post image (stored for a future version, not used yet) | `false` |
+| `provider`, `model` | `pyllmrouter` provider and model | auto-detect |
+
+The limits are always enforced: LinkedIn 3000 characters, X by tier (emoji count as 2 on X). They are appended to the
+prompt by code, so a custom prompt cannot remove them. A post that is too long is sent back to the LLM once to be
+shortened; if it is still too long it is flagged and cannot be published (text is never cut).
+With two languages you get four posts, so one account receives several posts in a row.
+
+The same drafting is available as `POST /draft` (REST) and `draft_post` (MCP); they only return the drafts.
+
 ## REST API
 
 ```bash
@@ -234,6 +276,7 @@ mediaguru serve api            # http://127.0.0.1:8083   (no OpenAPI/Swagger pag
 |---|---|
 | `GET /x/auth`, `GET /linkedin/auth` | start OAuth (no `code`) / finish it (OAuth redirect URI) |
 | `POST /publish` | multipart: `text`, `platforms=x,linkedin`, `alt`, `visibility`, `dry_run`, `markdown` (default true), `image`, `video` |
+| `POST /draft` | JSON `{"instruction": "create a post about market risk management"}`: LLM drafts per platform and language, nothing is published (needs `mediaguru[llm]`) |
 | `GET /status`, `GET /history`, `GET /health` | |
 | `DELETE /{platform}/posts/{id}` | |
 
@@ -260,7 +303,7 @@ Server protections (API and MCP):
 mediaguru serve mcp            # streamable HTTP at http://127.0.0.1:8083/mcp
 ```
 
-Tools: `publish_post`, `delete_post`, `status`, `history`, `preview_post`. `publish_post` converts Markdown by
+Tools: `publish_post`, `delete_post`, `status`, `history`, `preview_post`, `draft_post` (LLM drafts, publishes nothing). `publish_post` converts Markdown by
 default (`markdown=true`). Its `image_path` may be confined to a directory with `[server] media_dir` in the config
 (unset: no confinement). The same API key and Host/Origin rules as the REST API apply. The OAuth pages
 (`/x/auth`, `/linkedin/auth`) are served on the same port. Stateless HTTP with JSON responses (no SSE) because

@@ -44,6 +44,8 @@ positional parameters (use keyword-only `*`).
 | Unit | `tests/` | default `uv run pytest` | offline; inject `httpx.MockTransport`; `tmp_path` for the data dir; coverage ≥ 90 % |
 | Live | `tests/live/`, `@pytest.mark.live` | `uv run pytest -m live --no-cov -s tests/live` | real accounts, opt-in |
 
+LLM drafting tests inject a fake chat (`DraftSession(settings, chat_factory=...)` or monkeypatch `mediaguru.drafting.default_chat`); no test calls a real LLM.
+
 TDD: failing test first; every bug fix gets a regression test. Run a single module with `--no-cov` while iterating
 (the 90 % gate only makes sense on the full suite).
 
@@ -60,6 +62,14 @@ uv run pytest -m live --no-cov -s tests/live                 # everything that i
 uv run pytest -m live --no-cov -s tests/live -k linkedin     # one platform
 MEDIAGURU_LIVE_AUTH=1 uv run pytest -m live --no-cov -s tests/live/test_live_auth.py   # opens the browser
 MEDIAGURU_LIVE_VIDEO=/path/to/small.mp4 uv run pytest -m live --no-cov -s tests/live   # also run video tests
+```
+
+LLM drafting has its own live file, `tests/live/test_live_llm.py`: it only calls the LLM that `pyllmrouter` finds
+(or `[llm] provider`/`LLMROUTER_PROVIDER`), publishes nothing, needs no X/LinkedIn credentials and skips without
+`mediaguru[llm]` or a usable provider. It spends a few short completions per run.
+
+```bash
+uv run pytest -m live --no-cov -s tests/live/test_live_llm.py
 ```
 
 Video live tests are opt-in: without `MEDIAGURU_LIVE_VIDEO=<path to a small .mp4>` they skip (a valid MP4 cannot be

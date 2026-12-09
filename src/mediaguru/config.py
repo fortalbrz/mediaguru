@@ -15,6 +15,7 @@ Lookup order for the file: explicit ``path`` argument, ``$MEDIAGURU_CONFIG``, ``
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -29,6 +30,9 @@ DEFAULT_DATA_DIR = "~/.mediaguru"
 DEFAULT_X_SCOPES = ("tweet.read", "tweet.write", "users.read", "media", "offline.access")
 DEFAULT_LINKEDIN_SCOPES = ("openid", "profile", "w_member_social")
 DEFAULT_LINKEDIN_VERSION = "202611"  # YYYYMM; LinkedIn sunsets versions after ~12 months.
+LINKEDIN_LIMIT = 3000  # characters of a LinkedIn post (always enforced, also when drafting)
+X_LIMITS = {"free": 280, "premium": 25000}  # weighted characters per X account tier (premium: see api-reference.md)
+_LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")  # BCP-47 subset: "pt", "pt-BR"
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +60,14 @@ class Settings:
         linkedin_scopes: OAuth scopes requested for LinkedIn.
         linkedin_version: Value of the ``Linkedin-Version`` header (YYYYMM).
         max_retries: Retries for transient failures (429/5xx/network).
+        languages: Post languages (``[llm] languages``); the first is the primary one, the others are localized
+            from it. Empty: one post per platform in the language of the instruction.
+        llm_provider: ``pyllmrouter`` provider (None: auto-detect).
+        llm_model: Model of that provider (None: its default).
+        linkedin_prompt: Style prompt for LinkedIn drafts (None: built-in default).
+        x_prompt: Style prompt for X drafts (None: built-in default).
+        x_tier: ``"free"`` (280) or ``"premium"`` (25000) X characters.
+        create_image: Reserved: whether drafting should also create an image (not used yet).
         env: Environment used for secrets and token overrides (injectable in tests).
     """
 
@@ -70,7 +82,19 @@ class Settings:
     linkedin_version: str = DEFAULT_LINKEDIN_VERSION
     max_retries: int = 2
     media_dir: Path | None = None
+    languages: tuple[str, ...] = ()
+    llm_provider: str | None = None
+    llm_model: str | None = None
+    linkedin_prompt: str | None = None
+    x_prompt: str | None = None
+    x_tier: str = "free"
+    create_image: bool = False
     env: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False, compare=False)
+
+    @property
+    def x_limit(self) -> int:
+        """Maximum weighted characters of an X post for ``x_tier``."""
+        return X_LIMITS[self.x_tier]
 
     def redirect_override(self, platform: str) -> str | None:
         """The redirect URL forced by ``X_AUTHORIZED_REDIRECT_URL`` / ``LINKEDIN_AUTHORIZED_REDIRECT_URL``.
@@ -205,6 +229,16 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
     """Map the parsed TOML onto ``Settings``, validating types."""
     server, http = raw.get("server", {}), raw.get("http", {})
     x, li = raw.get("x", {}), raw.get("linkedin", {})
+    llm = raw.get("llm", {})
+    languages = tuple(dict.fromkeys(llm.get("languages", ())))
+    if bad_lang := [lang for lang in languages if not (isinstance(lang, str) and _LANGUAGE_RE.match(lang))]:
+        raise ConfigError(f"invalid language tag(s) in [llm] languages: {bad_lang} (expected e.g. 'pt-BR')")
+    x_tier = str(llm.get("x_tier", "free"))
+    if x_tier not in X_LIMITS:
+        raise ConfigError(f"[llm] x_tier must be one of {tuple(X_LIMITS)}, got {x_tier!r}")
+    image = llm.get("image", False)
+    if not isinstance(image, bool):
+        raise ConfigError("[llm] image must be true or false")
     host = str(server.get("host", "127.0.0.1"))
     port = int(server.get("port", 8083))
     platforms = tuple(dict.fromkeys(raw.get("platforms", PLATFORMS)))
@@ -225,5 +259,12 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
         linkedin_version=str(li.get("version", DEFAULT_LINKEDIN_VERSION)),
         max_retries=int(http.get("max_retries", 2)),
         media_dir=Path(server["media_dir"]).expanduser() if server.get("media_dir") else None,
+        languages=languages,
+        llm_provider=str(llm["provider"]) if llm.get("provider") else None,
+        llm_model=str(llm["model"]) if llm.get("model") else None,
+        linkedin_prompt=str(llm["linkedin_prompt"]) if llm.get("linkedin_prompt") else None,
+        x_prompt=str(llm["x_prompt"]) if llm.get("x_prompt") else None,
+        x_tier=x_tier,
+        create_image=image,
         env=env,
     )

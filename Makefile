@@ -72,3 +72,6 @@ build: ## Build sdist and wheel
 clean: ## Remove caches and build output
 	rm -rf build dist .pytest_cache .ruff_cache htmlcov .coverage *.egg-info src/*.egg-info
 	find . -name __pycache__ -type d -not -path "./.venv/*" -prune -exec rm -rf {} +
+
+publish: build ## Publish to PyPI using the UV_PUBLISH_TOKEN environment variable
+	uv publish

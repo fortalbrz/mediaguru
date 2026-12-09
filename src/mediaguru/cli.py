@@ -19,11 +19,13 @@ from typing import Annotated, Any, TypeVar
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from mediaguru.client import MediaGuru
-from mediaguru.config import PLATFORMS, Settings
+from mediaguru.config import LINKEDIN_LIMIT, PLATFORMS, Settings
+from mediaguru.drafting import Draft, DraftSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
 from mediaguru.models import PostResult, Report, Visibility
 
@@ -32,7 +34,6 @@ F = TypeVar("F", bound=Callable[..., Any])
 out = Console()
 err = Console(stderr=True)
 
-LIMITS = {"x": 280, "linkedin": 3000}
 SECRET_ENV = (
     "X_CLIENT_ID",
     "X_CLIENT_SECRET",
@@ -65,6 +66,15 @@ scopes = ["tweet.read", "tweet.write", "users.read", "media", "offline.access"]
 [linkedin]
 version = "202611"                 # Linkedin-Version header (YYYYMM)
 scopes = ["openid", "profile", "w_member_social"]
+
+[llm]                              # `mediaguru chat`, POST /draft, MCP draft_post (pip install "mediaguru[llm]")
+# provider = "claude-agent-login"  # pyllmrouter provider; unset: auto-detect
+# model = ""                       # unset: the provider's default
+languages = ["pt-BR", "en-US"]     # one post per language and platform; the first is the primary language
+# linkedin_prompt = "..."          # style instructions (the 3000-character limit is always enforced)
+# x_prompt = "..."                 # style instructions
+x_tier = "free"                    # "free" (280 characters) or "premium" (25000)
+image = false                      # reserved: create a post image (not used yet)
 """
 
 app = typer.Typer(
@@ -179,6 +189,107 @@ def _exit_for(ok: bool) -> None:
     """Exit 1 when something failed."""
     if not ok:
         raise typer.Exit(1)
+
+
+# ---------------------------------------------------------------------- chat
+
+CHAT_HELP = """Describe the post you want (e.g. "create a post about market risk management") and the LLM
+drafts one post per platform and language. Keep talking to refine them ("make the X one shorter").
+  /post [x|linkedin] [lang ...]   publish the drafts (all, or only those matching the filters) after confirmation
+  /dry  [x|linkedin] [lang ...]   validate against the platforms, send nothing
+  /help                           this text
+  /quit                           leave"""
+
+
+def _select(drafts: list[Draft], tokens: list[str]) -> list[Draft]:
+    """Drafts matching ``tokens``: platform names and/or language tags (case-insensitive); none = all."""
+    wanted = {t.lower() for t in tokens}
+    platforms = wanted & set(PLATFORMS)
+    languages = wanted - platforms
+    return [
+        d
+        for d in drafts
+        if (not platforms or d.platform in platforms) and (not languages or (d.language or "").lower() in languages)
+    ]
+
+
+def _show_drafts(drafts: list[Draft]) -> None:
+    """Print one panel per draft: platform, language, length/limit, problems."""
+    for d in drafts:
+        title = " | ".join(x for x in (d.platform, d.language, f"{d.length}/{d.limit}") if x)
+        body = Text(d.text)
+        for problem in d.problems:
+            body.append(f"\n! {problem}", style="red")
+        out.print(Panel(body, title=title, title_align="left", border_style="green" if d.ok else "red"))
+
+
+def _publish_drafts(mg: MediaGuru, drafts: list[Draft], tokens: list[str], *, dry_run: bool, yes: bool) -> bool:
+    """Publish (or validate) the selected drafts, one post each; True when nothing failed."""
+    if not drafts:
+        out.print("[yellow]nothing drafted yet: describe the post first[/yellow]")
+        return True
+    chosen = _select(drafts, tokens)
+    if not chosen:
+        out.print("[yellow]no draft matches " + " ".join(tokens) + "[/yellow]")
+        return True
+    if blocked := [d for d in chosen if not d.ok]:
+        for d in blocked:
+            err.print(f"[red]{d.platform} {d.language or ''}: {'; '.join(d.problems)}[/red]")
+        err.print("[red]nothing sent: ask the LLM to shorten those posts first[/red]")
+        return True
+    li = sum(d.platform == "linkedin" for d in chosen)
+    if not (dry_run or yes):
+        try:
+            if not typer.confirm(f"Publish {len(chosen)} posts ({li} LinkedIn, {len(chosen) - li} X)?"):
+                return True
+        except typer.Abort:
+            return True
+    ok = True
+    for d in chosen:
+        report = mg.post(d.text, to=[d.platform], dry_run=dry_run)
+        for r in report.results:
+            ok = ok and r.ok
+            mark = "[green]ok[/green]" if r.ok else "[red]FAILED[/red]"
+            out.print(f"{mark} {r.platform} {d.language or ''} {'dry-run' if r.dry_run else r.url or r.error or ''}")
+    return ok
+
+
+@app.command()
+@_guard
+def chat(
+    ctx: typer.Context,
+    *,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before /post.")] = False,
+) -> None:
+    """Chat with an LLM that drafts posts (LinkedIn + X, per configured language) and publishes them on request."""
+    mg = _mg(ctx)
+    session = DraftSession(mg.settings)
+    drafts: list[Draft] = []
+    all_ok = True
+    out.print("[bold]mediaguru chat[/bold]: describe a post, /help for commands, /quit to leave.")
+    while True:
+        try:
+            line = typer.prompt("you", prompt_suffix=" > ").strip()
+        except typer.Abort:
+            break
+        if line.startswith("/"):
+            cmd, *tokens = line.split()
+            if cmd in {"/quit", "/exit"}:
+                break
+            if cmd == "/help":
+                out.print(CHAT_HELP, markup=False, highlight=False)
+            elif cmd in {"/post", "/dry"}:
+                all_ok = _publish_drafts(mg, drafts, tokens, dry_run=cmd == "/dry", yes=yes) and all_ok
+            else:
+                err.print(f"[red]unknown command {cmd}[/red] (try /help)")
+            continue
+        try:
+            drafts = asyncio.run(session.adraft(line))
+        except MediaGuruError as exc:
+            err.print(f"[red]{exc}[/red]")
+            continue
+        _show_drafts(drafts)
+    _exit_for(all_ok)
 
 
 # ---------------------------------------------------------------------- auth
@@ -320,7 +431,7 @@ def preview(
                 "platform": name,
                 "text": formatted,
                 "length": _length(name, formatted),
-                "limit": LIMITS[name],
+                "limit": mg.settings.x_limit if name == "x" else LINKEDIN_LIMIT,
                 "problems": problems,
             }
         )

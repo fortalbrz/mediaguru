@@ -1,8 +1,8 @@
 """MCP server (FastMCP). Install with ``pip install "mediaguru[mcp]"``.
 
-Tools: ``publish_post``, ``delete_post``, ``status``, ``history``, ``preview_post``. Streamable HTTP at ``/mcp``
-(stateless, JSON responses) plus the ``/x/auth`` and ``/linkedin/auth`` OAuth redirect routes. Tools never raise
-for expected problems: they return ``{"ok": False, "error": ...}``.
+Tools: ``publish_post``, ``delete_post``, ``status``, ``history``, ``preview_post``, ``draft_post``.
+Streamable HTTP at ``/mcp`` (stateless, JSON responses) plus the ``/x/auth`` and ``/linkedin/auth`` OAuth
+redirect routes. Tools never raise for expected problems: they return ``{"ok": False, "error": ...}``.
 """
 
 from __future__ import annotations
@@ -162,6 +162,16 @@ def _add_tools(mcp: FastMCP, mg: MediaGuru, media_dir: Path | None = None) -> No
             limit: Maximum entries (1-200).
         """
         return routes.history(mg, limit)
+
+    @mcp.tool
+    @_guard
+    async def draft_post(instruction: str) -> dict[str, Any]:
+        """Draft LinkedIn and X posts (one per configured language) with the LLM. Publishes nothing.
+
+        Args:
+            instruction: What to write about, e.g. "create a post about market risk management".
+        """
+        return await routes.draft(mg, instruction)
 
     @mcp.tool
     def preview_post(text: str, platforms: list[str] | None = None) -> dict[str, Any]:

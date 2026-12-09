@@ -34,7 +34,6 @@ TWEETS_URL = f"{API}/2/tweets"
 UPLOAD_URL = f"{API}/2/media/upload"
 METADATA_URL = f"{API}/2/media/metadata"
 
-MAX_WEIGHTED_LENGTH = 280
 URL_WEIGHT = 23
 # The API allows 20 photos; X clients and this package keep the classic limit of 4.
 MAX_IMAGES = 4
@@ -269,8 +268,9 @@ class XPlatform(Platform):
         if not post.text.strip() and not post.media:
             problems.append("post has no text and no media")
         length = x_weighted_length(post.text)
-        if length > MAX_WEIGHTED_LENGTH:
-            problems.append(f"text is {length} characters weighted; X allows {MAX_WEIGHTED_LENGTH}")
+        limit = self.settings.x_limit
+        if length > limit:
+            problems.append(f"text is {length} characters weighted; X allows {limit}")
         if post.reply_to and not _ID_RE.match(post.reply_to):
             problems.append("reply_to must be a numeric tweet id")
         problems.extend(_media_problems(post.media))

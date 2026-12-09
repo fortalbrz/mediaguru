@@ -166,3 +166,57 @@ def test_authorized_redirect_url_overrides_the_default(var: str, platform: str) 
 def test_authorized_redirect_url_must_be_an_absolute_http_url(bad: str) -> None:
     with pytest.raises(ConfigError, match="X_AUTHORIZED_REDIRECT_URL"):
         Settings(env={"X_AUTHORIZED_REDIRECT_URL": bad}).redirect_uri("x")
+
+
+# -- [llm] section ---------------------------------------------------------------------------------------------
+
+
+def test_llm_defaults() -> None:
+    s = Settings(env={})
+    assert s.languages == ()
+    assert (s.llm_provider, s.llm_model, s.linkedin_prompt, s.x_prompt) == (None, None, None, None)
+    assert s.x_tier == "free"
+    assert s.create_image is False
+    assert s.x_limit == 280
+
+
+def test_llm_section_parsed(tmp_path: Path) -> None:
+    cfg = write(
+        tmp_path / "c.toml",
+        """
+[llm]
+provider = "ollama"
+model = "qwen3:8b"
+languages = ["pt-BR", "en-US", "pt-BR"]
+linkedin_prompt = "Be formal."
+x_prompt = "Be witty."
+x_tier = "premium"
+image = true
+""",
+    )
+    s = Settings.load(cfg, env={})
+    assert s.languages == ("pt-BR", "en-US")
+    assert (s.llm_provider, s.llm_model) == ("ollama", "qwen3:8b")
+    assert (s.linkedin_prompt, s.x_prompt) == ("Be formal.", "Be witty.")
+    assert s.x_tier == "premium"
+    assert s.x_limit == 25000
+    assert s.create_image is True
+
+
+@pytest.mark.parametrize("tag", ["pt_BR", "portuguese", "PT-br", "e", "en-USA"])
+def test_bad_language_tag_raises(tmp_path: Path, tag: str) -> None:
+    cfg = write(tmp_path / "c.toml", f'[llm]\nlanguages = ["{tag}"]\n')
+    with pytest.raises(ConfigError, match="language"):
+        Settings.load(cfg, env={})
+
+
+def test_bad_x_tier_raises(tmp_path: Path) -> None:
+    cfg = write(tmp_path / "c.toml", '[llm]\nx_tier = "gold"\n')
+    with pytest.raises(ConfigError, match="x_tier"):
+        Settings.load(cfg, env={})
+
+
+def test_image_must_be_boolean(tmp_path: Path) -> None:
+    cfg = write(tmp_path / "c.toml", '[llm]\nimage = "yes"\n')
+    with pytest.raises(ConfigError, match="image"):
+        Settings.load(cfg, env={})

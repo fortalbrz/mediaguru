@@ -111,6 +111,16 @@ def test_validate_text_rules(px: XPlatform) -> None:
     assert px.validate(Post("a", reply_to="123")) == []
 
 
+def test_validate_premium_allows_long_post(settings: Settings) -> None:
+    import dataclasses
+
+    long = Post("a" * 1000)
+    assert any("weighted" in p for p in XPlatform(settings).validate(long))
+    premium = dataclasses.replace(settings, x_tier="premium")
+    assert XPlatform(premium).validate(long) == []
+    assert any("25000" in p for p in XPlatform(premium).validate(Post("a" * 25001)))
+
+
 def test_validate_media_counts(px: XPlatform, tmp_path: Path) -> None:
     imgs = tuple(media_file(tmp_path, f"{i}.png") for i in range(5))
     assert any("at most 4" in p for p in px.validate(Post("a", media=imgs)))

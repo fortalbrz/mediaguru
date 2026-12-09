@@ -35,10 +35,10 @@ async def call(mg: MediaGuru, tool: str, args: dict[str, Any] | None = None) -> 
         return (await c.call_tool(tool, args or {})).data
 
 
-async def test_lists_the_five_tools(mg: MediaGuru) -> None:
+async def test_lists_the_tools(mg: MediaGuru) -> None:
     async with Client(create_mcp(mg)) as c:
         names = {t.name for t in await c.list_tools()}
-    assert names == {"publish_post", "delete_post", "status", "history", "preview_post"}
+    assert names == {"publish_post", "delete_post", "status", "history", "preview_post", "draft_post"}
 
 
 async def test_publish_post_with_image(mg: MediaGuru, png: Path) -> None:
@@ -172,3 +172,42 @@ async def test_publish_post_markdown_flag(mg: MediaGuru) -> None:
 
 def test_create_mcp_builds_client_from_settings(settings: Settings) -> None:
     assert create_mcp(settings=settings).name == "mediaguru"
+
+
+class FakeChat:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def set_system_message(self, text: str) -> None:
+        pass
+
+    async def achat(self, prompt: str) -> str:
+        return self.text
+
+
+@pytest.fixture
+def llm(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace the LLM with a canned two-post reply; returns the list that records nothing published."""
+    reply = "===LINKEDIN===\nLinkedIn post 🚀\n===X===\nX post 🔥\n"
+    monkeypatch.setattr("mediaguru.drafting.default_chat", lambda _s: FakeChat(reply))
+    return []
+
+
+async def test_draft_post_ok_and_publishes_nothing(mg: MediaGuru, llm: list[str]) -> None:
+    out = await call(mg, "draft_post", {"instruction": "market risk"})
+    assert out["ok"] is True
+    assert [(p["platform"], p["text"], p["ok"]) for p in out["posts"]] == [
+        ("linkedin", "LinkedIn post 🚀", True),
+        ("x", "X post 🔥", True),
+    ]
+    assert fake_published(mg) == 0
+
+
+def fake_published(mg: MediaGuru) -> int:
+    return sum(len(p.published) for p in (mg.platform(n) for n in ("x", "linkedin")) if isinstance(p, FakePlatform))
+
+
+async def test_draft_post_error_is_a_dict(mg: MediaGuru, llm: list[str]) -> None:
+    out = await call(mg, "draft_post", {"instruction": "  "})
+    assert out["ok"] is False
+    assert "instruction" in out["error"]

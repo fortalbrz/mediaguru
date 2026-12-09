@@ -19,6 +19,9 @@ mg = MediaGuru()                                        # Settings.load(): media
 report = mg.post("Hello", media="chart.png", alt="Q3 chart", to=["x", "linkedin"])   # sync
 report = await mg.apost(Post(text="Hi"), dry_run=True)  # async; Report.ok / .any_ok / report["x"].url
 mg.delete("x", "1234567890"); mg.status()
+
+from mediaguru.drafting import draft          # needs mediaguru[llm]; drafts only, never publishes
+posts = draft(mg.settings, "create a post about market risk management")   # list[Draft]: platform, language, text, length, limit
 ```
 
 Exceptions (`mediaguru.errors`): `ConfigError`, `AuthError`, `ValidationError` are raised before any I/O;
@@ -34,6 +37,7 @@ remote failures come back as `PostResult(ok=False, error=...)`.
 | OAuth callback server, PKCE helpers | `oauth.py` |
 | Markdown → text conversion, thread splitting | `markup.py` |
 | scheduling | `scheduler.py` |
+| LLM drafting (prompts, languages, limits, `chat` backend) | `drafting.py` (`[llm]` keys in `config.py`) |
 | CLI commands | `cli.py` |
 | REST / MCP endpoints, serving | `server/` |
 | settings keys | `config.py` + `mediaguru.example.toml` |
@@ -69,6 +73,7 @@ Artifacts: `graphify-out/GRAPH_REPORT.md` (god nodes, communities, import cycles
 * Secrets only from env (`X_CLIENT_ID`, `X_CLIENT_SECRET`, `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`);
   tokens only in `<data_dir>/tokens.json`; neither is ever logged or returned remotely.
 * Redirect URI = `<public_url>/<platform>/auth` (default `http://127.0.0.1:8083/...`).
-* Core imports must not require `fastapi`/`fastmcp`/`waitress`.
+* Core imports must not require `fastapi`/`fastmcp`/`waitress`/`pyllmrouter`.
+* LinkedIn 3000 / X (tier) limits are always part of the drafting system prompt and re-checked with `Platform.validate`; text is never truncated.
 * Default tests are offline; live tests are `@pytest.mark.live`.
 * `notes/` is private: never read it.

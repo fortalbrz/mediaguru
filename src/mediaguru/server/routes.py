@@ -363,6 +363,28 @@ def preview(mg: MediaGuru, text: str, platforms: str | Sequence[str] | None = No
     return {"ok": all(v["ok"] for v in out.values()), "platforms": out}
 
 
+async def draft(mg: MediaGuru, instruction: object) -> dict[str, object]:
+    """Draft one post per platform and language with the LLM. Nothing is published.
+
+    Args:
+        mg: Client (its settings select platforms, languages, tier and LLM).
+        instruction: What to write about.
+
+    Returns:
+        ``{"ok": True, "posts": [{"platform", "language", "text", "length", "limit", "ok", "problems"}, ...]}``.
+
+    Raises:
+        ValidationError: Not a non-empty string, a malformed model reply, or a post over its limit.
+        ConfigError: ``pyllmrouter`` is missing or no provider is usable.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    from mediaguru.drafting import DraftSession, ensure_valid
+
+    if not isinstance(instruction, str):
+        raise ValidationError("'instruction' must be a string")
+    drafts = ensure_valid(await DraftSession(mg.settings).adraft(instruction))
+    return {"ok": True, "posts": [d.to_dict() for d in drafts]}
+
+
 # ---------------------------------------------------------------------- guards
 
 AUTH_PATHS = frozenset(f"/{p}/auth" for p in PLATFORMS)

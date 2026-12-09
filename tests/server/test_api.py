@@ -295,3 +295,57 @@ def test_preview_x_length_is_weighted(mg: MediaGuru) -> None:
     out: Any = routes.preview(mg, "https://example.com/a/very/long/link/path/that/is/long", "x,linkedin")
     assert out["platforms"]["x"]["length"] == 23  # t.co weighting
     assert out["platforms"]["linkedin"]["length"] > 23
+
+
+class FakeChat:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def set_system_message(self, text: str) -> None:
+        pass
+
+    async def achat(self, prompt: str) -> str:
+        return self.text
+
+
+def use_llm(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    monkeypatch.setattr("mediaguru.drafting.default_chat", lambda _s: FakeChat(text))
+
+
+GOOD = "===LINKEDIN===\nLinkedIn post 🚀\n===X===\nX post 🔥\n"
+
+
+def test_api_draft_returns_posts_and_publishes_nothing(
+    client: TestClient, mg: MediaGuru, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_llm(monkeypatch, GOOD)
+    res = client.post("/draft", json={"instruction": "market risk"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert [p["platform"] for p in body["posts"]] == ["linkedin", "x"]
+    assert body["posts"][1]["limit"] == 280
+    assert fake(mg, "x").published == []
+    assert fake(mg, "linkedin").published == []
+
+
+def test_api_draft_over_limit_is_422(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    use_llm(monkeypatch, "===LINKEDIN===\nok\n===X===\n" + "a" * 400 + "\n")
+    res = client.post("/draft", json={"instruction": "x"})
+    assert res.status_code == 422
+    assert "x:" in res.json()["detail"]
+
+
+@pytest.mark.parametrize("body", [{}, {"instruction": 3}, {"instruction": "  "}, [1]])
+def test_api_draft_bad_body_is_422(client: TestClient, body: object) -> None:
+    assert client.post("/draft", json=body).status_code == 422
+
+
+def test_api_draft_requires_api_key(
+    settings: Settings, authorized: TokenStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = dataclasses.replace(settings, env={**settings.env, "MEDIAGURU_API_KEY": "k3y"})
+    use_llm(monkeypatch, GOOD)
+    c = TestClient(api.create_app(make_fake_mg(s, authorized)), base_url="http://localhost")
+    assert c.post("/draft", json={"instruction": "x"}).status_code == 401
+    assert c.post("/draft", json={"instruction": "x"}, headers={"Authorization": "Bearer k3y"}).status_code == 200

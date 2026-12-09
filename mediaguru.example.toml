@@ -18,3 +18,12 @@ scopes = ["tweet.read", "tweet.write", "users.read", "media", "offline.access"]
 [linkedin]
 version = "202611"                 # Linkedin-Version header (YYYYMM)
 scopes = ["openid", "profile", "w_member_social"]
+
+[llm]                              # `mediaguru chat`, POST /draft, MCP draft_post (pip install "mediaguru[llm]")
+# provider = "claude-agent-login"  # pyllmrouter provider; unset: auto-detect
+# model = ""                       # unset: the provider's default
+languages = ["pt-BR", "en-US"]     # one post per language and platform; the first is the primary language
+# linkedin_prompt = "..."          # style instructions (the 3000-character limit is always enforced)
+# x_prompt = "..."                 # style instructions
+x_tier = "free"                    # "free" (280 characters) or "premium" (25000)
+image = false                      # reserved: create a post image (not used yet)

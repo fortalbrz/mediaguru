@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 
 from mediaguru import cli
 from mediaguru.config import Settings
+from mediaguru.drafting import Draft
 from mediaguru.errors import AuthError, ConfigError, ValidationError
 from mediaguru.models import PostResult, Report
 
@@ -439,3 +440,133 @@ def test_main_renders_library_error(monkeypatch: pytest.MonkeyPatch, capsys: pyt
         entry.main()
     assert info.value.code == 2
     assert "bad cfg" in capsys.readouterr().err
+
+
+# -- chat ------------------------------------------------------------------------------------------------------
+
+
+def _drafts(*, bad: bool = False) -> list[Draft]:
+    probs = ("too long",) if bad else ()
+    return [
+        Draft("linkedin", "pt-BR", "li pt", 5, 3000),
+        Draft("x", "pt-BR", "x pt", 4, 280, probs),
+        Draft("linkedin", "en-US", "li en", 5, 3000),
+        Draft("x", "en-US", "x en", 4, 280),
+    ]
+
+
+class FakeSession:
+    """Stands in for ``DraftSession``: returns the scripted drafts (or raises) and records instructions."""
+
+    instructions: list[str] = []
+    result: list[Draft] = []
+    raise_exc: Exception | None = None
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+
+    async def adraft(self, instruction: str) -> list[Draft]:
+        FakeSession.instructions.append(instruction)
+        if FakeSession.raise_exc:
+            raise FakeSession.raise_exc
+        return FakeSession.result
+
+
+@pytest.fixture(autouse=True)
+def fake_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeSession.instructions = []
+    FakeSession.result = _drafts()
+    FakeSession.raise_exc = None
+    monkeypatch.setattr(cli, "DraftSession", FakeSession)
+
+
+def chat_posts() -> list[tuple[str, str]]:
+    return [(c[1][0], c[2]["to"][0]) for c in FakeMG.calls if c[0] == "post"]
+
+
+def test_chat_shows_drafts_with_counts() -> None:
+    res = runner.invoke(cli.app, ["chat"], input="create a post\n/quit\n")
+    assert res.exit_code == 0
+    assert FakeSession.instructions == ["create a post"]
+    for needle in ("li pt", "x en", "pt-BR", "5/3000", "4/280"):
+        assert needle in res.output
+
+
+def test_chat_post_publishes_every_draft_per_platform() -> None:
+    res = runner.invoke(cli.app, ["chat"], input="risk\n/post\ny\n/quit\n")
+    assert res.exit_code == 0
+    assert "4 posts" in res.output
+    assert chat_posts() == [("li pt", "linkedin"), ("x pt", "x"), ("li en", "linkedin"), ("x en", "x")]
+    assert all(c[2]["dry_run"] is False for c in FakeMG.calls)
+
+
+def test_chat_post_declined_sends_nothing() -> None:
+    res = runner.invoke(cli.app, ["chat"], input="risk\n/post\nn\n/quit\n")
+    assert res.exit_code == 0
+    assert chat_posts() == []
+
+
+def test_chat_yes_flag_skips_confirmation() -> None:
+    runner.invoke(cli.app, ["chat", "--yes"], input="risk\n/post\n/quit\n")
+    assert len(chat_posts()) == 4
+
+
+def test_chat_post_filters() -> None:
+    runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post x pt-BR\n/post LinkedIn en-us\n/quit\n")
+    assert chat_posts() == [("x pt", "x"), ("li en", "linkedin")]
+
+
+def test_chat_post_filter_matching_nothing_sends_nothing() -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post es-ES\n/quit\n")
+    assert res.exit_code == 0
+    assert chat_posts() == []
+    assert "no draft matches" in res.output
+
+
+def test_chat_post_before_any_draft() -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/post\n/quit\n")
+    assert chat_posts() == []
+    assert "nothing drafted" in res.output
+
+
+def test_chat_dry_validates_only() -> None:
+    res = runner.invoke(cli.app, ["chat"], input="risk\n/dry\n/quit\n")
+    assert res.exit_code == 0
+    assert len(chat_posts()) == 4
+    assert all(c[2]["dry_run"] is True for c in FakeMG.calls)
+
+
+def test_chat_refuses_flagged_drafts() -> None:
+    FakeSession.result = _drafts(bad=True)
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post\n/quit\n")
+    assert chat_posts() == []
+    assert "too long" in res.output
+
+
+def test_chat_one_failure_does_not_stop_others() -> None:
+    FakeMG.fail = {"x"}
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post\n/quit\n")
+    assert len(chat_posts()) == 4
+    assert res.exit_code == 1
+    assert "boom" in res.output
+
+
+def test_chat_error_in_a_turn_keeps_the_loop() -> None:
+    FakeSession.raise_exc = ValidationError("model reply is missing the X post")
+    res = runner.invoke(cli.app, ["chat"], input="risk\n/help\n/nope\n/quit\n")
+    assert res.exit_code == 0
+    assert "missing the X post" in res.output
+    assert "/post [x|linkedin] [lang ...]" in res.output
+    assert "unknown command" in res.output
+
+
+def test_chat_eof_exits_cleanly() -> None:
+    assert runner.invoke(cli.app, ["chat"], input="").exit_code == 0
+
+
+def test_select_helper() -> None:
+    d = _drafts()
+    assert cli._select(d, []) == d
+    assert [x.text for x in cli._select(d, ["x"])] == ["x pt", "x en"]
+    assert [x.text for x in cli._select(d, ["PT-br", "linkedin"])] == ["li pt"]
+    assert cli._select(d, ["fr-FR"]) == []

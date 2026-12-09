@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mediaguru"
+version = "0.1.1"
+description = "A single lightweight Python package that publishes to X (twitter) and LinkedIn."
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "Jorge Albuquerque" }]
+keywords = ["social-media", "linkedin", "twitter", "x", "oauth", "publisher", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "httpx>=0.28",
+    "rich>=15.0.0",
+    "typer>=0.29.2",
+]
+
+[project.optional-dependencies]
+api = ["fastapi>=0.115", "a2wsgi>=1.10", "waitress>=3.0", "python-multipart>=0.0.9"]
+mcp = ["fastmcp>=2.0", "a2wsgi>=1.10", "waitress>=3.0"]
+all = ["mediaguru[api,mcp]"]
+
+[project.scripts]
+mediaguru = "mediaguru.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mediaguru = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+python_files = ["test_*.py"]
+addopts = "-v --strict-markers -m 'not live' --cov=src/mediaguru --cov-report=term-missing --cov-fail-under=90"
+markers = [
+    "slow: marks tests as slow",
+    "live: hits real external services (LinkedIn / X); deselected by default",
+]
+
+[tool.coverage.run]
+branch = true
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+
+[tool.pyrefly]
+project-includes = ["src/**/*.py", "tests/**/*.py"]
+search-path = ["src", "."]
+
+[dependency-groups]
+dev = [
+    "pyrefly>=1.5.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=0.24",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+    "mediaguru[api,mcp]",
+]

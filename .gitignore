@@ -25,6 +25,7 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
+notes/
 
 # PyInstaller
 #  Usually these files are written by a python script from a template
@@ -35,6 +36,8 @@ MANIFEST
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
+mediaguru.toml
+.env
 
 # Unit test / coverage reports
 htmlcov/
@@ -179,3 +182,4 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+graphify-out/

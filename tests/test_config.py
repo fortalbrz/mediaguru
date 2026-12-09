@@ -1,0 +1,168 @@
+"""Tests for ``mediaguru.config``."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from mediaguru.config import DEFAULT_LINKEDIN_VERSION, DEFAULT_X_SCOPES, Settings, read_dotenv
+from mediaguru.errors import ConfigError
+
+
+def write(path: Path, text: str) -> Path:
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_defaults_without_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    s = Settings.load(env={"MEDIAGURU_HOME": str(tmp_path / "home")})
+    assert s.host == "127.0.0.1"
+    assert s.port == 8083
+    assert s.public_url == "http://127.0.0.1:8083"
+    assert s.platforms == ("x", "linkedin")
+    assert s.x_scopes == DEFAULT_X_SCOPES
+    assert s.linkedin_version == DEFAULT_LINKEDIN_VERSION
+    assert s.data_dir == tmp_path / "home"
+
+
+def test_load_full_file(tmp_path: Path) -> None:
+    cfg = write(
+        tmp_path / "c.toml",
+        f"""
+data_dir = "{(tmp_path / "d").as_posix()}"
+platforms = ["linkedin", "linkedin"]
+[server]
+host = "0.0.0.0"
+port = 9000
+[http]
+timeout = 5
+max_retries = 4
+[x]
+scopes = ["tweet.write"]
+[linkedin]
+scopes = ["w_member_social"]
+version = "202501"
+""",
+    )
+    s = Settings.load(cfg, env={})
+    assert (s.host, s.port, s.timeout, s.max_retries) == ("0.0.0.0", 9000, 5.0, 4)
+    assert s.public_url == "http://0.0.0.0:9000"
+    assert s.platforms == ("linkedin",)
+    assert s.x_scopes == ("tweet.write",)
+    assert s.linkedin_scopes == ("w_member_social",)
+    assert s.linkedin_version == "202501"
+    assert s.data_dir == tmp_path / "d"
+
+
+def test_lookup_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    write(home / "config.toml", "[server]\nport = 1\n")
+    monkeypatch.chdir(tmp_path)
+    env = {"MEDIAGURU_HOME": str(home)}
+    assert Settings.load(env=env).port == 1
+    write(tmp_path / "mediaguru.toml", "[server]\nport = 2\n")
+    assert Settings.load(env=env).port == 2
+    env_file = write(tmp_path / "env.toml", "[server]\nport = 3\n")
+    assert Settings.load(env={**env, "MEDIAGURU_CONFIG": str(env_file)}).port == 3
+    explicit = write(tmp_path / "explicit.toml", "[server]\nport = 4\n")
+    assert Settings.load(explicit, env={**env, "MEDIAGURU_CONFIG": str(env_file)}).port == 4
+
+
+def test_explicit_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="not found"):
+        Settings.load(tmp_path / "nope.toml", env={})
+
+
+def test_invalid_toml(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="cannot read"):
+        Settings.load(write(tmp_path / "c.toml", "this = = bad"), env={})
+
+
+@pytest.mark.parametrize(
+    "body",
+    ['platforms = ["mastodon"]', "platforms = []", '[server]\nport = "abc"', "server = 3", '[http]\ntimeout = "x"'],
+)
+def test_invalid_values(tmp_path: Path, body: str) -> None:
+    with pytest.raises(ConfigError):
+        Settings.load(write(tmp_path / "c.toml", body), env={})
+
+
+def test_secrets_never_come_from_file(tmp_path: Path) -> None:
+    cfg = write(tmp_path / "c.toml", '[x]\nclient_id = "from-file"\nclient_secret = "from-file"\n')
+    s = Settings.load(cfg, env={})
+    with pytest.raises(ConfigError):
+        s.credentials("x")
+
+
+def test_credentials_from_env() -> None:
+    s = Settings(env={"X_CLIENT_ID": " id ", "X_CLIENT_SECRET": "sec"})
+    c = s.credentials("x")
+    assert (c.client_id, c.client_secret) == ("id", "sec")
+    assert "sec" not in repr(c)
+
+
+def test_credentials_missing_names_variables_but_no_values() -> None:
+    s = Settings(env={"LINKEDIN_CLIENT_ID": "visible-id", "LINKEDIN_CLIENT_SECRET": "  "})
+    with pytest.raises(ConfigError) as ei:
+        s.credentials("linkedin")
+    assert "LINKEDIN_CLIENT_SECRET" in str(ei.value)
+    assert "LINKEDIN_CLIENT_ID" not in str(ei.value)
+    assert "visible-id" not in str(ei.value)
+
+
+def test_credentials_unknown_platform() -> None:
+    with pytest.raises(ConfigError, match="unknown platform"):
+        Settings(env={}).credentials("mastodon")
+
+
+def test_redirect_uri() -> None:
+    assert Settings(public_url="https://h.example/").redirect_uri("x") == "https://h.example/x/auth"
+    assert Settings().redirect_uri("linkedin") == "http://127.0.0.1:8083/linkedin/auth"
+
+
+def test_env_not_in_repr() -> None:
+    assert "secret" not in repr(Settings(env={"X_CLIENT_SECRET": "secret"}))
+
+
+def test_media_dir_setting(tmp_path: Path) -> None:
+    assert Settings.load(env={"MEDIAGURU_HOME": str(tmp_path)}).media_dir is None
+    cfg = write(tmp_path / "m.toml", f'[server]\nmedia_dir = "{tmp_path.as_posix()}"\n')
+    assert Settings.load(cfg, env={}).media_dir == tmp_path
+
+
+def test_read_dotenv_parses_comments_quotes_and_export(tmp_path: Path) -> None:
+    f = tmp_path / ".env"
+    f.write_text("# c\nA=1\nexport B=\"two words\"\nC='x'\nD=val # trailing\n\nbad line\n", encoding="utf-8")
+    assert read_dotenv(f) == {"A": "1", "B": "two words", "C": "x", "D": "val"}
+    assert read_dotenv(tmp_path / "missing") == {}
+
+
+def test_load_merges_dotenv_with_real_env_winning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / ".env").write_text("X_CLIENT_ID=from-file\nX_CLIENT_SECRET=s\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MEDIAGURU_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("X_CLIENT_ID", raising=False)
+    monkeypatch.delenv("X_CLIENT_SECRET", raising=False)
+    assert Settings.load().credentials("x").client_id == "from-file"
+    monkeypatch.setenv("X_CLIENT_ID", "from-env")
+    assert Settings.load().credentials("x").client_id == "from-env"
+
+
+@pytest.mark.parametrize(
+    ("var", "platform"), [("X_AUTHORIZED_REDIRECT_URL", "x"), ("LINKEDIN_AUTHORIZED_REDIRECT_URL", "linkedin")]
+)
+def test_authorized_redirect_url_overrides_the_default(var: str, platform: str) -> None:
+    s = Settings(env={var: "http://127.0.0.1:9000/oauth/cb"})
+    assert s.redirect_uri(platform) == "http://127.0.0.1:9000/oauth/cb"
+    other = "linkedin" if platform == "x" else "x"
+    assert s.redirect_uri(other) == f"http://127.0.0.1:8083/{other}/auth"
+    assert s.redirect_override(other) is None
+
+
+@pytest.mark.parametrize("bad", ["not a url", "ftp://h/x", "http://h/x?a=1", "/relative"])
+def test_authorized_redirect_url_must_be_an_absolute_http_url(bad: str) -> None:
+    with pytest.raises(ConfigError, match="X_AUTHORIZED_REDIRECT_URL"):
+        Settings(env={"X_AUTHORIZED_REDIRECT_URL": bad}).redirect_uri("x")

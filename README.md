@@ -1,7 +1,7 @@
 # Media Guru
 
 
-![media guru](docs/img/logo.jpg)
+![media guru](docs/img/logo.jpeg)
 
 Publish to **X** and **LinkedIn** from one small Python package: text, Markdown-style formatting, images and video,
 sent to both platforms **concurrently**. Use it as a library, a CLI, a local REST API or an MCP server for AI agents.

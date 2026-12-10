@@ -35,7 +35,7 @@ EMOJI = re.compile(r"[\U0001f300-\U0001faff☀-➿]")
 def llm_settings(live_settings: Settings) -> Settings:
     """Live settings with two languages; skips the module when no LLM is usable."""
     pytest.importorskip("pyllmrouter", reason='pip install "mediaguru[llm]"')
-    settings = dataclasses.replace(live_settings, languages=("pt-BR", "en-US"), x_tier="free")
+    settings = dataclasses.replace(live_settings, languages=("pt-BR", "en-US"), x_tier="free", create_image=False)
     try:  # one tiny real call: a provider can be detected yet unusable (e.g. a CLI that is not signed in)
         asyncio.run(_say(default_chat(settings), "Reply with the single word OK."))
     except ConfigError as exc:

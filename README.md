@@ -21,7 +21,7 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 - **Simple**: `post()` / `await apost()`; per-platform results as plain values, never a half-raised batch.
 - **Safe by default**: secrets only in environment variables, tokens stored outside your repo, servers bind loopback, `--dry-run` everywhere.
 - **Lightweight**: core needs only `httpx`, `typer`, `rich`. API/MCP servers are optional extras.
-- **Social-media toolbox**: Markdown → Unicode styling, X thread splitting with exact character weighting, scheduling queue, publish history, delete, account status.
+- **Social-media toolbox**: Markdown → Unicode styling, X thread splitting with exact character weighting, scheduling queue, daily scheduler, publish history, delete, account status.
 
 > Platform rules change. [docs/api-reference.md](docs/api-reference.md) records what was verified against the official
 > docs (and what was **not**). X is pay-per-use: check current prices before automating.
@@ -49,11 +49,13 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 pip install mediaguru            # SDK + CLI
 pip install "mediaguru[api]"     # + REST API  (fastapi, waitress)
 pip install "mediaguru[mcp]"     # + MCP server (fastmcp, waitress)
+pip install "mediaguru[app]"     # + web chat (fastapi, waitress, markdown-it-py; drafting needs [llm])
 pip install "mediaguru[llm]"     # + LLM drafting: `mediaguru chat`, POST /draft (pyllmrouter)
+pip install "mediaguru[arxiv]"   # + `/arxiv` (chat or a scheduler entry) and `/resume` of a PDF link (pypdf, defusedxml; includes llm)
 pip install "mediaguru[all]"
 ```
 
-From a clone: `uv sync` (includes both extras and the dev tools).
+From a clone: `uv sync` (core, the dev tools and the `api` and `mcp` extras); add `--all-extras` for `llm` and `arxiv` (drafting, the pipelines).
 
 ## Set up the platforms
 
@@ -140,6 +142,7 @@ version = "202611"
 [llm]                                  # LLM drafting, see "Draft posts with an LLM"
 languages = ["pt-BR", "en-US"]
 x_tier = "free"                        # "free", "pro" or "premium"
+# scheduler = """...JSON..."""         # `/scheduler DAYS`, see "Scheduled posts" (top level or here)
 ```
 
 Environment variables:
@@ -148,7 +151,7 @@ Environment variables:
 |---|---|
 | `X_CLIENT_ID`, `X_CLIENT_SECRET`, `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET` | OAuth app credentials (required) |
 | `X_AUTHORIZED_REDIRECT_URL`, `LINKEDIN_AUTHORIZED_REDIRECT_URL` | The redirect URL registered in the developer console (default `http://127.0.0.1:8083/<platform>/auth`). When set, the OAuth redirect is served by the FastAPI server at exactly that URL, and `mediaguru auth` starts that server if none is running on its host:port (needs `mediaguru[api]`; local `http` URLs only) |
-| `MEDIAGURU_HOME` | Data dir (default `~/.mediaguru`): `tokens.json`, `queue.json`, `history.jsonl` |
+| `MEDIAGURU_HOME` | Data dir (default `~/.mediaguru`, or `data_dir` in the config): `tokens.json`, `queue.json`, `history.jsonl`, `images/`, `arxiv/` (downloaded PDFs and summaries) and `arxiv_blacklist.json` |
 | `MEDIAGURU_CONFIG` | Path of the config file |
 | `MEDIAGURU_API_KEY` | Key for the servers (`Authorization: Bearer <key>`); **required** when binding a non-loopback host |
 | `MEDIAGURU_LIVE_VIDEO`, `MEDIAGURU_LIVE_AUTH` | Opt-in switches of the live tests only (see [Testing](#testing)) |
@@ -222,13 +225,14 @@ mediaguru post TEXT [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--vi
                     [--file PATH] [--markdown|--plain] [--dry-run] [--generate-image PROMPT]
 mediaguru thread TEXT            # split a long text into an X thread
 mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X posts and publishes them on request
+mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # post what the `scheduler` setting (or the JSON FILE, instead of it) lists, at its hours, for DAYS days (1-31)
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
 mediaguru status                 # authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID
 mediaguru history [-n 20]
-mediaguru schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]
+mediaguru schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]   # the queue of one-off posts
 mediaguru schedule list | cancel ID | run [--once] [--interval 30]
-mediaguru serve api|mcp [--host 127.0.0.1] [--port 8083]
+mediaguru serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]
 mediaguru config show | init
 ```
 
@@ -241,13 +245,15 @@ image providers are usable. It exits 1 on errors; `--fix` repairs what it can (u
 `mediaguru --version` prints the version from `pyproject.toml`.
 
 `--json` and `--config` are **root options**: write `mediaguru --json post "Hi" --plain` or
-`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). Markdown is converted by default;
-`--plain` sends the text as typed. `schedule add` queues one job per distinct platform text.
+`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history` style commands only (the ones that print a report or a list), not to `chat` or `scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler." Markdown is converted by default;
+`--plain` sends the text as typed. `schedule add` queues one job per distinct platform text. `mediaguru scheduler` is a different
+feature (daily generated posts, see [Scheduled posts](#scheduled-posts-scheduler-mediaguru-scheduler)); `arxiv`, `resume` and
+`common_topic` have no command of their own: they are chat commands (and `/arxiv` / `/common_topic` can be scheduled).
 
 Exit codes: `0` success · `1` at least one platform failed · `2` bad arguments, configuration, authorization or validation.
 `schedule run --once` fits cron / Windows Task Scheduler. A due job is first claimed as `running`; if the process
-dies mid-publish the job stays `running` and is **never re-posted automatically** (check `schedule list` and the
-history, then re-queue by hand if it did not go out).
+dies mid-publish the job stays `running` (after an hour the next run marks it `failed`) and is **never re-posted
+automatically** (check `schedule list` and the history, then re-queue by hand if it did not go out).
 
 ## Draft posts with an LLM
 
@@ -263,9 +269,24 @@ you > /post            # asks "Publish 4 posts (2 LinkedIn, 2 X)? [y/N]"
 ```
 
 The LLM writes a professional LinkedIn post and an informal X post, both with plenty of emoji. Chat commands:
-`/post [x|linkedin] [lang ...]` publishes (all drafts, or only those matching the filters, e.g. `/post x pt-BR`) after
-a confirmation (`--yes` skips it), `/dry` only validates, `/image ...` (see [Images](#images)), `/help`, `/quit`. Every post is published by itself to its
-own platform, a failure never stops the others, and **nothing is ever published without `/post`**.
+
+| Command | What it does |
+|---|---|
+| `/post [x\|linkedin] [lang ...]` | publish the drafts (all, or only those matching the filters, e.g. `/post x pt-BR`) after a confirmation (`--yes` skips it) |
+| `/dry [x\|linkedin] [lang ...]` | validate against the platforms, send nothing |
+| `/thread [on\|off]` | draft the X post as a thread (`x_thread_prompt`) instead of one post (`x_prompt`); without argument it toggles |
+| `/image PATH \| gen [prompt] \| off` | attach a file or a generated image (see [Images](#images)) |
+| `/arxiv [dry] [LINK]` | [arXiv paper](#arxiv-paper-of-the-day-arxiv): the paper you link, or one it finds |
+| `/resume [dry] URI` | [summarize any link](#link-summary-resume) and post it with the original link |
+| `/common_topic [dry]` | [post about a random topic](#random-topic-post-common_topic) of `common_topics` |
+| `/scheduler [dry] DAYS` | [post on a daily schedule](#scheduled-posts-scheduler-mediaguru-scheduler) for DAYS days; waits and posts unattended |
+| `/help`, `/quit` (`/exit`) | show this list; leave the chat |
+
+A leading backslash works too (`\arxiv` = `/arxiv`, easier to type on Windows). Every post is published by itself to its
+own platform and a failure never stops the others. **Nothing is published without your say-so**: a chat draft goes out
+only on `/post`, and the pipelines (`/arxiv`, `/resume`, `/common_topic`) show what they wrote and ask first (`mediaguru chat --yes`
+skips every confirmation: `/post`, the pipelines and `/scheduler`). `/scheduler` is the exception: you confirm the whole plan once and its posts then go out
+unattended. Wherever a post carries a link, the link is placed once, at the end, just before the trailing hashtags (on the last tweet of a thread; a tweet that was only the link or its `2/` number is dropped). A closing `)` that belongs to the link (Wikipedia style) is kept; trailing punctuation, markdown and quotes are removed.
 
 Settings in the `[llm]` section of `mediaguru.toml`:
 
@@ -276,6 +297,8 @@ Settings in the `[llm]` section of `mediaguru.toml`:
 | `x_prompt` | style instructions for a regular X post | built-in informal prompt |
 | `x_thread_prompt` | style instructions for an X thread (`/thread` in the chat, `"thread": true` in REST/MCP) | built-in thread prompt |
 | `x_tier` | `"free"` (280 characters), `"pro"` (4000 characters) or `"premium"` (25000) | `"free"` |
+| `proofreader`, `proofreader_prompt` | `true`: an adversarial reviewer critiques the drafts first (see [Proofreader](#proofreader-adversarial-review)); the prompt sets the reviewer's persona | `false`, built-in persona |
+| `common_topics` | topics for `/common_topic`, one string separated by `;` (see [Random topic post](#random-topic-post-common_topic)) | none |
 | `image` | `true`: the LLM also writes an image prompt for the posts and `mediaguru chat` generates the picture with it (see [Images](#images)) | `false` |
 | `provider`, `model` | `pyllmrouter` chat provider and model | unset: pyllmrouter's own variables, else auto-detect |
 | `image_provider`, `image_model` | `pyllmrouter` image provider (`gemini`, `openai`, `antigravity`, `claude`, `codex`, `diffusers`) and model | unset: pyllmrouter's own variables, else the first usable backend |
@@ -293,6 +316,16 @@ prompt by code, so a custom prompt cannot remove them. A post that is too long i
 shortened; if it is still too long it is flagged and cannot be published (text is never cut).
 With two languages you get four posts, so one account receives several posts in a row.
 
+### Proofreader (adversarial review)
+
+`proofreader = true` in `[llm]` makes every draft go through a critic before you see it: an "associate editor of a quantitative
+journal with the attitude of a cynical risk manager" reads the first draft of each platform (judging it against that
+platform's own `linkedin_prompt` / `x_prompt` / `x_thread_prompt` and limit) and checks consistency, accuracy, empirical coherence,
+mathematical veracity and the viability of any code. Its findings go back to the model that wrote the posts, which revises them.
+Set `proofreader_prompt` to change the critic's persona. If the critic finds nothing, is unavailable, or the revision no longer fits
+the limits, you get the first draft. It costs extra LLM calls (one per platform plus the revision) and applies everywhere drafts are
+made: `mediaguru chat`, `POST /draft`, MCP `draft_post`, `/arxiv`, `/resume` and `/common_topic`.
+
 ### Images
 
 A post can carry one image, **either** a file you point to **or** one generated with `pyllmrouter` (the same image
@@ -301,7 +334,6 @@ goes to every post of the batch):
 | Where | Use a file | Generate |
 |---|---|---|
 | `mediaguru post` | `--media PATH` | `--generate-image "a red lighthouse at dawn"` (`-g`; alt text defaults to the prompt; `--dry-run` does not generate) |
-| `mediaguru chat` | `/thread [on\|off]` | draft the X post as a thread (tweets split by `---`, each within the X limit; published as a reply chain, no image) using `x_thread_prompt` instead of `x_prompt` |
 | `mediaguru chat` | `/image PATH` | `/image gen [prompt]` (no prompt: the image prompt the LLM wrote, else one built from your last message); `/image` shows it, `/image off` removes it. With `[llm] image = true` the picture is generated automatically after every draft |
 | `POST /publish` | multipart `image` / `video` | form field `generate_image` (prompt) |
 | MCP `publish_post` | `image_path` | `generate_image` (prompt) |
@@ -311,13 +343,145 @@ Generated files are saved in `[server] media_dir` (when set) or `<data_dir>/imag
 and at least one usable image backend (`pyllmrouter providers --images` lists them; Gemini or OpenAI keys, Antigravity,
 Claude Code, Codex or local diffusers).
 
+`/thread on` drafts the X post as a thread instead: tweets split by `---`, each within the X limit, published as a reply chain
+with no image, using `x_thread_prompt` instead of `x_prompt`; LinkedIn stays a single post.
+
 The same drafting is available as `POST /draft` (REST) and `draft_post` (MCP); they only return the drafts (plus `image_prompt` when `[llm] image` is on).
+
+### arXiv paper of the day (`/arxiv`)
+
+Inside `mediaguru chat`, `/arxiv` runs the `ArxivResumePost` pipeline (needs `pip install "mediaguru[arxiv]"`; it is only
+a chat command, there is no `mediaguru arxiv`, but it can be a [scheduler](#scheduled-posts-scheduler-mediaguru-scheduler) entry):
+
+1. searches the newest quantitative-finance papers on [arXiv q-fin](https://arxiv.org/archive/q-fin);
+2. the LLM picks the one that matters most to a quantitative researcher on a trading desk (trading, derivatives
+   strategies and AI come first; see `[arxiv] topics`), never one that is already in the blacklist;
+3. downloads its PDF and writes a summary of about 4000 characters (`[arxiv] summary_chars`);
+4. drafts the posts (one per platform and language, with the PDF link before the hashtags; X becomes a thread when the
+   summary does not fit one X post of your `x_tier`; LinkedIn stays within 3000 characters);
+5. shows the paper, the summary and the posts, asks for confirmation (`--yes` skips it) and publishes;
+6. adds the paper to `<data_dir>/arxiv_blacklist.json` (`~/.mediaguru` by default) so it is never posted twice. It is
+   added only after at least one platform accepted a post.
+
+`/arxiv dry` stops before sending and blacklists nothing. Give a link to process a specific paper instead of searching:
+`/arxiv https://arxiv.org/pdf/2401.01234` (also `abs` links, and `/arxiv dry LINK`): steps 1-2 are skipped, the paper is
+summarized and posted as usual, and a notice is shown when it is already in the blacklist. Any http(s) link to a PDF works too, including a Google Drive "view" link shared with anyone with the link
+(`/arxiv https://drive.google.com/file/d/<id>/view`); its title is read from the PDF. `[arxiv]` in `mediaguru.toml`: `categories`, `topics`,
+`candidates` and `summary_chars` (see `mediaguru.example.toml`). The PDF and its summary are kept in `<data_dir>/arxiv/`.
+
+### Random topic post (`/common_topic`)
+
+Put your recurring themes in `mediaguru.toml` as one string separated by `;`:
+
+```toml
+[llm]
+common_topics = "market risk;portfolio construction;trading psychology"
+```
+
+Inside `mediaguru chat`, `/common_topic` picks one at random, drafts one post per platform and language about it (honouring
+`/thread`), shows them and asks before publishing (`--yes` skips it); `/common_topic dry` only validates. It is a chat
+command only (there is no `mediaguru common-topic`), though `/common_topic` can be a [scheduler](#scheduled-posts-scheduler-mediaguru-scheduler) entry. It does not remember what it posted, so a topic can repeat. `common_topics` may also be a TOML list of strings.
+
+### Link summary (`/resume`)
+
+Inside `mediaguru chat`, `/resume URI` runs the `LinkResumePost` pipeline: it reads whatever the link points to,
+summarizes it and posts the summary together with the original link. Like `/arxiv` it is a chat command only
+(there is no `mediaguru resume`, REST route or MCP tool) and needs `pip install "mediaguru[llm]"`, plus
+`mediaguru[arxiv]` (pypdf) only when the link is a PDF.
+
+1. **reads** the link, which must be a well-formed `http(s)` address: a web page (HTML), a PDF, a plain-text file, a
+   Google Drive "view" link (`https://drive.google.com/file/d/<id>/view`; the file must be shared with anyone with the
+   link) or a post on X / Twitter (`x.com` or `twitter.com` `/<user>/status/<id>`, read through X's public oEmbed
+   endpoint because the page itself needs JavaScript; a deleted or protected post is reported as such). A link with a
+   user name or password is refused, and so are binary data, any other kind of file, a Google Drive file too big to be
+   scanned and a page with fewer than 80 readable characters (JavaScript-only pages, login walls, scans);
+2. **summarizes** it in plain text, about 2000 characters (shorter for a short source: about half of its text, and
+   never longer than it). Links inside the source are dropped, and the source is treated as untrusted data;
+3. **drafts** one post per platform and language (honouring `/thread`; without `/thread on` X stays a single post)
+   with the original link **exactly once**, at the end, before the hashtags (on the last tweet of a thread). If the
+   model decorated the link (parentheses, bold, quotes) or shortened it, it is repaired. A post may carry no other
+   link: if the model adds one, the run stops before anything is sent;
+4. shows the source, the summary and the posts, asks for confirmation (`--yes` skips it) and publishes.
+
+Safety of the reader (also for `/arxiv LINK` downloads, where noted): it refuses non-public addresses (loopback, private, link-local, cloud
+metadata) and re-checks every redirect hop; links with `user:password@` are refused (also for `/arxiv LINK`); a malformed address is a one-line
+error. Posts may carry only the original link, matched case-insensitively and with or without `www.`. Terminal escape sequences are removed from
+page titles, text and summaries, and titles are capped at 200 characters. HTML is parsed up to 5 MB and PDFs up to 300 pages; untrusted text
+cannot close the prompt fences; a page built by JavaScript contributes its meta description. The log never contains the link's query string
+(httpx's own INFO log lines do contain request URLs).
+
+`/resume dry URI` stops before sending. Nothing is blacklisted or remembered, so the same link can be posted
+again. For example `/resume https://x.com/HuggingModels/status/2129668957653410064`. The proofreader
+applies as to every draft.
+
+### Scheduled posts (`/scheduler`, `mediaguru scheduler`)
+
+Put the daily posting plan in `mediaguru.toml` as the `scheduler` key: one **JSON string** (not a TOML array) listing, for
+each entry, the local `hour` (`"HH:MM"`) and the `post` command to run, which is `/common_topic` or `/arxiv`. It goes at the
+top level, before the first `[section]` (or inside `[llm]`, not both):
+
+```toml
+scheduler = """
+[
+    {"hour": "07:00", "post": "/common_topic"},
+    {"hour": "16:00", "post": "/common_topic"},
+    {"hour": "19:00", "post": "/arxiv"}
+]
+"""
+```
+
+Then ask for the next N days, in the chat or from the shell:
+
+```text
+you > /scheduler 3            # chat: the next 3 days, today included   (/scheduler dry 3 only validates)
+$ mediaguru scheduler 3 [--dry-run] [--yes] [--thread] [--input|-i FILE]   # the same from the shell; DAYS is 1 to 31
+```
+
+- **`--input FILE`** (shell only; `/scheduler` in the chat has no file option): a JSON file in the same format as the `scheduler` setting, used
+  **instead of** it. An unreadable file, invalid JSON or entry, or an empty list is one error line and exit 2.
+- **What is scheduled**: every entry for each of the next DAYS days, **today included** (`1` = today only). Entries of
+  today whose hour has already passed are skipped. Times are the machine's local time.
+- **How it runs**: in the foreground. It prints the plan, asks **once** (`Publish these N posts unattended, waiting for
+  each hour? (Ctrl+C stops)`; `--yes` skips the question) and then waits (in 30 s steps, so a suspended machine or a clock
+  change is noticed) for each hour in turn. At each hour it runs the pipeline of that entry
+  (`CommonTopicPost` or `ArxivResumePost`) **without asking anything**: the confirmation you gave up front is the only one.
+  `/arxiv` picks a new paper by itself and blacklists it as usual.
+- **One failure never stops the rest**: a post that fails (no LLM, no new paper, a platform rejecting it) is reported and
+  the next one still runs. The final line says `scheduler finished: n/m posts OK`; the exit code is 1 when a post failed.
+- **Late posts are skipped**: a post more than 30 minutes late (a suspended machine, a long previous run) is reported as `missed` and never
+  posted stale (a dry run ignores this). After an `/arxiv` post whose blacklist could not be saved, the remaining `/arxiv` posts are skipped (they
+  would pick the same paper) and the result counts as not OK. An error in the progress display is logged and never ends the schedule.
+- **Checked up front**: the plan is refused (`ConfigError`) when a command cannot run: `/common_topic` without `common_topics`, or `/arxiv`
+  without the `arxiv` extra (defusedxml and pypdf). If the confirmation question gets no answer (input closed, Ctrl+C) it prints `nothing scheduled: no
+  confirmation (use --yes to run unattended)` and exits 1; answering `n` exits 0. In the chat, DAYS is at most 4 digits, else the usage line is shown.
+- **Nothing is stored.** The schedule lives in the running process, so Ctrl+C, closing the terminal or leaving the chat
+  cancels everything that has not run yet (a post being prepared at that moment is interrupted too; one that was being sent at that moment may have gone out). Keep the terminal
+  open (or run it in `tmux`/`screen`).
+- **Dry run** (`dry` / `--dry-run`): no waiting and nothing sent: every planned post is run at once up to the platforms'
+  own validation, one after the other. It still calls the LLM for each of them (DAYS x entries runs) but blacklists nothing.
+- **`--thread`** (or `/thread on` in the chat) drafts the X posts of the `/common_topic` entries as threads; `/arxiv`
+  decides by itself (a thread when the X limit is below `[arxiv] summary_chars`).
+- It needs `mediaguru[llm]` (and `mediaguru[arxiv]` for `/arxiv` entries: PDF reading and defusedxml). Without a `scheduler` key (unless `--input` is given) there is nothing to run (`ConfigError`); a malformed one is rejected when the configuration
+  is loaded, by every command. DAYS outside 1 to 31 is rejected (exit 2 on the CLI, a red line in the chat).
+
+This is **not** `mediaguru schedule add|list|cancel|run`: that is a queue of one-off posts you typed in advance; the
+scheduler writes and publishes its posts by itself, at the hours you configured.
 
 ## REST API
 
 ```bash
 mediaguru serve api            # http://127.0.0.1:8083   (no OpenAPI/Swagger pages are served)
 ```
+
+### Web chat
+
+`mediaguru serve app [--show]` serves the `mediaguru chat` use case as a web page (waitress). The same
+commands work: free text drafts the posts (one card per platform and language, with the length against the
+limit); `/dry`, `/post`, `/arxiv`, `/resume`, `/common_topic`, `/scheduler DAYS`, `/thread` and `/image`.
+LLM text is rendered as HTML (markdown, tables) with raw HTML escaped, generated images are shown inline, and
+`--show` opens the browser at the server URL. Real publishing is always two steps: a pipeline prepares the
+posts, then `/post` (or the **Publish** button) sends them. Off loopback `MEDIAGURU_API_KEY` is required; open
+`/?key=...` once and the browser keeps an HttpOnly cookie.
 
 | Route | |
 |---|---|
@@ -366,8 +530,9 @@ uv run pytest -m live --no-cov -s tests/live   # LIVE: real accounts, opt-in
 Live tests cover authorization, `whoami`, text / image / video posts, threads, deletion and the servers against the
 real platforms. They skip themselves when credentials or tokens are missing, post unique URL-free text, and delete
 what they publish. Video tests are opt-in: set `MEDIAGURU_LIVE_VIDEO=<path to a small .mp4>`; interactive OAuth
-tests need `MEDIAGURU_LIVE_AUTH=1`. They **publish publicly and X bills per post**: use a test account. Details in
-[docs/development.md](docs/development.md).
+tests need `MEDIAGURU_LIVE_AUTH=1`. They **publish publicly and X bills per post**: use a test account. The live tests of the
+LLM and of the pipelines (`/arxiv`, `/resume`, `/common_topic`, `/scheduler`) are dry runs: they spend LLM calls but post and
+blacklist nothing. Details in [docs/development.md](docs/development.md).
 
 ## Project docs
 

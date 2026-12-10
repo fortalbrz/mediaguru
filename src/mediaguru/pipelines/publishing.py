@@ -1,0 +1,120 @@
+"""Publishing step shared by the pipelines: send drafted posts, one per platform and language."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Collection, Sequence
+from dataclasses import replace
+
+from mediaguru.client import MediaGuru
+from mediaguru.drafting import Draft, place_links, trim_url
+from mediaguru.errors import MediaGuruError
+from mediaguru.models import Post, PostResult
+
+logger = logging.getLogger(__name__)
+
+
+async def _send(mg: MediaGuru, d: Draft, *, dry_run: bool) -> list[PostResult]:
+    """Send (or validate) one draft; thread drafts go out as a reply chain on X."""
+    if d.thread:
+        reports = await mg.apost_thread(d.parts, dry_run=dry_run)
+        answers = [r for rep in reports for r in rep.results]
+        if len(reports) < len(d.parts):  # the chain stops at the first failure, which is already in ``answers``
+            answers.append(PostResult("x", ok=False, error=f"{len(d.parts) - len(reports)} tweet(s) not sent"))
+        return answers
+    return list((await mg.apost(d.text, to=[d.platform], dry_run=dry_run)).results)
+
+
+async def publish_drafts(
+    mg: MediaGuru, drafts: Sequence[Draft], *, dry_run: bool = False
+) -> list[tuple[Draft, list[PostResult]]]:
+    """Publish every draft; a failing draft never stops the others.
+
+    Before the first real send, every draft is validated with a dry run (limits, credentials, authorization), so a
+    problem that would make a later draft raise is found while nothing has been sent yet.
+
+    Args:
+        mg: The client.
+        drafts: Posts to send.
+        dry_run: Validate against the platforms and send nothing.
+
+    Returns:
+        ``(draft, results)`` per draft. Once sending has started, an error becomes a failed ``PostResult`` for that
+        draft instead of aborting the rest.
+
+    Raises:
+        MediaGuruError: The pre-flight validation failed (nothing was sent).
+    """  # ruff: ignore[docstring-extraneous-exception]
+    if not dry_run:
+        for d in drafts:
+            await _send(mg, d, dry_run=True)
+    results: list[tuple[Draft, list[PostResult]]] = []
+    for d in drafts:
+        try:
+            answers = await _send(mg, d, dry_run=dry_run)
+        except MediaGuruError as exc:
+            logger.warning("%s post failed: %s", d.platform, exc)
+            answers = [PostResult(d.platform, ok=False, error=str(exc), dry_run=dry_run)]
+        results.append((d, answers))
+    return results
+
+
+_ANY_URL = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def strip_links(text: str, urls: Collection[str]) -> str:
+    """``text`` without the given links (matched whole, so a link that is the start of another is not touched).
+
+    Args:
+        text: A post or a tweet.
+        urls: The links to remove.
+
+    Returns:
+        The text with those links gone and the gap they leave tidied up.
+    """
+    drop = set(urls)
+    if not drop:
+        return text
+    out = _ANY_URL.sub(
+        lambda m: m.group()[len(trim_url(m.group())) :] if trim_url(m.group()) in drop else m.group(), text
+    )
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"[ \t]+([.,;:!?])", r"\1", out)
+    return "\n".join(line.rstrip() for line in out.split("\n")).strip()
+
+
+def ensure_link(draft: Draft, url: str, *, settings: object, drop: Collection[str] = ()) -> Draft:
+    """The draft with ``url`` exactly once (before the hashtags; on the last tweet of a thread), re-validated.
+
+    Args:
+        draft: A drafted post.
+        url: The link every post must carry.
+        settings: The :class:`~mediaguru.config.Settings` used to re-measure and re-validate the post.
+        drop: Other links to remove first (e.g. the model's shortened copy of ``url``).
+
+    Returns:
+        ``draft`` itself when it already is right; otherwise a new draft.
+    """
+    from mediaguru.platforms import build  # noqa: PLC0415
+    from mediaguru.platforms.x import x_weighted_length  # noqa: PLC0415
+
+    parts = draft.parts if draft.thread else (draft.text,)
+    kept = tuple(strip_links(p, {url, *drop} if i < len(parts) - 1 else drop) for i, p in enumerate(parts))
+    if len(kept) > 1:  # a tweet that was only the link (or its "2/" number) is gone, not left empty
+        kept = (*(p for p in kept[:-1] if re.sub(r"^\s*\d+\s*/\s*\d*\s*$", "", p).strip()), kept[-1])
+    on_last = any(trim_url(m.group()) == url for m in _ANY_URL.finditer(kept[-1]))
+    if kept == parts and on_last and sum(p.count(url) for p in parts) == 1:
+        return draft
+    fixed = (*kept[:-1], place_links(kept[-1] if on_last else f"{kept[-1]}\n{url}"))
+    platform = build(draft.platform, settings)  # type: ignore[arg-type]
+    if draft.thread:
+        old = tuple(p for p in draft.problems if not p.startswith("tweet "))  # e.g. "needs at least 2 tweets"
+        problems = old + tuple(
+            f"tweet {i}: {msg}" for i, tweet in enumerate(fixed, 1) for msg in platform.validate(Post(text=tweet))
+        )
+        length = max(x_weighted_length(t) for t in fixed)
+        return replace(draft, text="\n---\n".join(fixed), parts=fixed, length=length, problems=problems)
+    text = fixed[0]
+    length = x_weighted_length(text) if draft.platform == "x" else len(text)
+    return replace(draft, text=text, length=length, problems=tuple(platform.validate(Post(text=text))))

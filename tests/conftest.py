@@ -67,6 +67,7 @@ def _isolated_environment(request: pytest.FixtureRequest, tmp_path: Path, monkey
     if request.node.get_closest_marker("live"):
         return
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("mediaguru.config.DEFAULT_DATA_DIR", str(tmp_path / "default-home"))  # not ~/.mediaguru
     # whatever ./.env loaded; pyllmrouter also loads ./.env into os.environ when it is first imported
     for name in [n for n in os.environ if n.startswith(ISOLATED_PREFIXES)]:
         monkeypatch.delenv(name)

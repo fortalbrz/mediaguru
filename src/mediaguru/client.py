@@ -11,10 +11,9 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import httpx
 
@@ -23,8 +22,12 @@ from mediaguru.config import Settings
 from mediaguru.errors import AuthError, MediaGuruError, PlatformError, ValidationError
 from mediaguru.history import History
 from mediaguru.models import Media, Post, PostResult, Report, Visibility
-from mediaguru.platforms.base import AuthRequest, Platform
 from mediaguru.tokens import Token, TokenStore
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Coroutine, Sequence
+
+    from mediaguru.platforms.base import AuthRequest, Platform
 
 logger = logging.getLogger(__name__)
 
@@ -115,12 +118,12 @@ class MediaGuru:
 
         Raises:
             ValidationError: Missing file or unsupported media type.
-        """  # ruff: ignore[docstring-extraneous-exception]
-        items: list[Any] = [] if media is None else [media] if isinstance(media, (str, Path, Media)) else list(media)
+        """  # noqa: E501  # ruff: ignore[docstring-extraneous-exception]
+        items: list[Any] = [] if media is None else [media] if isinstance(media, (str, Path, Media)) else list(media)  # noqa: E501
         built = tuple(m if isinstance(m, Media) else Media.from_path(m, alt) for m in items)
         return Post(text=text, media=built, visibility=Visibility(visibility), reply_to=reply_to)
 
-    async def apost(
+    async def apost(  # noqa: PLR0913
         self,
         text: str | Post,
         media: str | Path | Media | Sequence[str | Path | Media] | None = None,
@@ -147,10 +150,10 @@ class MediaGuru:
             ConfigError: Unknown platform or missing client credentials.
             AuthError: No token for a requested platform (run ``mediaguru auth <platform>``).
             ValidationError: The post breaks a platform limit (nothing is sent anywhere).
-        """  # ruff: ignore[docstring-extraneous-exception]
-        post = text if isinstance(text, Post) else self.build_post(text, media, alt=alt, visibility=visibility)
+        """  # noqa: E501  # ruff: ignore[docstring-extraneous-exception]
+        post = text if isinstance(text, Post) else self.build_post(text, media, alt=alt, visibility=visibility)  # noqa: E501
         if not post.text.strip() and not post.media:
-            raise ValidationError("empty post: give some text or at least one media file")
+            raise ValidationError("empty post: give some text or at least one media file")  # noqa: TRY003
         targets = self._targets(to)
         problems = [f"{p.title}: {msg}" for p in targets for msg in p.validate(post)]
         if problems:
@@ -189,14 +192,14 @@ class MediaGuru:
             AuthError: X is not authorized.
             ConfigError: X credentials are missing.
         """  # ruff: ignore[docstring-extraneous-exception]
-        from mediaguru.markup import split_thread
-        from mediaguru.platforms.x import x_weighted_length
+        from mediaguru.markup import split_thread  # noqa: PLC0415
+        from mediaguru.platforms.x import x_weighted_length  # noqa: PLC0415
 
         names = tuple(dict.fromkeys(to or ("x",)))
         if names != ("x",):
-            raise ValidationError("threads are only supported on X (to=['x'])")
+            raise ValidationError("threads are only supported on X (to=['x'])")  # noqa: TRY003
         if not text.strip():
-            raise ValidationError("empty thread: give some text")
+            raise ValidationError("empty thread: give some text")  # noqa: TRY003
         chunks = split_thread(text, limit=limit, length=x_weighted_length)
         return await self.apost_thread(chunks, dry_run=dry_run)
 
@@ -208,7 +211,8 @@ class MediaGuru:
             dry_run: Validate every post and send nothing.
 
         Returns:
-            One ``Report`` per post sent (all of them on a dry run); the chain stops at the first failure.
+            One ``Report`` per post sent (all of them on a dry run);
+            the chain stops at the first failure.
 
         Raises:
             ValidationError: No posts, or a post breaks a limit (nothing is sent).
@@ -217,7 +221,7 @@ class MediaGuru:
         """  # ruff: ignore[docstring-extraneous-exception]
         parts = [Post(text=chunk) for chunk in chunks if chunk.strip()]
         if not parts:
-            raise ValidationError("empty thread: give some text")
+            raise ValidationError("empty thread: give some text")  # noqa: TRY003
         x = self.platform("x")
         problems = [f"part {i}: {m}" for i, part in enumerate(parts, 1) for m in x.validate(part)]
         if problems:
@@ -242,7 +246,7 @@ class MediaGuru:
 
         Returns:
             ``ok=True`` when deleted, otherwise a sentinel with ``error``.
-        """  # noqa: E501
+        """
         p = self.platform(platform)
         self._require_token(platform)
         async with self._client() as http:
@@ -287,7 +291,7 @@ class MediaGuru:
                 info["error"] = f"unexpected {type(exc).__name__}"
         return info
 
-    # ------------------------------------------------------------------ OAuth (shared by CLI, API, MCP)
+    # -------------------------------------------------------------- OAuth (shared by CLI, API, MCP)
 
     def begin_auth(self, platform: str) -> AuthRequest:
         """Start an authorization-code flow and remember its state/verifier for :meth:`acomplete_auth`.
@@ -300,13 +304,13 @@ class MediaGuru:
 
         Raises:
             ConfigError: Client credentials missing.
-        """  # ruff: ignore[docstring-extraneous-exception]
+        """  # noqa: E501  # ruff: ignore[docstring-extraneous-exception]
         req = self.platform(platform).authorize()
         now = time.time()
         self._pending = {k: v for k, v in self._pending.items() if now - v[2] < PENDING_TTL}
         self._pending[req.state] = (platform, req.verifier, now)
         while len(self._pending) > MAX_PENDING:
-            del self._pending[next(iter(self._pending))]  # dicts keep insertion order: drop the oldest
+            del self._pending[next(iter(self._pending))]  # dicts keep insertion order: drop the oldest  # noqa: E501
         return req
 
     async def acomplete_auth(self, platform: str, code: str, state: str) -> Token:
@@ -322,10 +326,10 @@ class MediaGuru:
 
         Raises:
             AuthError: Unknown/expired state, or the platform rejected the code.
-        """  # noqa: E501
+        """
         pending = self._pending.pop(state, None)
         if pending is None or pending[0] != platform or time.time() - pending[2] >= PENDING_TTL:
-            raise AuthError("unknown or expired authorization state; start again")
+            raise AuthError("unknown or expired authorization state; start again")  # noqa: TRY003
         async with self._client() as http:
             try:
                 token = await self.platform(platform).exchange(http, code, pending[1])
@@ -372,13 +376,13 @@ class MediaGuru:
         """Resolve platform names (default from settings), dropping duplicates, keeping order."""
         names = tuple(dict.fromkeys(to or self.settings.platforms))
         if not names:
-            raise ValidationError("no platform selected")
+            raise ValidationError("no platform selected")  # noqa: TRY003
         return [self.platform(n) for n in names]
 
     def _require_token(self, platform: str) -> None:
         """Fail fast (raise) when ``platform`` has no token."""
         if self.store.get(platform) is None:
-            raise AuthError(f"{platform} is not authorized; run `mediaguru auth {platform}`")
+            raise AuthError(f"{platform} is not authorized; run `mediaguru auth {platform}`")  # noqa: TRY003
 
     async def _fresh_token(self, http: httpx.AsyncClient, p: Platform, *, stale: Token | None = None) -> Token:
         """Return a usable token, refreshing and persisting when needed.

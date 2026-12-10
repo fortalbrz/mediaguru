@@ -22,7 +22,7 @@ from mediaguru.server import routes
 
 logger = logging.getLogger(__name__)
 
-KINDS = ("api", "mcp")
+KINDS = ("api", "mcp", "app")
 STARTUP_TIMEOUT = 30.0
 
 
@@ -43,11 +43,26 @@ def is_loopback(host: str) -> bool:
         return False
 
 
-def serve(kind: str, settings: Settings | None = None, *, mg: MediaGuru | None = None) -> None:
-    """Serve the REST API or the MCP server until interrupted (blocks).
+def browse_url(settings: Settings) -> str:
+    """URL a browser should open for the server bound to ``settings`` (a wildcard address becomes localhost)."""
+    host = "localhost" if settings.host in {"", "0.0.0.0", "::"} else settings.host  # noqa: S104
+    return f"http://{f'[{host}]' if ':' in host else host}:{settings.port}/"
+
+
+def serve(
+    kind: str,
+    settings: Settings | None = None,
+    *,
+    mg: MediaGuru | None = None,
+    show: bool = False,
+    opener: Callable[[str], object] | None = None,
+) -> None:
+    """Serve the REST API, the MCP server or the web chat until interrupted (blocks).
 
     Args:
-        kind: ``"api"`` or ``"mcp"``.
+        kind: ``"api"``, ``"mcp"`` or ``"app"`` (the web chat).
+        show: Open the server URL in the browser once it is listening.
+        opener: Opens a URL (default ``webbrowser.open``; tests inject a fake).
         settings: Settings (default ``mg.settings`` or :meth:`Settings.load`); host/port come from here.
         mg: Existing client (default: built from the settings).
 
@@ -56,6 +71,10 @@ def serve(kind: str, settings: Settings | None = None, *, mg: MediaGuru | None =
     server, close = make_server(kind, active, mg=mg)
     # Configured host/port: waitress binds several sockets for ``localhost`` and then has no single effective_*.
     logger.info("serving %s on http://%s:%s", kind, active.host, active.port)
+    if show:  # the socket is already bound, so the browser's connection waits for ``run`` below
+        import webbrowser  # noqa: PLC0415
+
+        (opener or webbrowser.open)(browse_url(active))
     try:
         server.run()
     except KeyboardInterrupt:
@@ -74,7 +93,7 @@ def make_server(
     """Build (but do not run) the waitress server.
 
     Args:
-        kind: ``"api"`` or ``"mcp"``.
+        kind: ``"api"``, ``"mcp"`` or ``"app"``.
         settings: Settings; see :func:`serve`.
         mg: Existing client.
         port: Override the port (0 picks a free one; used by tests).
@@ -110,14 +129,15 @@ def make_server(
 
 def _load(kind: str) -> tuple[Callable[..., Any], Callable[..., Any]]:
     """Import the framework lazily; a missing extra becomes a ``ConfigError`` with the install hint."""
-    target = "mediaguru.server.api" if kind == "api" else "mediaguru.server.mcp"
+    target = {"api": "mediaguru.server.api", "mcp": "mediaguru.server.mcp", "app": "mediaguru.server.webchat"}[kind]
     try:
-        import_module("a2wsgi")
+        for name in ("a2wsgi", *(("fastapi", "markdown_it") if kind == "app" else ())):
+            import_module(name)
         create_server = import_module("waitress").create_server
         module = import_module(target)
     except ImportError as exc:
         raise ConfigError(f'missing dependency {exc.name!r}: pip install "mediaguru[{kind}]"') from exc
-    return (module.create_app if kind == "api" else module.create_mcp_app), create_server
+    return (module.create_mcp_app if kind == "mcp" else module.create_app), create_server
 
 
 def _bridge(app: Any) -> tuple[Any, Callable[[], None]]:

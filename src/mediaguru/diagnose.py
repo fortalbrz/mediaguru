@@ -195,7 +195,7 @@ def llm_info(settings: Settings) -> dict[str, str | None]:
 
 def _config_findings(path: Path | None, env: Mapping[str, str]) -> tuple[list[Finding], Settings]:
     """Check the config file; returns the findings and the settings to use for the other checks."""
-    fallback = Settings(env=env, data_dir=Path(env.get("MEDIAGURU_HOME", "~/.mediaguru")).expanduser())
+    fallback = Settings(env=env, data_dir=Path(env.get("MEDIAGURU_HOME", "~/.mediaguru")).expanduser())  # noqa: E501
     try:
         file = find_config(path, env)
     except ConfigError as exc:
@@ -238,8 +238,8 @@ def _data_dir_finding(settings: Settings) -> Finding:
     path = settings.data_dir
     probe = next((p for p in (path, *path.parents) if p.exists()), None)
     if probe is not None and probe.is_dir() and os.access(probe, os.W_OK):
-        return Finding("ok", "Data dir", f"{path}{'' if path.exists() else ' (created on first use)'}")
-    return Finding("error", "Data dir", f"{path} is not writable", "fix permissions or set MEDIAGURU_HOME")
+        return Finding("ok", "Data dir", f"{path}{'' if path.exists() else ' (created on first use)'}")  # noqa: E501
+    return Finding("error", "Data dir", f"{path} is not writable", "fix permissions or set MEDIAGURU_HOME")  # noqa: E501
 
 
 def _platform_findings(settings: Settings) -> list[Finding]:

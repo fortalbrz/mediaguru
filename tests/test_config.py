@@ -239,3 +239,69 @@ def test_x_thread_prompt_and_pro_tier(tmp_path: Path) -> None:
     assert s.x_thread_prompt == "Story mode."
     assert s.x_limit == 4000
     assert Settings.load(None, env={}).x_thread_prompt is None
+
+
+def test_arxiv_defaults_and_overrides(tmp_path: Path) -> None:
+    s = Settings.load(None, env={})
+    assert (s.arxiv_candidates, s.arxiv_summary_chars) == (30, 4000)
+    assert len(s.arxiv_categories) == 9
+    assert "trading" in s.arxiv_topics
+    cfg = write(
+        tmp_path / "c.toml",
+        '[arxiv]\ncategories = ["q-fin.TR", "q-fin.PR", "q-fin.TR"]\ntopics = ["options", " "]\n'
+        "candidates = 10\nsummary_chars = 2500\n",
+    )
+    s = Settings.load(cfg, env={})
+    assert s.arxiv_categories == ("q-fin.TR", "q-fin.PR")
+    assert s.arxiv_topics == ("options",)
+    assert (s.arxiv_candidates, s.arxiv_summary_chars) == (10, 2500)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "categories = []",
+        'categories = ["cs.AI"]',
+        "categories = [1]",
+        "candidates = 2",
+        "candidates = 500",
+        "candidates = true",
+        'candidates = "30"',
+        "summary_chars = 100",
+        "summary_chars = 99999",
+    ],
+)
+def test_bad_arxiv_settings_raise(tmp_path: Path, body: str) -> None:
+    cfg = write(tmp_path / "c.toml", f"[arxiv]\n{body}\n")
+    with pytest.raises(ConfigError, match="arxiv"):
+        Settings.load(cfg, env={})
+
+
+@pytest.mark.parametrize("body", ['topics = "trading"', "topics = [1]", "topics = 5"])
+def test_arxiv_topics_must_be_a_list_of_strings(tmp_path: Path, body: str) -> None:
+    cfg = write(tmp_path / "c.toml", f"[arxiv]\n{body}\n")
+    with pytest.raises(ConfigError, match="topics"):
+        Settings.load(cfg, env={})
+
+
+def test_arxiv_must_be_a_table(tmp_path: Path) -> None:
+    cfg = write(tmp_path / "c.toml", 'arxiv = "yes"\n')
+    with pytest.raises(ConfigError, match="table"):
+        Settings.load(cfg, env={})
+
+
+def test_proofreader_settings(tmp_path: Path) -> None:
+    s = Settings.load(None, env={})
+    assert s.proofreader is False
+    assert s.proofreader_prompt is None
+    cfg = write(tmp_path / "c.toml", '[llm]\nproofreader = true\nproofreader_prompt = "Be harsh."\n')
+    s = Settings.load(cfg, env={})
+    assert s.proofreader is True
+    assert s.proofreader_prompt == "Be harsh."
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1", "[true]"])
+def test_proofreader_must_be_boolean(tmp_path: Path, value: str) -> None:
+    cfg = write(tmp_path / "c.toml", f"[llm]\nproofreader = {value}\n")
+    with pytest.raises(ConfigError, match="proofreader"):
+        Settings.load(cfg, env={})

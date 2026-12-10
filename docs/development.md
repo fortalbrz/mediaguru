@@ -4,6 +4,7 @@
 
 ```bash
 uv sync                      # core + dev group (includes the api and mcp extras)
+uv sync --all-extras         # also llm (pyllmrouter) and arxiv (pypdf, defusedxml): drafting, the pipelines
 cp .env.example .env         # fill in credentials; .env is git-ignored
 uv run mediaguru --help
 ```
@@ -41,10 +42,10 @@ positional parameters (use keyword-only `*`).
 
 | Kind | Where | Runs | Rules |
 |---|---|---|---|
-| Unit | `tests/` | default `uv run pytest` | offline; inject `httpx.MockTransport`; `tmp_path` for the data dir; coverage ≥ 90 % |
+| Unit | `tests/` (pipelines in `tests/pipelines/`) | default `uv run pytest` | offline; inject `httpx.MockTransport`; `tmp_path` for the data dir; coverage ≥ 90 % |
 | Live | `tests/live/`, `@pytest.mark.live` | `uv run pytest -m live --no-cov -s tests/live` | real accounts, opt-in |
 
-LLM drafting tests inject a fake chat (`DraftSession(settings, chat_factory=...)` or monkeypatch `mediaguru.drafting.default_chat`); no test calls a real LLM.
+LLM drafting tests inject a fake chat (`DraftSession(settings, chat_factory=...)` or monkeypatch `mediaguru.drafting.default_chat`); no test calls a real LLM. The pipeline tests (`tests/pipelines/`) also use `httpx.MockTransport` for arXiv, the pages and X's oEmbed, and never sleep: `SchedulerPost` takes injectable `now` and `sleep` (a fake clock that the fake sleep advances) and `runners` (fake pipelines).
 
 Tests clear every `pyllmrouter`/credential variable per test (`ISOLATED_PREFIXES` in `conftest.py`): importing `pyllmrouter` loads `./.env` into `os.environ`, which would otherwise leak into later tests.
 
@@ -74,6 +75,14 @@ LLM drafting has its own live file, `tests/live/test_live_llm.py`: it only calls
 uv run pytest -m live --no-cov -s tests/live/test_live_llm.py
 ```
 
+The pipelines have `tests/live/test_live_pipelines.py`: `/arxiv`, `/common_topic`, `/resume` (a Drive file, an X post, a web page) and `/scheduler`, all with the proofreader on and as **dry runs**
+(real arXiv, Drive, X oEmbed, LLM and the platforms' own validation, so X/LinkedIn credentials and tokens are needed; nothing is posted or blacklisted). It needs `mediaguru[arxiv]`
+and spends several LLM calls per test; a prerequisite that is missing, or a link that cannot be read from this machine, skips.
+
+```bash
+uv run pytest -m live --no-cov -s tests/live/test_live_pipelines.py
+```
+
 Video live tests are opt-in: without `MEDIAGURU_LIVE_VIDEO=<path to a small .mp4>` they skip (a valid MP4 cannot be
 built portably in code).
 
@@ -86,6 +95,7 @@ console. Live runs publish to the real, public account.
 ```bash
 uv run mediaguru serve api    # http://127.0.0.1:8083  (no OpenAPI/Swagger pages)
 uv run mediaguru serve mcp    # http://127.0.0.1:8083/mcp
+uv run mediaguru serve app --show   # web chat at http://127.0.0.1:8083/ (opens the browser)
 # authorize in a browser:      http://127.0.0.1:8083/linkedin/auth  and  /x/auth
 ```
 

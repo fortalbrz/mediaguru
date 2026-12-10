@@ -19,7 +19,19 @@ echo - install on venv
 for %%f in ("%~dp0dist\mediaguru-*.whl") do uv pip install --force-reinstall --no-deps "%%f[all]"
 
 echo - install on system
+for %%f in ("%~dp0dist\mediaguru-*.whl") do uv pip install --system "%%f[all]"
+
 for %%f in ("%~dp0dist\mediaguru-*.whl") do uv pip install --system --no-deps --force-reinstall "%%f[all]"
+
+echo - config
+set "MG_HOME=%MEDIAGURU_HOME%"
+if not defined MG_HOME set "MG_HOME=%USERPROFILE%\.mediaguru"
+if exist "%~dp0mediaguru.toml" (
+    if not exist "%MG_HOME%\" mkdir "%MG_HOME%"
+    copy /y "%~dp0mediaguru.toml" "%MG_HOME%\config.toml"
+) else (
+    echo   no mediaguru.toml here, nothing to copy
+)
 
 echo ------------------------------------
 mediaguru --version

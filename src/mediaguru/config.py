@@ -14,11 +14,13 @@ Lookup order for the file: explicit ``path`` argument, ``$MEDIAGURU_CONFIG``, ``
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -31,18 +33,87 @@ DEFAULT_X_SCOPES = ("tweet.read", "tweet.write", "users.read", "media", "offline
 DEFAULT_LINKEDIN_SCOPES = ("openid", "profile", "w_member_social")
 DEFAULT_LINKEDIN_VERSION = "202611"  # YYYYMM; LinkedIn sunsets versions after ~12 months.
 LINKEDIN_LIMIT = 3000  # characters of a LinkedIn post (always enforced, also when drafting)
+ARXIV_CATEGORIES = (
+    "q-fin.CP",
+    "q-fin.EC",
+    "q-fin.GN",
+    "q-fin.MF",
+    "q-fin.PM",
+    "q-fin.PR",
+    "q-fin.RM",
+    "q-fin.ST",
+    "q-fin.TR",
+)  # every q-fin archive subject (https://arxiv.org/archive/q-fin)
+ARXIV_TOPICS = ("trading", "derivatives strategies", "artificial intelligence and machine learning")
 X_LIMITS = {
     "free": 280,
     "pro": 4000,
     "premium": 25000,
 }  # weighted characters per X account tier (pro/premium: see api-reference.md)
+_ARXIV_CATEGORY_RE = re.compile(r"^q-fin\.[A-Z]{2}$")
 _LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")  # BCP-47 subset: "pt", "pt-BR"
+_HOUR_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")  # "7:05", "07:05", "19:00"
+SCHEDULER_POSTS = ("/common_topic", "/arxiv")  # what a ``scheduler`` entry can post
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleEntry:
+    """One line of the ``scheduler`` setting: post something every day at a given local time.
+
+    Attributes:
+        hour: Local time of day.
+        post: What to post: one of :data:`SCHEDULER_POSTS` (the chat commands of the same name).
+    """
+
+    hour: time
+    post: str
+
+
+def parse_schedule(raw: object) -> tuple[ScheduleEntry, ...]:
+    """A schedule (JSON: a list of ``{"hour": "HH:MM", "post": "/command"}``; the ``scheduler`` setting or a file).
+
+    Args:
+        raw: The JSON text (None or blank: no schedule).
+
+    Returns:
+        The entries, validated and sorted by time of day.
+
+    Raises:
+        ConfigError: Not JSON, not a list of ``{"hour", "post"}`` objects, a bad hour or an unknown post command.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return ()
+    if not isinstance(raw, str):
+        raise ConfigError('scheduler must be a JSON string: [{"hour": "07:00", "post": "/common_topic"}, ...]')  # noqa: TRY003
+    try:
+        items = json.loads(raw)
+    except ValueError as exc:
+        raise ConfigError(f"scheduler is not valid JSON: {exc}") from exc  # noqa: TRY003
+    if not isinstance(items, list):
+        raise ConfigError("scheduler must be a JSON list of objects")  # noqa: TRY003
+    entries = []
+    for n, item in enumerate(items, 1):
+        if not isinstance(item, dict) or set(item) != {"hour", "post"}:
+            raise ConfigError(f'scheduler entry {n} must be an object with "hour" and "post": {item!r}')  # noqa: TRY003
+        match = _HOUR_RE.match(str(item["hour"]).strip())
+        if not match:
+            raise ConfigError(f'scheduler entry {n}: "hour" must be HH:MM (00:00-23:59), got {item["hour"]!r}')  # noqa: TRY003
+        post = " ".join(str(item["post"]).split())
+        if post not in SCHEDULER_POSTS:
+            raise ConfigError(f'scheduler entry {n}: "post" must be one of {SCHEDULER_POSTS}, got {item["post"]!r}')  # noqa: TRY003
+        entries.append(ScheduleEntry(time(int(match.group(1)), int(match.group(2))), post))
+    return tuple(sorted(entries, key=lambda e: e.hour))
 
 
 EXAMPLE_TOML = """\
 # NO secrets here: X_CLIENT_ID/_SECRET and LINKEDIN_CLIENT_ID/_SECRET are environment variables.
 data_dir = "~/.mediaguru"          # tokens.json, queue.json, history.jsonl
 platforms = ["x", "linkedin"]      # default targets of `mediaguru post`
+# `scheduler`: what `/scheduler DAYS` (chat) and `mediaguru scheduler DAYS` post every day, at local times, unattended.
+# A JSON list; "post" is "/common_topic" or "/arxiv". Uncomment all three lines:
+# scheduler = \"\"\"
+# [{"hour": "07:00", "post": "/common_topic"}, {"hour": "19:00", "post": "/arxiv"}]
+# \"\"\"
 
 [server]
 host = "127.0.0.1"
@@ -68,12 +139,21 @@ languages = ["pt-BR", "en-US"]     # one post per language and platform; the fir
 # linkedin_prompt = "..."          # style instructions (the 3000-character limit is always enforced)
 # x_prompt = "..."                 # style instructions for a regular X post
 # x_thread_prompt = "..."          # style instructions for an X thread (`/thread` in chat, "thread": true in REST/MCP)
+# common_topics = "market risk;portfolio construction"   # topics for `/common_topic` in chat, separated by ";"
+proofreader = false                # true: an adversarial reviewer critiques the first drafts, then the drafts are revised
+# proofreader_prompt = "..."       # the reviewer's persona (default: quantitative-journal editor + cynical risk manager)
 x_tier = "free"                    # "free" (280 characters), "pro" (4000 characters) or "premium" (25000)
 image = false                      # true: the LLM also writes an image prompt; `mediaguru chat` generates it
 # image_provider = "gemini"        # pyllmrouter image provider: gemini, openai, antigravity, claude, codex, diffusers
 # image_model = ""                 # unset: the provider's default
 # Unset provider/model/image_* keys are left to pyllmrouter's own variables (LLMROUTER_PROVIDER, CLAUDE_MODEL,
 # GEMINI_MODEL, LLMROUTER_IMAGE_PROVIDER, GEMINI_IMAGE_MODEL, OPENAI_IMAGE_MODEL ...), see .env.example.
+
+[arxiv]                                 # `/arxiv` in `mediaguru chat` (pip install "mediaguru[arxiv]")
+# categories = ["q-fin.TR", "q-fin.PR"] # arXiv q-fin subjects to search; default: all nine
+# topics = ["trading", "derivatives strategies", "artificial intelligence and machine learning"]  # preferred topics
+# candidates = 30                       # recent papers ranked per search (5-100)
+# summary_chars = 4000                  # target length of the paper summary (500-20000)
 """  # noqa: E501
 
 
@@ -109,10 +189,19 @@ class Settings:
         linkedin_prompt: Style prompt for LinkedIn drafts (None: built-in default).
         x_prompt: Style prompt for X drafts (None: built-in default).
         x_thread_prompt: Style prompt for X thread drafts (None: built-in default).
+        proofreader: Whether an adversarial reviewer critiques the first drafts and the drafting agent revises them
+            (``[llm] proofreader``).
+        proofreader_prompt: Persona/instructions of that reviewer (None: the built-in quantitative-journal editor).
+        common_topics: Topics ``/common_topic`` picks from at random (``[llm] common_topics``, ``";"``-separated).
+        scheduler: What ``/scheduler DAYS`` posts, and when each day (``scheduler``, a JSON list), in time order.
         x_tier: ``"free"`` (280), ``"pro"`` (4000) or ``"premium"`` (25000) X characters.
         create_image: Whether drafting also asks for an image prompt (chat then generates the picture).
         image_provider: ``pyllmrouter`` image provider (None: its own environment/auto-detection).
         image_model: Model of that image provider (None: its default / ``*_IMAGE_MODEL``).
+        arxiv_categories: arXiv ``q-fin`` subjects the ``/arxiv`` pipeline searches (``[arxiv] categories``).
+        arxiv_topics: Topics the pipeline prefers when choosing an article (``[arxiv] topics``).
+        arxiv_candidates: Recent articles fetched and ranked per search (``[arxiv] candidates``).
+        arxiv_summary_chars: Target length of the article summary (``[arxiv] summary_chars``).
         env: Environment used for secrets and token overrides (injectable in tests).
     """
 
@@ -133,10 +222,18 @@ class Settings:
     linkedin_prompt: str | None = None
     x_prompt: str | None = None
     x_thread_prompt: str | None = None
+    common_topics: tuple[str, ...] = ()
+    scheduler: tuple[ScheduleEntry, ...] = ()
+    proofreader: bool = False
+    proofreader_prompt: str | None = None
     x_tier: str = "free"
     create_image: bool = False
     image_provider: str | None = None
     image_model: str | None = None
+    arxiv_categories: tuple[str, ...] = ARXIV_CATEGORIES
+    arxiv_topics: tuple[str, ...] = ARXIV_TOPICS
+    arxiv_candidates: int = 30
+    arxiv_summary_chars: int = 4000
     env: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False, compare=False)
 
     @property
@@ -221,11 +318,11 @@ class Settings:
             try:
                 raw = tomllib.loads(file.read_text(encoding="utf-8"))
             except (OSError, tomllib.TOMLDecodeError) as exc:
-                raise ConfigError(f"cannot read config {file}: {exc}") from exc
+                raise ConfigError(f"cannot read config {file}: {exc}") from exc  # noqa: TRY003
         try:
             return _build(raw, env, data_dir)
         except (TypeError, ValueError, AttributeError) as exc:
-            raise ConfigError(f"invalid value in config {file or 'defaults'}: {exc}") from exc
+            raise ConfigError(f"invalid value in config {file or 'defaults'}: {exc}") from exc  # noqa: TRY003
 
 
 def read_dotenv(path: str | Path = ".env") -> dict[str, str]:
@@ -292,6 +389,14 @@ def _find_file(path: str | Path | None, env: Mapping[str, str], data_dir: Path) 
     return None
 
 
+def _flag(table: dict[str, Any], key: str) -> bool:
+    """A boolean ``[llm]`` option (default false)."""
+    value = table.get(key, False)
+    if not isinstance(value, bool):
+        raise ConfigError(f"[llm] {key} must be true or false")  # noqa: TRY003
+    return value
+
+
 def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Settings:
     """Map the parsed TOML onto ``Settings``, validating types."""
     server, http = raw.get("server", {}), raw.get("http", {})
@@ -303,9 +408,31 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
     x_tier = str(llm.get("x_tier", "free"))
     if x_tier not in X_LIMITS:
         raise ConfigError(f"[llm] x_tier must be one of {tuple(X_LIMITS)}, got {x_tier!r}")
-    image = llm.get("image", False)
-    if not isinstance(image, bool):
-        raise ConfigError("[llm] image must be true or false")
+    raw_topics = llm.get("common_topics", "")
+    if isinstance(raw_topics, str):
+        raw_topics = raw_topics.split(";")
+    if not isinstance(raw_topics, list | tuple) or not all(isinstance(t, str) for t in raw_topics):
+        raise ConfigError('[llm] common_topics must be a string of topics separated by ";"')  # noqa: TRY003
+    common_topics = tuple(dict.fromkeys(t.strip() for t in raw_topics if t.strip()))
+    if "scheduler" in raw and "scheduler" in llm:
+        raise ConfigError("scheduler is set both at the top level and in [llm]: keep one")  # noqa: TRY003
+    scheduler = parse_schedule(raw.get("scheduler", llm.get("scheduler")))
+    arxiv = raw.get("arxiv", {})
+    if not isinstance(arxiv, dict):
+        raise ConfigError("[arxiv] must be a table")  # noqa: TRY003
+    categories = tuple(dict.fromkeys(arxiv.get("categories", ARXIV_CATEGORIES)))
+    if not categories or not all(isinstance(c, str) and _ARXIV_CATEGORY_RE.match(c) for c in categories):
+        raise ConfigError(f"[arxiv] categories must be q-fin subjects such as 'q-fin.TR', got {categories!r}")  # noqa: TRY003
+    raw_topics_arxiv = arxiv.get("topics", ARXIV_TOPICS)
+    if not isinstance(raw_topics_arxiv, list | tuple) or not all(isinstance(t, str) for t in raw_topics_arxiv):
+        raise ConfigError("[arxiv] topics must be a list of strings")  # noqa: TRY003
+    topics = tuple(t.strip() for t in raw_topics_arxiv if t.strip())
+    candidates, summary_chars = arxiv.get("candidates", 30), arxiv.get("summary_chars", 4000)
+    if not (isinstance(candidates, int) and not isinstance(candidates, bool) and 5 <= candidates <= 100):  # noqa: PLR2004
+        raise ConfigError("[arxiv] candidates must be an integer from 5 to 100")  # noqa: TRY003
+    if not (isinstance(summary_chars, int) and not isinstance(summary_chars, bool) and 500 <= summary_chars <= 20000):  # noqa: PLR2004
+        raise ConfigError("[arxiv] summary_chars must be an integer from 500 to 20000")  # noqa: TRY003
+    image, proofreader = _flag(llm, "image"), _flag(llm, "proofreader")
     host = str(server.get("host", "127.0.0.1"))
     port = int(server.get("port", 8083))
     platforms = tuple(dict.fromkeys(raw.get("platforms", PLATFORMS)))
@@ -332,9 +459,17 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
         linkedin_prompt=str(llm["linkedin_prompt"]) if llm.get("linkedin_prompt") else None,
         x_prompt=str(llm["x_prompt"]) if llm.get("x_prompt") else None,
         x_thread_prompt=str(llm["x_thread_prompt"]) if llm.get("x_thread_prompt") else None,
+        common_topics=common_topics,
+        scheduler=scheduler,
+        proofreader=proofreader,
+        proofreader_prompt=str(llm["proofreader_prompt"]) if llm.get("proofreader_prompt") else None,
         x_tier=x_tier,
         create_image=image,
         image_provider=str(llm["image_provider"]) if llm.get("image_provider") else None,
         image_model=str(llm["image_model"]) if llm.get("image_model") else None,
+        arxiv_categories=categories,
+        arxiv_topics=topics,
+        arxiv_candidates=candidates,
+        arxiv_summary_chars=summary_chars,
         env=env,
     )

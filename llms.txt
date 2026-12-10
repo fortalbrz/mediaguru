@@ -1,8 +1,8 @@
 # mediaguru
 
-> Python library + CLI + local REST API + MCP server that publishes text, Markdown-style formatting, images and video to X (Twitter) and LinkedIn concurrently (`MediaGuru().post("Hello", media="chart.png")`). A failing platform never stops the other: remote failures come back as `PostResult(ok=False, error=...)`, only problems found before any I/O (configuration, missing authorization, invalid post) raise. It can also draft one post per platform and language with an LLM (`mediaguru chat`, `POST /draft`, MCP `draft_post`, via the optional `pyllmrouter` package), generate post images, and set itself up (`mediaguru init`, `mediaguru doctor`).
+> Python library + CLI + local REST API + MCP server that publishes text, Markdown-style formatting, images and video to X (Twitter) and LinkedIn concurrently (`MediaGuru().post("Hello", media="chart.png")`). A failing platform never stops the other: remote failures come back as `PostResult(ok=False, error=...)`, only problems found before any I/O (configuration, missing authorization, invalid post) raise. It can also draft one post per platform and language with an LLM (`mediaguru chat`, `POST /draft`, MCP `draft_post`, via the optional `pyllmrouter` package), generate post images, run ready-made posting pipelines from the chat (`/arxiv`, `/resume`, `/common_topic`, `/scheduler`) and set itself up (`mediaguru init`, `mediaguru doctor`).
 
-Install: `pip install "mediaguru[all] @ git+https://github.com/fortalbrz/mediaguru.git"` (Python >= 3.12; core needs httpx, typer, rich; extras: api, mcp, llm, all; `llm` = pyllmrouter, which drafts posts and generates images).
+Install: `pip install "mediaguru[all] @ git+https://github.com/fortalbrz/mediaguru.git"` (Python >= 3.12; core needs httpx, typer, rich; extras: api, mcp, llm, arxiv, all; `llm` = pyllmrouter, which drafts posts and generates images).
 
 Surfaces: SDK (`MediaGuru`, `Post`, `Media`, `PostResult`, `Report`, `Settings`), CLI `mediaguru`, REST API (FastAPI) and MCP server (FastMCP, streamable HTTP at `/mcp`), both served by waitress through a2wsgi (`mediaguru serve api|mcp`, loopback by default).
 
@@ -10,9 +10,9 @@ Platforms: X (OAuth 2.0 PKCE, 280 weighted characters, 4 images or 1 GIF or 1 vi
 
 Secrets only in environment variables (`X_CLIENT_ID`, `X_CLIENT_SECRET`, `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, optional `MEDIAGURU_API_KEY`); tokens only in `<data_dir>/tokens.json`; neither is ever logged or returned. `./.env` is read; real environment variables win.
 
-Configuration: `mediaguru.toml` (`--config`, `$MEDIAGURU_CONFIG`, `./mediaguru.toml`, `~/.mediaguru/config.toml`): `platforms`, `data_dir`, `[server]`, `[http]`, `[x]`, `[linkedin]`, `[llm]` (languages, provider, model, image, image_provider, image_model, linkedin_prompt, x_prompt, x_thread_prompt, x_tier). Unset `[llm]` provider/model keys fall back to pyllmrouter's own environment variables. Template: `mediaguru.example.toml`, `.env.example`.
+Configuration: `mediaguru.toml` (`--config`, `$MEDIAGURU_CONFIG`, `./mediaguru.toml`, `~/.mediaguru/config.toml`): `platforms`, `data_dir`, `[server]`, `[http]`, `[x]`, `[linkedin]`, `[llm]` (languages, provider, model, image, image_provider, image_model, linkedin_prompt, x_prompt, x_thread_prompt, proofreader, proofreader_prompt, common_topics, x_tier), `[arxiv]` (categories, topics, candidates, summary_chars) and `scheduler` (top level or in `[llm]`: a JSON string listing the daily posts for `/scheduler`). Unset `[llm]` provider/model keys fall back to pyllmrouter's own environment variables. Template: `mediaguru.example.toml`, `.env.example`.
 
-LLM drafting: one instruction produces a professional LinkedIn post and an informal X post (both emoji-rich), one pair per configured language (the first language is primary, the others are localized for a native of that country, not translated). The limits are always enforced and appended to the prompt by code; a too-long post is sent back once to be shortened, then flagged, never truncated. Drafting never publishes; `mediaguru chat` publishes only on `/post`.
+LLM drafting: one instruction produces a professional LinkedIn post and an informal X post (both emoji-rich), one pair per configured language (the first language is primary, the others are localized for a native of that country, not translated). The limits are always enforced and appended to the prompt by code; a too-long post is sent back once to be shortened, then flagged, never truncated. Drafting never publishes: `mediaguru chat` publishes on `/post`, or through a pipeline (`/arxiv`, `/resume`, `/common_topic`) after its own confirmation (`--yes` skips every confirmation). Every link of a draft is moved to the end of the post, before the trailing hashtags. `/scheduler DAYS` (and `mediaguru scheduler DAYS`) posts what the `scheduler` setting lists at its local hours for the next DAYS days (1..31, today included, hours already passed skipped), waiting in the foreground and publishing **unattended** after one up-front confirmation; nothing is persisted, so Ctrl+C or closing the chat cancels what has not run. It is not the `mediaguru schedule` queue (future one-off posts).
 
 Images: a post carries either a file or a pyllmrouter-generated image (`post --generate-image`, chat `/image`, REST `generate_image`, MCP `generate_image`), never both.
 
@@ -32,7 +32,7 @@ Images: a post carries either a file or a pyllmrouter-generated image (`post --g
 
 - [src/mediaguru/client.py](src/mediaguru/client.py): `MediaGuru`: validate, token refresh, concurrent publish, history, OAuth begin/complete (sync wrappers around `apost`, `athread`, `adelete`, `astatus`)
 - [src/mediaguru/models.py](src/mediaguru/models.py): `Post`, `Media`, `PostResult`, `Report`, `Visibility`
-- [src/mediaguru/config.py](src/mediaguru/config.py): `Settings.load()` (TOML + env), limits, `find_config`, `read_dotenv`, `EXAMPLE_TOML`
+- [src/mediaguru/config.py](src/mediaguru/config.py): `Settings.load()` (TOML + env), limits, `ScheduleEntry`, `SCHEDULER_POSTS`, `find_config`, `read_dotenv`, `EXAMPLE_TOML`
 - [src/mediaguru/errors.py](src/mediaguru/errors.py): `MediaGuruError` -> `ConfigError`, `AuthError`, `ValidationError`, `PlatformError`
 - [src/mediaguru/platforms/x.py](src/mediaguru/platforms/x.py): `XPlatform`, `x_weighted_length`
 - [src/mediaguru/platforms/linkedin.py](src/mediaguru/platforms/linkedin.py): `LinkedInPlatform`
@@ -42,18 +42,27 @@ Images: a post carries either a file or a pyllmrouter-generated image (`post --g
 - [src/mediaguru/http.py](src/mediaguru/http.py): `send()`: retries 429/5xx/network, redacts error bodies
 - [src/mediaguru/oauth.py](src/mediaguru/oauth.py): PKCE/state helpers and the loopback callback server
 - [src/mediaguru/markup.py](src/mediaguru/markup.py): Markdown -> Unicode platform text, `split_thread()`
-- [src/mediaguru/scheduler.py](src/mediaguru/scheduler.py): JSON-file queue of future posts
+- [src/mediaguru/scheduler.py](src/mediaguru/scheduler.py): `Scheduler`: JSON-file queue of future one-off posts (`mediaguru schedule add|list|cancel|run`); not the daily scheduler below
 - [src/mediaguru/history.py](src/mediaguru/history.py): append-only JSONL publish log
-- [src/mediaguru/drafting.py](src/mediaguru/drafting.py): `DraftSession`, `Draft`, prompts, reply parser, limit retry (pyllmrouter, lazy)
+- [src/mediaguru/drafting.py](src/mediaguru/drafting.py): `DraftSession`, `Draft`, prompts, reply parser, limit retry, proofreader round, `place_links()` / `trim_url()` (pyllmrouter, lazy)
+- [src/mediaguru/pipelines/arxiv.py](src/mediaguru/pipelines/arxiv.py): `ArxivResumePost`: arXiv q-fin search, LLM selection, PDF download, summary, posts, publish, blacklist (`/arxiv` in chat and in the scheduler; no CLI command of its own)
+- [src/mediaguru/pipelines/common_topic.py](src/mediaguru/pipelines/common_topic.py): `CommonTopicPost`: random `[llm] common_topics` topic, drafted and published (`/common_topic` in chat and in the scheduler; no CLI command of its own)
+- [src/mediaguru/pipelines/link_resume.py](src/mediaguru/pipelines/link_resume.py): `LinkResumePost`: read a web page, PDF, Google Drive file or X post, summarize it (~2000 characters), post it with the original link exactly once, before the hashtags (`/resume` in chat; no CLI command)
+- [src/mediaguru/pipelines/web.py](src/mediaguru/pipelines/web.py): web helpers shared by the pipelines: size-capped `fetch_page()`, Google Drive links, `pdf_text()`, `html_text()`
+- [src/mediaguru/pipelines/publishing.py](src/mediaguru/pipelines/publishing.py): `publish_drafts()`, `ensure_link()` and `strip_links()` shared by the pipelines (dry-run pre-flight, per-draft error isolation, the link exactly once, before the hashtags)
+- [src/mediaguru/pipelines/scheduler.py](src/mediaguru/pipelines/scheduler.py): `SchedulerPost`: plan the `scheduler` setting for the next DAYS days, wait for each hour and run `/common_topic` or `/arxiv` unattended (`/scheduler [dry] DAYS` in chat, `mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]`; `--input` is a JSON file in the `scheduler` format used instead of the setting)
+- [src/mediaguru/pipelines/__init__.py](src/mediaguru/pipelines/__init__.py): package of multi-step pipelines
 - [src/mediaguru/images.py](src/mediaguru/images.py): `agenerate_image()`: pyllmrouter image generation saved to a file
 - [src/mediaguru/diagnose.py](src/mediaguru/diagnose.py): checks behind `mediaguru doctor`, `llm_info()`
 - [src/mediaguru/wizard.py](src/mediaguru/wizard.py): pure helpers behind `mediaguru init`
 - [src/mediaguru/files.py](src/mediaguru/files.py): `.env` merge, TOML dump, backups, masking, git-ignore check
-- [src/mediaguru/cli.py](src/mediaguru/cli.py): Typer CLI: `auth|post|thread|preview|chat|status|delete|history|schedule|serve|config|doctor|init`
+- [src/mediaguru/cli.py](src/mediaguru/cli.py): Typer CLI: `auth|post|thread|preview|chat|scheduler|status|delete|history|schedule|serve|config|doctor|init`
 - [src/mediaguru/server/routes.py](src/mediaguru/server/routes.py): framework-neutral handlers, API-key and Host/Origin guards
 - [src/mediaguru/server/api.py](src/mediaguru/server/api.py): FastAPI app
 - [src/mediaguru/server/mcp.py](src/mediaguru/server/mcp.py): FastMCP server and tools
-- [src/mediaguru/server/serve.py](src/mediaguru/server/serve.py): waitress + a2wsgi serving
+- [src/mediaguru/server/serve.py](src/mediaguru/server/serve.py): waitress + a2wsgi serving (`api`, `mcp`, `app`; `--show` opens the browser)
+- [src/mediaguru/server/webchat.py](src/mediaguru/server/webchat.py): `serve app` web chat (FastAPI): same commands as `mediaguru chat`, markdown rendered safely, generated images shown
+- [src/mediaguru/server/webpage.py](src/mediaguru/server/webpage.py): the single HTML page of the web chat
 
 ## Optional
 

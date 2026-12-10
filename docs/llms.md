@@ -39,11 +39,16 @@ remote failures come back as `PostResult(ok=False, error=...)`.
 | OAuth callback server, PKCE helpers | `oauth.py` |
 | Markdown → text conversion, thread splitting | `markup.py` |
 | `init` / `doctor` / `--version` / `status` extras | `wizard.py` + `files.py` (init), `diagnose.py` (doctor, `llm_info`), `_version.py` |
-| scheduling | `scheduler.py` |
+| the post queue (`mediaguru schedule add\|list\|cancel\|run`: one-off future posts) | `scheduler.py` |
+| the daily scheduler (`/scheduler [dry] DAYS` in chat, `mediaguru scheduler DAYS [--input|-i FILE]`, a JSON file in the `scheduler` format used instead of the setting; unattended `/common_topic` / `/arxiv` at the `scheduler` hours) | `pipelines/scheduler.py` (`SchedulerPost`), `_scheduler_command` / `_scheduler_args` / `_read_schedule` in `cli.py`, `ScheduleEntry` / `parse_schedule` / `SCHEDULER_POSTS` in `config.py` |
 | image generation (`--generate-image`, `/image`, `generate_image`) | `images.py` |
-| LLM drafting (prompts, languages, limits, `chat` backend) | `drafting.py` (`[llm]` keys in `config.py`) |
-| CLI commands | `cli.py` |
-| REST / MCP endpoints, serving | `server/` |
+| common-topic pipeline (`/common_topic` in chat or the scheduler) and the shared `publish_drafts` / `ensure_link` / `strip_links` | `pipelines/common_topic.py`, `pipelines/publishing.py` (`common_topics` in `config.py`) |
+| arXiv pipeline (`/arxiv` in chat or the scheduler: search, select, PDF, summary, posts, blacklist) | `pipelines/arxiv.py` (`[arxiv]` keys in `config.py`) |
+| link-resume pipeline (`/resume URI` in chat: read a page, PDF, Drive file or X post, summary, posts with the original link exactly once) | `pipelines/link_resume.py` |
+| reading the web for the pipelines (size-capped fetch, Drive links, PDF and HTML text) | `pipelines/web.py` |
+| LLM drafting (prompts, languages, limits, proofreader, link placement, `chat` backend) | `drafting.py` (`[llm]` keys in `config.py`) |
+| CLI commands and chat commands (`CHAT_COMMANDS`, `/scheduler`, ...) | `cli.py` |
+| REST / MCP endpoints, serving, the `serve app` web chat (`webchat.py`, `webpage.py`) | `server/` |
 | settings keys | `config.py` + `mediaguru.example.toml` |
 
 ## Knowledge graph (graphify)
@@ -80,4 +85,5 @@ Artifacts: `graphify-out/GRAPH_REPORT.md` (god nodes, communities, import cycles
 * Core imports must not require `fastapi`/`fastmcp`/`waitress`/`pyllmrouter`.
 * LinkedIn 3000 / X (tier) limits are always part of the drafting system prompt and re-checked with `Platform.validate`; text is never truncated.
 * Default tests are offline; live tests are `@pytest.mark.live`.
+* Pipelines publish after a confirmation (`--yes` skips it) except the scheduler, which asks once for the whole plan and then posts unattended (`chat --yes` skips every confirmation, `/scheduler` included); one failing scheduled post never stops the others.
 * `notes/` is private: never read it.

@@ -24,9 +24,11 @@ dependencies = [
 
 [project.optional-dependencies]
 api = ["fastapi>=0.115", "a2wsgi>=1.10", "waitress>=3.0", "python-multipart>=0.0.9"]
+app = ["mediaguru[llm]", "fastapi>=0.115", "a2wsgi>=1.10", "waitress>=3.0", "markdown-it-py>=3.0"]
 mcp = ["fastmcp>=2.0", "a2wsgi>=1.10", "waitress>=3.0"]
 llm = ["pyllmrouter[all]>=0.4.5"]
-all = ["mediaguru[api,mcp,llm]"]
+arxiv = ["mediaguru[llm]", "pypdf>=5.0", "defusedxml>=0.7"]
+all = ["mediaguru[api,mcp,app,llm,arxiv]"]
 
 [project.scripts]
 mediaguru = "mediaguru.__main__:main"
@@ -68,5 +70,6 @@ dev = [
     "pytest-asyncio>=0.24",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
-    "mediaguru[api,mcp]",
+    "mediaguru[api,mcp,app]",
+    "types-defusedxml>=0.7.0.20260504",
 ]

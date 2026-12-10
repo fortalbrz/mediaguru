@@ -370,3 +370,219 @@ async def test_thread_is_ignored_without_x() -> None:
 def test_one_shot_draft_accepts_thread() -> None:
     drafts = drafting.draft(Settings(env={}), "risk", lambda _s: FakeChat(THREAD_REPLY), thread=True)
     assert drafts[1].thread
+
+
+# -- links ----------------------------------------------------------------------------------------------------
+
+LINK = "https://example.com/a?b=1"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("no link here #tag", "no link here #tag"),
+        (f"Read {LINK} now 🚀\n\n#risk #crypto", f"Read now 🚀\n\n{LINK}\n\n#risk #crypto"),
+        (f"Read this: {LINK}.\nMore text. #a", f"Read this:.\nMore text.\n\n{LINK}\n\n#a"),
+        (f"Body\n\n{LINK}\n\n#a #b", f"Body\n\n{LINK}\n\n#a #b"),  # already in place: unchanged
+        (f"A {LINK} and B {LINK} and https://x.io/z", f"A and B and\n\n{LINK}\nhttps://x.io/z"),
+        (f"(see {LINK})", f"(see)\n\n{LINK}"),
+        (f"{LINK} first", f"first\n\n{LINK}"),
+        (f"Body #a #b\n{LINK}", f"Body\n\n{LINK}\n\n#a #b"),  # link after the hashtags
+    ],
+)
+def test_place_links(text: str, expected: str) -> None:
+    assert drafting.place_links(text) == expected
+    assert drafting.place_links(expected) == expected  # idempotent
+
+
+async def test_drafts_put_links_before_hashtags_and_count_them() -> None:
+    chat = FakeChat(f"===LINKEDIN===\nSee {LINK} today\n\n#a\n===X===\nHi {LINK} 🔥 #b\n")
+    drafts = await session(chat).adraft("risk")
+    assert drafts[0].text == f"See today\n\n{LINK}\n\n#a"
+    assert drafts[1].text == f"Hi 🔥\n\n{LINK}\n\n#b"
+    assert (
+        drafts[1].length == 2 + 1 + 2 + 2 + 23 + 2 + 2
+    )  # "Hi", space, emoji(2), blank line, URL(23), blank line, "#b"
+
+
+async def test_thread_links_stay_inside_their_tweet() -> None:
+    chat = FakeChat(f"===LINKEDIN===\nli\n===X===\nfirst {LINK} #a\n---\nsecond\n")
+    x = (await session(chat).adraft("risk", thread=True))[1]
+    assert x.parts == (f"first\n\n{LINK}\n\n#a", "second")
+
+
+def test_system_prompt_tells_where_links_go() -> None:
+    assert "link at the end" in build_system(Settings(env={}))
+
+
+def test_place_links_drops_brackets_that_only_wrapped_the_link() -> None:
+    assert drafting.place_links(f"Paper ({LINK}) is out") == f"Paper is out\n\n{LINK}"
+    assert drafting.place_links(f"See [{LINK}].") == f"See.\n\n{LINK}"
+
+
+# -- proofreader ------------------------------------------------------------------------------------------------
+
+
+class Chats:
+    """A chat factory handing out the scripted chats in creation order (author first, then the reviewers)."""
+
+    def __init__(self, *chats: FakeChat) -> None:
+        self.chats = list(chats)
+        self.made: list[FakeChat] = []
+
+    def __call__(self, _settings: object) -> FakeChat:
+        chat = self.chats.pop(0)
+        self.made.append(chat)
+        return chat
+
+
+class Boom(FakeChat):
+    """A reviewer that cannot run."""
+
+    async def achat(self, prompt: str) -> str:
+        raise ConfigError("reviewer down")
+
+
+def proof(*chats: FakeChat, **kw: object) -> tuple[DraftSession, Chats]:
+    factory = Chats(*chats)
+    return DraftSession(Settings(env={}, proofreader=True, **kw), chat_factory=factory), factory  # type: ignore[arg-type]
+
+
+async def test_proofreader_is_off_by_default() -> None:
+    author = FakeChat(reply())
+    factory = Chats(author)
+    await DraftSession(Settings(env={}), chat_factory=factory).adraft("risk")  # type: ignore[arg-type]
+    assert len(factory.made) == 1
+    assert len(author.prompts) == 1
+
+
+async def test_review_then_revision_improves_the_drafts() -> None:
+    author = FakeChat(reply("li v1", "x v1"), reply("li v2", "x v2"))
+    li_reviewer, x_reviewer = FakeChat("1. Sharpe 3 is implausible."), FakeChat("1. Missing the sample period.")
+    s, factory = proof(author, li_reviewer, x_reviewer)
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li v2", "x v2"]
+    assert "li v1" in li_reviewer.prompts[0]
+    assert "x v1" in x_reviewer.prompts[0]
+    assert "li v1" not in x_reviewer.prompts[0]
+    assert len(factory.made) == 3
+    revision = author.prompts[1]
+    assert "Sharpe 3 is implausible" in revision
+    assert "Missing the sample period" in revision
+    assert "LinkedIn" in revision
+    assert "Reply with exactly these blocks" in revision
+
+
+async def test_the_reviewer_is_an_adversarial_editor_with_the_platform_brief_and_limit() -> None:
+    li_reviewer, x_reviewer = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = proof(FakeChat(reply()), li_reviewer, x_reviewer, linkedin_prompt="LI BRIEF here.", x_prompt="X BRIEF here.")
+    await s.adraft("risk")
+    assert "associate editor" in li_reviewer.system
+    assert "cynical risk manager" in li_reviewer.system
+    assert "mathematical veracity" in li_reviewer.system
+    assert "viability of any code" in li_reviewer.system
+    assert "LI BRIEF here." in li_reviewer.system
+    assert "X BRIEF here." not in li_reviewer.system
+    assert "3000" in li_reviewer.system
+    assert "X BRIEF here." in x_reviewer.system
+    assert "LI BRIEF here." not in x_reviewer.system
+    assert "280" in x_reviewer.system
+    assert "NO ISSUES" in x_reviewer.system
+
+
+async def test_a_custom_proofreader_prompt_replaces_the_persona_but_keeps_the_format_rules() -> None:
+    li_reviewer, x_reviewer = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = proof(FakeChat(reply()), li_reviewer, x_reviewer, proofreader_prompt="You are a grumpy auditor.")
+    await s.adraft("risk")
+    assert "grumpy auditor" in li_reviewer.system
+    assert "associate editor" not in li_reviewer.system
+    assert "NO ISSUES" in li_reviewer.system
+    assert "Do NOT rewrite" in li_reviewer.system
+
+
+async def test_x_reviewer_uses_the_thread_prompt_in_thread_mode_and_sees_numbered_tweets() -> None:
+    author = FakeChat("===LINKEDIN===\nli\n===X===\nhook\n---\nsecond\n")
+    li_reviewer, x_reviewer = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = proof(author, li_reviewer, x_reviewer, x_prompt="SINGLE BRIEF", x_thread_prompt="THREAD BRIEF")
+    await s.adraft("risk", thread=True)
+    assert "THREAD BRIEF" in x_reviewer.system
+    assert "SINGLE BRIEF" not in x_reviewer.system
+    assert "[tweet 1] hook" in x_reviewer.prompts[0]
+    assert "[tweet 2] second" in x_reviewer.prompts[0]
+
+
+async def test_no_issues_means_no_revision() -> None:
+    author = FakeChat(reply("li v1", "x v1"))
+    s, _ = proof(author, FakeChat("NO ISSUES"), FakeChat("no issues."))
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li v1", "x v1"]
+    assert len(author.prompts) == 1
+
+
+async def test_only_the_platform_with_findings_is_passed_to_the_author() -> None:
+    author = FakeChat(reply("li v1", "x v1"), reply("li v1", "x v2"))
+    s, _ = proof(author, FakeChat("NO ISSUES"), FakeChat("1. x is wrong"))
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li v1", "x v2"]
+    assert "x is wrong" in author.prompts[1]
+    assert "Critique of the LinkedIn" not in author.prompts[1]
+
+
+async def test_every_language_of_a_platform_is_reviewed_together() -> None:
+    reply2 = "===LINKEDIN:pt-BR===\nli pt\n===X:pt-BR===\nx pt\n===LINKEDIN:en-US===\nli en\n===X:en-US===\nx en\n"
+    li_reviewer, x_reviewer = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = proof(FakeChat(reply2), li_reviewer, x_reviewer, languages=("pt-BR", "en-US"))
+    await s.adraft("risk")
+    assert "li pt" in li_reviewer.prompts[0]
+    assert "li en" in li_reviewer.prompts[0]
+    assert "pt-BR" in li_reviewer.prompts[0]
+    assert "x pt" not in li_reviewer.prompts[0]
+
+
+async def test_an_unavailable_reviewer_is_skipped_and_the_other_still_counts() -> None:
+    author = FakeChat(reply("li v1", "x v1"), reply("li v2", "x v1"))
+    s, _ = proof(author, FakeChat("1. li problem"), Boom())
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li v2", "x v1"]
+
+
+async def test_when_no_reviewer_runs_the_first_drafts_stand() -> None:
+    author = FakeChat(reply("li v1", "x v1"))
+    s, _ = proof(author, Boom(), Boom())
+    assert [d.text for d in await s.adraft("risk")] == ["li v1", "x v1"]
+    assert len(author.prompts) == 1
+
+
+async def test_an_unusable_revision_keeps_the_first_drafts_and_image_prompt() -> None:
+    first = "===LINKEDIN===\nli v1\n===X===\nx v1\n===IMAGE===\nfirst image\n"
+    author = FakeChat(first, "not in the format at all")
+    s, _ = proof(author, FakeChat("1. bad"), FakeChat("NO ISSUES"), create_image=True)
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li v1", "x v1"]
+    assert s.image_prompt == "first image"
+
+
+async def test_a_revision_that_breaks_the_limit_is_discarded_when_the_first_drafts_fit() -> None:
+    long = "a" * 400
+    author = FakeChat(reply("li v1", "x v1"), reply("li v2", long), reply("li v2", long))
+    s, _ = proof(author, FakeChat("NO ISSUES"), FakeChat("1. bad"))
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li v1", "x v1"]
+    assert all(d.ok for d in drafts)
+
+
+async def test_a_revision_that_is_too_long_gets_the_usual_shorten_request() -> None:
+    author = FakeChat(reply("li v1", "x v1"), reply("li v2", "a" * 400), reply("li v2", "x short"))
+    s, _ = proof(author, FakeChat("NO ISSUES"), FakeChat("1. bad"))
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li v2", "x short"]
+    assert "over their limit" in author.prompts[2]
+
+
+async def test_the_revision_may_update_the_image_prompt() -> None:
+    author = FakeChat(
+        "===LINKEDIN===\nli\n===X===\nx\n===IMAGE===\nold\n", "===LINKEDIN===\nli2\n===X===\nx2\n===IMAGE===\nnew\n"
+    )
+    s, _ = proof(author, FakeChat("1. bad"), FakeChat("NO ISSUES"), create_image=True)
+    await s.adraft("risk")
+    assert s.image_prompt == "new"

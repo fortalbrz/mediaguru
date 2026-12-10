@@ -715,6 +715,15 @@ wheels = [
 ]
 
 [[package]]
+name = "defusedxml"
+version = "0.7.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0f/d5/c66da9b79e5bdb124974bfe172b4daf3c984ebd9c2a06e2b8a4dc7331c72/defusedxml-0.7.1.tar.gz", hash = "sha256:1bb3032db185915b62d7c6209c5a8792be6a32ab2fedacc84e01b52c51aa3e69", size = 75520, upload-time = "2021-03-08T10:59:26.269Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/6c/aa3f2f849e01cb6a001cd8554a88d4c77c5c1a31c95bdf1cf9301e6d9ef4/defusedxml-0.7.1-py2.py3-none-any.whl", hash = "sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61", size = 25604, upload-time = "2021-03-08T10:59:24.45Z" },
+]
+
+[[package]]
 name = "diffusers"
 version = "0.43.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1625,9 +1634,12 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "a2wsgi" },
+    { name = "defusedxml" },
     { name = "fastapi" },
     { name = "fastmcp" },
+    { name = "markdown-it-py" },
     { name = "pyllmrouter", extra = ["all"] },
+    { name = "pypdf" },
     { name = "python-multipart" },
     { name = "waitress" },
 ]
@@ -1636,6 +1648,18 @@ api = [
     { name = "fastapi" },
     { name = "python-multipart" },
     { name = "waitress" },
+]
+app = [
+    { name = "a2wsgi" },
+    { name = "fastapi" },
+    { name = "markdown-it-py" },
+    { name = "pyllmrouter", extra = ["all"] },
+    { name = "waitress" },
+]
+arxiv = [
+    { name = "defusedxml" },
+    { name = "pyllmrouter", extra = ["all"] },
+    { name = "pypdf" },
 ]
 llm = [
     { name = "pyllmrouter", extra = ["all"] },
@@ -1648,39 +1672,49 @@ mcp = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "mediaguru", extra = ["api", "mcp"] },
+    { name = "mediaguru", extra = ["api", "app", "mcp"] },
     { name = "pyrefly" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "ruff" },
+    { name = "types-defusedxml" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "a2wsgi", marker = "extra == 'api'", specifier = ">=1.10" },
+    { name = "a2wsgi", marker = "extra == 'app'", specifier = ">=1.10" },
     { name = "a2wsgi", marker = "extra == 'mcp'", specifier = ">=1.10" },
+    { name = "defusedxml", marker = "extra == 'arxiv'", specifier = ">=0.7" },
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115" },
+    { name = "fastapi", marker = "extra == 'app'", specifier = ">=0.115" },
     { name = "fastmcp", marker = "extra == 'mcp'", specifier = ">=2.0" },
     { name = "httpx", specifier = ">=0.28" },
-    { name = "mediaguru", extras = ["api", "mcp", "llm"], marker = "extra == 'all'" },
+    { name = "markdown-it-py", marker = "extra == 'app'", specifier = ">=3.0" },
+    { name = "mediaguru", extras = ["api", "mcp", "app", "llm", "arxiv"], marker = "extra == 'all'" },
+    { name = "mediaguru", extras = ["llm"], marker = "extra == 'app'" },
+    { name = "mediaguru", extras = ["llm"], marker = "extra == 'arxiv'" },
     { name = "pyllmrouter", extras = ["all"], marker = "extra == 'llm'", specifier = ">=0.4.5" },
+    { name = "pypdf", marker = "extra == 'arxiv'", specifier = ">=5.0" },
     { name = "python-multipart", marker = "extra == 'api'", specifier = ">=0.0.9" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "typer", specifier = ">=0.29.2" },
     { name = "waitress", marker = "extra == 'api'", specifier = ">=3.0" },
+    { name = "waitress", marker = "extra == 'app'", specifier = ">=3.0" },
     { name = "waitress", marker = "extra == 'mcp'", specifier = ">=3.0" },
 ]
-provides-extras = ["api", "mcp", "llm", "all"]
+provides-extras = ["api", "app", "mcp", "llm", "arxiv", "all"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "mediaguru", extras = ["api", "mcp"] },
+    { name = "mediaguru", extras = ["api", "mcp", "app"] },
     { name = "pyrefly", specifier = ">=1.5.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "ruff", specifier = ">=0.17.6" },
+    { name = "types-defusedxml", specifier = ">=0.7.0.20260504" },
 ]
 
 [[package]]
@@ -2439,6 +2473,15 @@ all = [
 ]
 
 [[package]]
+name = "pypdf"
+version = "7.3.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e5/d0/f3a47dbd3f5b0cb678f4b58f0ee38e44eb168b0a9f0e1b462fa946be5a43/pypdf-7.3.1.tar.gz", hash = "sha256:b4ff1c72c540a8491e7bab197e34eb4f21db5d92e4c962a66b1cf4abf336e234", size = 7289174, upload-time = "2026-12-08T10:34:01.965Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0c/27/855f823c6d03844599493065fe6128070150f623bd009eb1cb6c5aa9f7b3/pypdf-7.3.1-py3-none-any.whl", hash = "sha256:2068a8b29c28e498eb1c1fe531c53ef8f9be323252cb42fb9b3d1d3190ea91c3", size = 437077, upload-time = "2026-12-08T10:34:00.251Z" },
+]
+
+[[package]]
 name = "pyperclip"
 version = "1.11.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3160,6 +3203,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f4/8f/4583099c74623e04610d9df01ff58a9217935e88fdbd4b14167ebe99c134/typer-0.29.3.tar.gz", hash = "sha256:8189a53bb9684dc551e0b61e71904b323214884f2eb14bfe71aa859ae980d10a", size = 205982, upload-time = "2026-11-26T08:20:50.693Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d9/43/a3e7ce867dc4fa852f4223ada99d29bc9ba5faf32496b63ec587cd10a0d7/typer-0.29.3-py3-none-any.whl", hash = "sha256:1fd37275046faecc86caa2e0e313978c10db71533fc0fe1a48f4e03a60efc23c", size = 121082, upload-time = "2026-11-26T08:20:49.527Z" },
+]
+
+[[package]]
+name = "types-defusedxml"
+version = "0.7.0.20260504"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/da/d2/4553c8fa9cdebfe1e84b950cf790a4d2376a97fa016e43f7c65323fa6c7d/types_defusedxml-0.7.0.20260504.tar.gz", hash = "sha256:2ab2828a3f97111ba1c16cee273ad4124a831fc9198c41bf8368ff6ea48ad300", size = 10729, upload-time = "2026-05-04T05:22:50.192Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bf/2d/8a4b5ba1d732b8bc691f0efbb1c6f77cb5f6f473b2afe181d83d910773c5/types_defusedxml-0.7.0.20260504-py3-none-any.whl", hash = "sha256:a959e3a0a43b93e464bd625d91ec9193a2703ddc10443bdd627792485fae0b10", size = 13467, upload-time = "2026-05-04T05:22:49.319Z" },
 ]
 
 [[package]]

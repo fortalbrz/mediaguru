@@ -1,0 +1,351 @@
+# mediaguru - full reference for LLMs and agents
+
+<summary>
+mediaguru = one small async-first Python package that publishes text, images and video to X (Twitter) and LinkedIn
+concurrently. Surfaces: SDK, CLI (`mediaguru`), local REST API (FastAPI) and MCP server (FastMCP), both served by waitress.
+Optional (extra `llm`): LLM drafting of one post per platform and language, and post-image generation, through `pyllmrouter`.
+Operating model: publishing is a non-stop batch. A failing platform never aborts the others: problems found BEFORE any
+I/O (configuration, missing authorization, invalid post) raise; everything that fails DURING publishing is logged and
+returned as a sentinel `PostResult(ok=False, error=...)`.
+Repository: https://github.com/fortalbrz/mediaguru   License: MIT   Python: >=3.12
+</summary>
+
+<install>
+pip install "mediaguru[all] @ git+https://github.com/fortalbrz/mediaguru.git"
+core dependencies: httpx, typer, rich
+extras: api (fastapi, a2wsgi, waitress, python-multipart), mcp (fastmcp, a2wsgi, waitress),
+        llm (pyllmrouter>=0.4.5: drafting, image generation), arxiv (llm + pypdf, defusedxml: the /arxiv pipeline; pypdf also reads PDFs for /resume),
+        all (api + mcp + llm + arxiv)
+core imports never require fastapi / fastmcp / waitress / pyllmrouter (they are imported lazily).
+From a clone: `uv sync --all-extras`. Packages are managed with uv only (never bare pip in this repo).
+</install>
+
+<public_api>
+from mediaguru import MediaGuru, Post, Media, PostResult, Report, Settings, Visibility
+from mediaguru import MediaGuruError, ConfigError, AuthError, ValidationError, PlatformError, __version__
+
+mg = MediaGuru()                      # Settings.load(): mediaguru.toml + environment; MediaGuru(settings, store=..., http=...)
+report = mg.post("Hello", media="chart.png", alt="Q3 chart", to=["x", "linkedin"], visibility="PUBLIC", dry_run=False)
+report = await mg.apost(Post(text="Hi"), dry_run=True)       # async, platforms published concurrently
+mg.thread(text) / await mg.athread(text)                      # split a long text into an X thread (exact weighted counting)
+mg.post_thread(["tweet 1", "tweet 2"]) / await mg.apost_thread(...)   # ready-made tweets as a reply chain, no splitting
+mg.delete("x", "1234567890") / await mg.adelete(...) -> PostResult
+mg.status() / await mg.astatus() -> {platform: {credentials, authorized, account, error}}
+mg.build_post(text, media, alt=..., visibility=..., reply_to=...) -> Post
+mg.begin_auth(platform) -> AuthRequest ; mg.complete_auth(platform, code, state) -> Token ; mg.platform(name) -> Platform
+
+Post(text, media=(), visibility=Visibility.PUBLIC, reply_to=None)      frozen dataclass
+Media(path, mime, alt=None)  Media.from_path(path, alt=None)           images / GIF / video; raises ValidationError
+PostResult(platform, ok, id, url, error, dry_run) .to_dict()           never raises: `ok` tells the story
+Report(results) .ok (all succeeded) .any_ok  report["x"] -> PostResult  .to_dict() -> {"ok", "results": [...]}
+Visibility: PUBLIC | CONNECTIONS (LinkedIn only; X posts are always public)
+Settings: immutable; Settings.load(path=None, env=None); fields host, port, public_url, timeout, data_dir, platforms,
+  x_scopes, linkedin_scopes, linkedin_version, max_retries, media_dir, languages, llm_provider, llm_model, linkedin_prompt,
+  proofreader, proofreader_prompt, common_topics, scheduler, arxiv_categories, arxiv_topics, arxiv_candidates, arxiv_summary_chars, x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
+Constants in mediaguru.config: PLATFORMS=("x","linkedin"), LINKEDIN_LIMIT=3000, X_LIMITS={"free":280,"pro":4000 ,"premium":25000},
+  SCHEDULER_POSTS=("/common_topic","/arxiv"), ScheduleEntry(hour: datetime.time, post: str) (an item of Settings.scheduler)
+
+Drafting and images (need mediaguru[llm]; never publish):
+from mediaguru.drafting import DraftSession, Draft, draft, ensure_valid, build_system, parse_reply, default_chat
+posts = draft(settings, "create a post about market risk management")      # list[Draft]
+Draft(platform, language, text, length, limit, problems=(), parts=()) .ok .thread .to_dict()
+place_links(text) / trim_url(url): every Draft.text has its links moved to the end of the post (own lines, before the trailing hashtags);
+  trim_url strips punctuation/markdown/quotes glued to a link (keeps a closing ")" that belongs to the link, Wikipedia style, e.g. .../Sharpe_(ratio)); a link is placed once, at the end, before hashtags;
+  ensure_link: in a thread the link lives on the last tweet only, and a tweet that was only the link or its "2/" number is dropped
+session = DraftSession(settings, chat_factory=None); drafts = await session.adraft(instruction)   # keeps the chat; session.image_prompt
+from mediaguru.images import agenerate_image, generate_image, alt_for, GeneratedFile
+file = generate_image(settings, "a lighthouse at dawn")                      # GeneratedFile(path, provider, model, prompt)
+from mediaguru.diagnose import diagnose, llm_info, probe_llm, Finding, Fix   # what `mediaguru doctor` / `status` use
+
+Pipelines (extra `llm`; `arxiv` adds pypdf + defusedxml; started from the chat, see the sections below; every run object has .drafts and .results):
+from mediaguru.pipelines.arxiv import ArxivResumePost        # /arxiv
+from mediaguru.pipelines.link_resume import LinkResumePost   # /resume
+from mediaguru.pipelines.common_topic import CommonTopicPost # /common_topic
+from mediaguru.pipelines.scheduler import SchedulerPost      # /scheduler, `mediaguru scheduler`
+from mediaguru.pipelines.publishing import publish_drafts, ensure_link, strip_links   # shared by the pipelines
+from mediaguru.pipelines.web import Page, fetch_page, fetch, pdf_text, html_text, decode, drive_download_url, USER_AGENT   # shared web reading
+</public_api>
+
+<errors>
+MediaGuruError
+  ConfigError      missing/invalid configuration or credentials, LLM/image provider unavailable (raised before any I/O)
+  AuthError        no authorization stored for a platform (run `mediaguru auth <platform>`)
+  ValidationError  invalid post/arguments (limits, media rules, bad instruction or model reply)
+  PlatformError    a remote call failed (surfaced as PostResult.error; never contains tokens, secrets or headers)
+Two tiers: raise before network I/O; return a sentinel once I/O has started. MediaGuru is the only layer converting
+exceptions into PostResult. CLI exit codes: 0 success, 1 at least one publish/delete failed or doctor found errors,
+2 bad arguments / invalid post / missing credentials or authorization / bad configuration (one red line, no traceback).
+</errors>
+
+<limits>
+X: 280 weighted characters (`[llm] x_tier = "pro"` raises the validation limit to 4000, `"premium"` to 25000; both figures are
+   UNVERIFIED in docs/api-reference.md). Weighting (twitter-text): Latin 1, emoji 2 (ZWJ adds nothing), CJK 2, URL 23,
+   after NFC normalization. Media: up to 4 images (5 MB each) or 1 GIF (15 MB) or 1 video; alt text <= 1000.
+LinkedIn: 3000 characters commentary (UNVERIFIED soft limit; the server error is surfaced anyway); 1..20 images or 1 video
+   (500 MB, conservative); alt text <= 4086; Linkedin-Version header (YYYYMM, `[linkedin] version`).
+Drafting always enforces these (LinkedIn 3000 and the X tier limit) and re-checks every draft with Platform.validate.
+HTTP: httpx only; 429/5xx/network errors retried with backoff (`[http] max_retries`), creating calls are not retried
+after the request may have been processed; error bodies are truncated and redacted.
+</limits>
+
+<cli>
+mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root options go BEFORE the command
+  auth <x|linkedin> [--no-browser]         authorize an account (browser; loopback callback server)
+  post TEXT [--file F] [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
+            [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT]   (media and generate-image are exclusive)
+  thread TEXT                              split a long text into an X thread
+  preview TEXT                             formatted text, weighted length and problems per platform, no network
+  chat [--yes|-y]                          LLM chat that drafts posts and publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler):
+        /post [x|linkedin] [lang ...]  publish (confirmation unless --yes)   /dry  validate only
+        /common_topic [dry]                post about a random [llm] common_topics topic (CommonTopicPost, below)
+        /arxiv [dry] [LINK]                run the ArxivResumePost pipeline (below); `dry` validates only; LINK = an arXiv pdf/abs link to process
+        /resume [dry] URI                  run the LinkResumePost pipeline (below); URI is required (http(s) page, PDF, Drive file or X post)
+        /scheduler [dry] DAYS              run the SchedulerPost pipeline (<scheduler_pipeline>): post what the `scheduler` setting lists for the next DAYS days; waits, UNATTENDED
+        /thread [on|off]                   draft the X post as a thread (x_thread_prompt) instead of one post (x_prompt)
+        /image PATH | gen [prompt] | off   attach a file or a generated image   /help   /quit (or /exit)
+        a leading backslash works too (\arxiv = /arxiv); invalid arguments print "usage: ..." and run nothing; an unknown command prints a hint
+  scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]   the same as /scheduler in chat (DAYS 1..31, today included; waits in the foreground and posts what the
+                                           `scheduler` setting lists, unattended; --input FILE = a JSON file in the same format, used INSTEAD of the setting; unreadable file,
+                                           invalid JSON/entry or an empty list = one error line, exit 2; /scheduler in chat has no file option): see <scheduler_pipeline>. NOT `schedule`, the queue below
+  status                                   authorization + account per platform, mediaguru/pyllmrouter versions,
+                                           LLM provider/model and image provider/model
+  delete <x|linkedin> POST_ID
+  history [-n 20]
+  schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]     (the queue of one-off future posts)
+  schedule list [--status S] | schedule cancel ID | schedule run [--once] [--interval 30]
+  serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
+  config show | config init [--path mediaguru.toml]      (init never overwrites)
+  init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the
+                                           review), [llm] options; backups *.bak-<timestamp>; asks before saving
+  doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
+                                           server host/API key, .env git-ignore, pyllmrouter providers; exit 1 on errors
+`--json` machine-readable output (post/status/history style commands only, NOT chat or scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler." `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
+</cli>
+
+<rest_api>
+mediaguru serve api -> http://127.0.0.1:8083 (no OpenAPI/Swagger pages)
+GET /x/auth, GET /linkedin/auth          start OAuth (no code) / finish it (the registered redirect URI)
+POST /publish                            multipart: text, platforms=x,linkedin, alt, visibility, dry_run, markdown (default true),
+                                         image, video, generate_image (prompt; exclusive with image/video; dry_run does not generate)
+POST /draft                              JSON {"instruction": "...", "thread": false} -> {"ok": true, "posts": [Draft...], "image_prompt"?}; publishes nothing
+GET /status, GET /history, GET /health   DELETE /{platform}/posts/{id}
+Protections: MEDIAGURU_API_KEY (Authorization: Bearer; also ?key= to start OAuth) mandatory off loopback; Host/Origin allowlist
+(403); OAuth callback bound to the initiating browser by a cookie; responses never contain tokens or client secrets.
+Errors: ConfigError 400, ValidationError 422, AuthError 409.
+</rest_api>
+
+<mcp_server>
+mediaguru serve mcp -> streamable HTTP at http://127.0.0.1:8083/mcp (stateless, JSON responses; waitress cannot stream)
+Tools (never raise for expected problems: they return {"ok": false, "error": ...}):
+  publish_post(text, platforms=None, image_path=None, alt=None, dry_run=False, markdown=True, generate_image=None)
+  delete_post(platform, post_id)   status()   history(limit=20)   preview_post(text, platforms=None)
+  draft_post(instruction, thread=False)   LLM drafts per platform and language; publishes nothing
+`[server] media_dir` confines image_path (and receives generated images). Same API key and Host/Origin rules as the REST API.
+</mcp_server>
+
+<configuration>
+Lookup: --config, $MEDIAGURU_CONFIG, ./mediaguru.toml, <MEDIAGURU_HOME>/config.toml (default ~/.mediaguru). Missing file = defaults.
+data_dir, platforms = ["x","linkedin"]
+scheduler   JSON string, top level (before any [section]) or inside [llm], not both: [{"hour": "07:00", "post": "/common_topic"}, ...] (see <scheduler_pipeline>)
+data_dir holds: tokens.json, queue.json (schedule queue), history.jsonl, images/ (generated pictures; unless [server] media_dir is set), arxiv/ (<id>.pdf,
+  <id>.summary.txt), arxiv_blacklist.json
+[server] host port public_url media_dir          redirect URIs = <public_url>/x/auth and <public_url>/linkedin/auth
+[http] timeout max_retries
+[x] scopes   [linkedin] version scopes
+[llm]  languages (e.g. ["pt-BR","en-US"]; BCP-47 xx or xx-YY; first = primary, others localized as a native would write)
+       provider model                  pyllmrouter chat provider/model (unset: pyllmrouter's own variables, else auto-detect)
+       image (bool)                    the LLM also writes an ===IMAGE=== prompt and `mediaguru chat` generates the picture
+       image_provider image_model      gemini | openai | antigravity | claude | codex | diffusers (unset: pyllmrouter's variables, else first usable)
+       linkedin_prompt x_prompt        style instructions (limits are appended by code and cannot be removed)
+       proofreader (bool)              true: an adversarial reviewer critiques the first drafts, then the author revises them (below)
+       proofreader_prompt              the reviewer's persona (default: quantitative-journal associate editor + cynical risk manager)
+       common_topics                   string of topics separated by ";" (a TOML list of strings also works; e.g. "market risk;portfolio construction"): `/common_topic` and the scheduler pick one at random
+       x_thread_prompt                 style instructions used instead of x_prompt when the X post is a THREAD
+       x_tier                          "free" (280) | "pro" (4000) | "premium" (25000)
+[arxiv] categories (q-fin.XX subjects, default all nine), topics (preferred topics: trading, derivatives strategies,
+        AI), candidates (5-100 recent papers ranked, default 30), summary_chars (500-20000, default 4000)
+A value set in mediaguru.toml is passed as an explicit argument to pyllmrouter and wins over its environment variables.
+Templates: mediaguru.example.toml, .env.example.
+</configuration>
+
+<environment>
+Secrets only from the environment (or ./.env; real variables win). Never logged or returned.
+X_CLIENT_ID X_CLIENT_SECRET LINKEDIN_CLIENT_ID LINKEDIN_CLIENT_SECRET            OAuth application credentials (required)
+MEDIAGURU_CONFIG MEDIAGURU_HOME MEDIAGURU_API_KEY                                config file, data dir, bearer key for the servers
+X_ACCESS_TOKEN X_REFRESH_TOKEN LINKEDIN_ACCESS_TOKEN LINKEDIN_REFRESH_TOKEN LINKEDIN_PERSON_URN   CI token seeds (stored tokens: <data_dir>/tokens.json)
+X_AUTHORIZED_REDIRECT_URL LINKEDIN_AUTHORIZED_REDIRECT_URL                       redirect URL registered in the developer console
+MEDIAGURU_LIVE_VIDEO                                                             live tests only (path to a small .mp4)
+pyllmrouter variables (read by pyllmrouter itself; importing it also loads ./.env without overriding set variables;
+./.env cannot set *_CLI_PATH, *_SERVER, *_HOST or CODEX_HOME: use ~/.llmrouter/.env):
+LLMROUTER_PROVIDER LLMROUTER_EMBEDDING_PROVIDER LLMROUTER_HOME LLMROUTER_CONFIG LLMROUTER_ENV_FILE LLMROUTER_LOAD_ENV
+LLMROUTER_SWITCH_ON_QUOTA LLMROUTER_WEB_SEARCH CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CLI_PATH CLAUDE_AGENT_MODEL CLAUDE_MODEL
+ANTHROPIC_API_KEY CLAUDE_TOKEN ANTHROPIC_MODEL GEMINI_API_KEY GOOGLE_API_KEY GEMINI_MODEL GEMINI_EMBED_MODEL AGY_CLI_PATH
+AGY_CLI_TIMEOUT AGY_CLI_MODEL AGY_CLI_MODE CODEX_CLI_PATH CODEX_MODEL CODEX_HOME CODEX_TIMEOUT OLLAMA_SERVER OLLAMA_HOST
+OLLAMA_EMBED_MODEL LLAMACPP_SERVER LLAMACPP_MODEL LLAMACPP_API_KEY LLAMACPP_CLI_PATH LLAMACPP_EMBED_SERVER LLAMACPP_EMBED_MODEL
+LLMROUTER_IMAGE_PROVIDER LLMROUTER_IMAGE_LOCAL GEMINI_IMAGE_MODEL OPENAI_API_KEY AI_GATEWAY_API_KEY LLMROUTER_IMAGE_TIMEOUT
+LLMROUTER_IMAGE_CLAUDE_STRATEGY OPENAI_IMAGE_MODEL DIFFUSERS_IMAGE_MODEL
+Full explanation of each: pyllmrouter's README / llms-full.txt.
+</environment>
+
+<flows>
+Authorize: begin_auth -> state (+ PKCE verifier for X) -> browser -> redirect to <public_url>/<platform>/auth -> complete_auth stores the token.
+  `mediaguru auth` runs a one-shot loopback callback server (or reuses `serve api` when X/LINKEDIN_AUTHORIZED_REDIRECT_URL forces a path).
+Publish: validate every post (no network) -> fresh token (one refresh + retry on 401) -> concurrent platform publish -> history entry.
+  `post`/`/publish` group platforms that end up with the same text, preflight-validate every group, then send.
+Threads: adraft(instruction, thread=True) asks for the X block as tweets separated by a line holding only `---`
+  (x_thread_prompt, every tweet within the X limit on its own); Draft.parts holds the tweets, Draft.length is the longest
+  one; publish with MediaGuru.post_thread(parts). LinkedIn stays one post. Images are not attached to threads.
+Proofreader ([llm] proofreader = true; applies to chat, POST /draft, MCP draft_post and both pipelines): after the first drafts fit
+  their limits, one reviewer chat per platform (fresh chat, system prompt = proofreader_prompt or the built-in persona + that
+  platform's own brief linkedin_prompt / x_prompt / x_thread_prompt + its limit + a "short numbered list or exactly NO ISSUES"
+  format rule) critiques ALL language versions of that platform's drafts (tweets numbered in thread mode). Findings go back to
+  the drafting chat ("revise, fix every valid point, send ALL posts again") and the revision is parsed, validated and shortened like
+  any draft. First drafts are kept when nobody finds anything, a reviewer/revision fails (ConfigError/ValidationError), or the
+  revision no longer fits while the first drafts did. One round per adraft() turn; costs 1 + platforms extra LLM calls.
+Drafting: DraftSession.adraft(instruction) -> one LLM call returns ===LINKEDIN[:lang]=== / ===X[:lang]=== blocks (+ ===IMAGE===
+  when `[llm] image`) -> parse_reply -> Platform.validate each draft -> over-limit drafts get ONE shorten request -> still too
+  long: flagged in Draft.problems (never truncated); ensure_valid() raises ValidationError listing them (REST/MCP);
+  chat refuses to publish flagged drafts. Languages x platforms = number of posts (2 languages = 4 posts), each published by its own
+  MediaGuru.post(text, to=[platform]); a failure never stops the others.
+Images: path OR prompt, never both. Generation happens before the platform preflight; failure raises ConfigError and nothing is
+  published. Files are saved in [server] media_dir or <data_dir>/images; alt text defaults to the prompt (<= 300 characters).
+Scheduling (the `schedule` queue, scheduler.py): JSON-file queue; a due job is claimed as `running` first and is never re-posted automatically: a job left `running`
+  by a crash is marked `failed` by the next `schedule run` once it is older than an hour. The daily pipeline schedule is a different feature: <scheduler_pipeline>.
+Link placement: Drafting moves every link of a draft to the end of the post, on its own line(s), before the trailing hashtags (place_links); the pipelines
+  additionally call ensure_link(draft, url, settings=, drop=) (mediaguru.pipelines.publishing) which guarantees their own link EXACTLY once (on the last tweet of a
+  thread), after removing duplicates and the `drop` links (strip_links), then re-measures and re-validates the draft.
+Setup: `mediaguru init` writes mediaguru.toml (comments of the old file are not kept; backup made) and merges .env keeping
+  comments and other variables. `mediaguru doctor --fix` repairs an unreadable config and adds .env to .gitignore.
+</flows>
+
+<arxiv_pipeline>
+Class mediaguru.pipelines.arxiv.ArxivResumePost(mg, chat_factory=None, http=None). Started by `/arxiv` in `mediaguru chat` and by a "/arxiv" entry
+of the scheduler (<scheduler_pipeline>; no CLI command of its own, no REST route, no MCP tool; the chat's `/thread` mode does not apply: its X post is a thread when
+the X limit is below summary_chars). Needs extra `arxiv` (pypdf, defusedxml) and a working pyllmrouter provider.
+Steps: search() the newest q-fin papers (export.arxiv.org Atom API, newest first, blacklisted ones removed, next result page read
+when a whole page is blacklisted) -> select() the LLM picks the paper most relevant to a quantitative researcher on a trading
+desk, preferring [arxiv] topics (unknown/garbled answers: one retry, then keyword matching) -> download() the PDF to
+<data_dir>/arxiv/<id>.pdf -> extract_text() with pypdf (first 60000 characters) -> summarize() about [arxiv] summary_chars
+characters, plain text, one length-fix retry (never truncated; written to <id>.summary.txt) -> draft() one post per platform
+and language with the PDF link https://arxiv.org/pdf/<id> in every post (link before hashtags; X is a thread when the account's
+X limit is below summary_chars) -> publish() each draft (threads via apost_thread) and, when at least one platform accepted
+a post, add the paper to the blacklist <data_dir>/arxiv_blacklist.json (JSON {"articles": [{id, link, title, posted_at}]}; an
+unreadable file stops the run with a ConfigError instead of being treated as empty; if it cannot be written after publishing
+the run reports a warning, the posts stay published). Dry run and declined confirmations send nothing and blacklist nothing; a total
+failure leaves the paper available. Downloads are size-capped and streamed (PDF 60 MB, feed 5 MB); paper text is fenced as untrusted data in the prompts and posts
+may only carry the paper's own links. With a LINK (article_from_link: metadata from the arXiv API id_list query, any arxiv.org abs/pdf link; other PDF links via external_article) steps 1-2 are skipped,
+the blacklist does not veto the paper (ArxivRun.already_posted says so) and any other http(s) link is taken as a PDF (Google Drive view links are rewritten to a direct download; ids drive-<id> / url-<sha1[:12]>); a link that is not http(s), or an arxiv.org link that is not a paper, raises ValidationError.
+prepare(link=None) = steps 1-5 (nothing published); arun(dry_run, confirm) = prepare + publish.
+Errors: ConfigError (arXiv/LLM/PDF reader unavailable), ValidationError (nothing new to post, a post cannot fit its limit).
+</arxiv_pipeline>
+
+<link_resume_pipeline>
+Class mediaguru.pipelines.link_resume.LinkResumePost(mg, chat_factory=None, http=None). Started ONLY by `/resume [dry] URI` in
+`mediaguru chat` (no CLI command, no REST route, no MCP tool, not schedulable; URI is mandatory, `dry` validates only, the chat's `/thread` mode is
+honoured). Needs a working pyllmrouter provider (extra `llm`) and, for PDFs only, pypdf (extra `arxiv`; ConfigError otherwise).
+Steps: read(link) -> check_link(): only http(s) with a host and no user name/password; a malformed address (httpx cannot parse it) raises ValidationError
+"not a valid link". Kinds read (read_page): X/Twitter status links (x.com, twitter.com, mobile.twitter.com, with or without www.; /<user>/status/<id>,
+/i/web/status/<id>; read through the public https://publish.twitter.com/oembed JSON {html, author_name} because the page needs JavaScript: only the tweet's own
+<p> is used, not the "-- Name (@handle) date" footer; pic.twitter.com / t.co links are removed; title "Post by <author>"; HTTP 403/404 or an answer without
+html raise ValidationError "deleted or protected?"), PDFs (body starts with %PDF, read with pypdf; title = start of the text), HTML pages (title = <title>, else
+og:title/twitter:title/first <h1>; visible text with script/style/noscript/template/svg/iframe always dropped, nav/footer/aside dropped unless that leaves
+nothing; <form> content is kept), text/* files (or no content type; more than 5 % replacement/control characters = "binary data", ValidationError),
+Google Drive view/open/uc links (rewritten to the direct download; the file must be shared with anyone with the link; Drive's "can't scan this file for
+viruses" page raises ValidationError). Any other content type raises ValidationError; a failed download (network, HTTP error, over 60 MB) or an unreadable PDF
+raises ConfigError. Downloads are size-capped (60 MB) and retried on 429/5xx/network errors like other HTTP calls. URLs are removed from the source text (the posts
+carry only the original link) and the first 60000 characters are kept; fewer than 80 readable characters (1 for an X post) raise ValidationError (a JavaScript-only
+page, a login wall, a scan). -> summarize(doc) plain text, target min(2000, len(text)//2) characters (accepted 0.7x to 1.25x, one length-fix retry, never
+truncated); a source whose target is under 300 gets a free short summary (never longer than the source); the source is fenced as untrusted data in the prompt.
+-> draft(doc, summary, thread) one post per platform and language through DraftSession (which already moves links to the end of each post), then each draft goes
+through ensure_link() (mediaguru.pipelines.publishing, also used by ArxivResumePost): the ORIGINAL link appears exactly once, at the end (before the hashtags; on
+the last tweet of a thread); a link the model decorated (parentheses, **bold**, curly quotes, trailing punctuation) is repaired through trim_url, and a SHORTENED
+copy of the link (a prefix of it longer than half of it, e.g. without the query string) is replaced by the full one. A draft that still contains any other link,
+or does not fit its limit, raises ValidationError and nothing is published. X is a single post unless the caller asks for a thread (/thread on).
+-> publish(run, dry_run, confirm) via publish_drafts() (same pre-flight and per-draft error isolation as the other pipelines).
+prepare(link, thread) = read + summarize + draft; arun(link, dry_run, thread, confirm) = prepare + publish. Result: LinkResumeRun(document: Document(link, title,
+text, kind in pdf|html|text|x-post), summary, drafts, published, results). Nothing is blacklisted or remembered: the same link may be posted again.
+Security/robustness: the reader refuses non-public addresses (loopback, private, link-local/cloud metadata) and re-checks every redirect hop (web.refuse_private, also used for /arxiv LINK downloads);
+links with user:password@ are refused (also for /arxiv LINK); malformed addresses are a one-line error; posts may carry only the original link, matched case-insensitively and with or without www.;
+terminal escape sequences are removed from page titles/text/summaries; titles are capped at 200 chars; HTML is parsed up to 5 MB, PDFs up to 300 pages; untrusted text cannot close the prompt fences;
+a page built by JavaScript contributes its meta description; the log never contains the link's query string (httpx's own INFO log lines do contain request URLs).
+Shared helpers live in mediaguru.pipelines.web (Page, fetch_page, fetch, pdf_text, html_text, decode, drive_download_url, USER_AGENT), moved out of arxiv.py.
+Errors: ConfigError (LLM/PDF reader unavailable, download failed), ValidationError (bad or malformed link, unreadable kind, nothing readable, deleted/protected X post, foreign links in a post, a post cannot fit).
+</link_resume_pipeline>
+
+<common_topic_pipeline>
+Class mediaguru.pipelines.common_topic.CommonTopicPost(mg, chat_factory=None, rng=None). Started by `/common_topic` in
+`mediaguru chat` and by a "/common_topic" entry of the scheduler (<scheduler_pipeline>; no CLI command of its own, no REST route or MCP tool); the chat's `/thread` mode is honoured. pick() chooses uniformly at
+random from [llm] common_topics (ConfigError naming the setting when empty) -> draft(topic, thread) one post per platform and
+language through DraftSession (LinkedIn <= 3000, X within the tier) -> publish() after confirmation (`dry` validates only).
+prepare() = pick + draft; arun(dry_run, thread, confirm) = prepare + publish. Nothing is remembered between runs: the same
+topic can be picked twice in a row.
+publish_drafts() (mediaguru.pipelines.publishing, shared with ArxivResumePost and LinkResumePost) first validates every draft with a dry run
+(a missing authorization raises before anything is sent), then sends each draft; once sending started an error becomes a failed
+PostResult for that draft and never aborts the others.
+</common_topic_pipeline>
+
+<scheduler_pipeline>
+Class mediaguru.pipelines.scheduler.SchedulerPost(mg, *, schedule=None, runners=None, now=datetime.now, sleep=asyncio.sleep) (runners/now/sleep are injected by tests).
+`schedule=` is a sequence of ScheduleEntry replacing Settings.scheduler (the CLI --input file gives one, parsed by the public config.parse_schedule); entries are always run in time-of-day order.
+Started by `/scheduler [dry] DAYS` in `mediaguru chat` and by the CLI command `mediaguru scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]`
+(no REST route, no MCP tool). It is NOT the `mediaguru schedule add|list|cancel|run` queue (scheduler.py: a JSON file of one-off
+posts typed in advance, drained by `schedule run`): this pipeline writes and publishes its posts by itself, at the hours it is configured for.
+Configuration: the key `scheduler`, at the TOP LEVEL of mediaguru.toml (before the first [section]) or inside [llm] (both = ConfigError).
+It is a JSON STRING (not a TOML array; use a multi-line """ string or a '...' literal string, with no TOML comments inside):
+  scheduler = """
+  [{"hour": "07:00", "post": "/common_topic"}, {"hour": "16:00", "post": "/common_topic"}, {"hour": "19:00", "post": "/arxiv"}]
+  """
+Each entry has exactly the keys "hour" ("H:MM" or "HH:MM", 00:00-23:59, local time of the machine) and "post" (one of mediaguru.config.SCHEDULER_POSTS:
+"/common_topic" or "/arxiv"). Settings.load() validates it and keeps it as Settings.scheduler: tuple[ScheduleEntry(hour: datetime.time, post: str)]
+sorted by hour; invalid JSON, a wrong shape, a bad hour or an unknown post raise ConfigError for EVERY command, not only the scheduler.
+Unset/empty = no schedule: running the scheduler then raises ConfigError ("nothing to schedule"), unless --input FILE (CLI) gives one.
+plan() also refuses up front (ConfigError) a schedule whose commands cannot run: /common_topic without [llm] common_topics, /arxiv without the arxiv extra (defusedxml and pypdf).
+Semantics: plan(days) = every entry for each of the next `days` days, TODAY INCLUDED (days=1: today only), except today's entries whose hour is
+not after now (<= now: already passed, skipped); ordered by day then hour. days must be a whole number from 1 to MAX_DAYS=31 (a bool is refused):
+ValidationError otherwise (the CLI argument is range-checked by Typer: exit 2; in chat a red line, `/scheduler [dry] DAYS` accepts at most 4 digits, else the usage line).
+arun(days, *, plan=None, dry_run, thread, on_wait, on_result) takes the plan already shown to the user (plan=), so the confirmed plan is the one that runs, and runs it in the FOREGROUND: for each post it waits until its time (sleeping at most
+WAKE_SECONDS=30 s per step and re-reading the clock, so a suspended machine or a clock change is noticed: a post that fell due meanwhile runs at once),
+then runs its pipeline UNATTENDED, i.e. WITHOUT any confirmation: /common_topic -> CommonTopicPost(mg).arun(dry_run, thread) (random topic from
+[llm] common_topics), /arxiv -> ArxivResumePost(mg).arun(dry_run) (searches, selects and blacklists as usual; the thread flag does not apply to it:
+its X post is a thread only when the X limit is below [arxiv] summary_chars). One failing post never stops the schedule: a MediaGuruError becomes
+ScheduledResult(error=...), any other exception is logged and becomes error="Type: message"; a post some platform rejected has a run whose results are not ok.
+A post more than GRACE (30 minutes) late when its turn comes (suspended machine, long previous run) is SKIPPED, reported as error "missed: ..." and never posted stale (dry runs ignore this). After an /arxiv
+post whose blacklist could not be saved (ArxivRun.warning) the remaining /arxiv posts are skipped ("skipped: the blacklist could not be saved...") and that result is not OK. Errors raised by the
+on_wait/on_result display callbacks are logged, never end the schedule.
+Results: ScheduledPost(when, post); ScheduledResult(item, run, error) .ok; SchedulerRun(plan, results) .ok (every planned post went out; an empty plan is ok).
+Cancellation (asyncio.CancelledError, KeyboardInterrupt) propagates; the posts already done were reported to on_result.
+Dry run (`dry`, `--dry-run`): no waiting and nothing sent: every planned post is validated at once, one after the other (a real LLM run each, so
+DAYS x entries of them; nothing is blacklisted). A post that is being prepared or sent when Ctrl+C arrives is interrupted too.
+Nothing is persisted: the schedule lives in the running process, so closing the chat or the terminal (or Ctrl+C) cancels everything that has not run;
+the terminal is busy until the last hour. Run it in a terminal that stays open (or inside tmux/screen/a service); for one-off future posts use `schedule`.
+CLI/chat flow (cli._scheduler_command): plan -> "nothing to schedule: every hour of the scheduler has already passed today" (exit 0) when empty ->
+table of the planned posts -> ONE up-front confirmation "Publish these N posts unattended, waiting for each hour? (Ctrl+C stops)" (skipped by --dry-run/dry
+and by --yes/-y; chat --yes also skips it; declined with "n" = "nothing scheduled", exit 0; no answer at all (input closed, Ctrl+C) = "nothing scheduled: no confirmation (use --yes to run unattended)", exit 1) -> per post "waiting for YYYY-MM-DD HH:MM /post" ("validating" in a dry run),
+the drafts and an OK/FAILED line per platform (or "<post> failed: <error>") -> "scheduler finished: n/m posts OK". Chat: the `/thread on` mode is applied to
+/common_topic entries; the CLI uses --thread for the same. Exit code 1 when a post failed or on Ctrl+C ("scheduler stopped: the posts not yet due were cancelled (one that was being sent at that moment may have gone out)"),
+2 for a configuration/validation error (no schedule, DAYS out of range), 0 otherwise. In chat a configuration/validation error is one red line and the session
+goes on; a failed post or Ctrl+C makes the exit code of the whole chat session 1.
+The plan shown for confirmation is passed to arun(plan=), so it is the one that runs (an entry whose hour passes while the prompt is open is then run late, or skipped as missed beyond GRACE).
+Errors: ConfigError (no `scheduler`, LLM/arXiv unavailable inside a post), ValidationError (days out of range).
+</scheduler_pipeline>
+
+<invariants>
+Platforms are stateless and pure (client, token, post passed in); no module-level mutable state.
+Core imports never need fastapi, fastmcp, waitress or pyllmrouter.
+Secrets only from env; tokens only in tokens.json; error text never contains tokens, secrets or request headers.
+Default tests are offline (httpx.MockTransport, fake chats); live tests are @pytest.mark.live and opt-in.
+notes/ is private: never read, list, grep or reference it.
+Scheduler posts are published without confirmation (by design: the single confirmation is up front); every other pipeline asks first unless `--yes`.
+Redirect URI = <public_url>/<platform>/auth unless X/LINKEDIN_AUTHORIZED_REDIRECT_URL is set.
+</invariants>
+
+<development>
+Quality gates (CI order): uv run ruff format . ; uv run ruff check . --fix ; uv run pyrefly check ; uv run pytest -x   (coverage >= 90 %).
+Conventions are owned by ruff.toml and pyproject.toml. Branches feat/ fix/ chore/, conventional commits, never commit to main.
+Tests clear every pyllmrouter/credential variable per test (importing pyllmrouter loads ./.env into os.environ).
+Live tests: uv run pytest -m live --no-cov -s tests/live   (real accounts; unique URL-free text; always cleaned up).
+  tests/live/test_live_pipelines.py runs the four pipelines as dry runs only (real arXiv, Drive, X oEmbed, LLM; nothing posted or blacklisted).
+Docs to keep in sync: README.md, docs/llms.md, docs/architecture.md, docs/development.md, docs/api-reference.md, llms.txt, llms-full.txt
+(tests/test_docs.py checks them against the code).
+Knowledge graph: graphify query "<question>" over graphify-out/ (build with `graphify update src`, never at the repo root).
+</development>

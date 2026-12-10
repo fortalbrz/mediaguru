@@ -88,6 +88,8 @@ ignore = [
     "single-line-implicit-string-concatenation", # Implicit string concatenation (conflicts with ruff format)
     # --- Project-level intentional exemptions ---
     "blind-except", # except Exception is the explicit resilience pattern (AGENTS.md §4.2)
+    "unused-noqa", # RUF100: keep every `# noqa` comment (they serve other linters/IDEs); never auto-remove them
+    "noqa-comments", # RUF105: `# noqa` is accepted next to `# ruff: ignore[...]`
     "typing-only-first-party-import",  # Type-checking import blocks are optional; from __future__ import annotations handles it
     "typing-only-third-party-import",  # Same as TC001 for third-party
     "typing-only-standard-library-import",  # Same for stdlib

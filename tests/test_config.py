@@ -177,6 +177,7 @@ def test_llm_defaults() -> None:
     assert (s.llm_provider, s.llm_model, s.linkedin_prompt, s.x_prompt) == (None, None, None, None)
     assert s.x_tier == "free"
     assert s.create_image is False
+    assert (s.image_provider, s.image_model) == (None, None)
     assert s.x_limit == 280
 
 
@@ -192,6 +193,8 @@ linkedin_prompt = "Be formal."
 x_prompt = "Be witty."
 x_tier = "premium"
 image = true
+image_provider = "gemini"
+image_model = "gemini-2.5-flash-image"
 """,
     )
     s = Settings.load(cfg, env={})
@@ -201,6 +204,7 @@ image = true
     assert s.x_tier == "premium"
     assert s.x_limit == 25000
     assert s.create_image is True
+    assert (s.image_provider, s.image_model) == ("gemini", "gemini-2.5-flash-image")
 
 
 @pytest.mark.parametrize("tag", ["pt_BR", "portuguese", "PT-br", "e", "en-USA"])
@@ -219,4 +223,85 @@ def test_bad_x_tier_raises(tmp_path: Path) -> None:
 def test_image_must_be_boolean(tmp_path: Path) -> None:
     cfg = write(tmp_path / "c.toml", '[llm]\nimage = "yes"\n')
     with pytest.raises(ConfigError, match="image"):
+        Settings.load(cfg, env={})
+
+
+def test_read_dotenv_empty_value_with_comment_is_empty(tmp_path: Path) -> None:
+    """Regression: ``VAR=   # comment`` (a documented-but-unset variable) must not become the comment text."""
+    f = tmp_path / ".env"
+    f.write_text('A=   # unset on purpose\nB = x # c\nC="#kept"\nD=a#b\n', encoding="utf-8")
+    assert read_dotenv(f) == {"A": "", "B": "x", "C": "#kept", "D": "a#b"}
+
+
+def test_x_thread_prompt_and_pro_tier(tmp_path: Path) -> None:
+    cfg = write(tmp_path / "c.toml", '[llm]\nx_tier = "pro"\nx_thread_prompt = "Story mode."\n')
+    s = Settings.load(cfg, env={})
+    assert s.x_thread_prompt == "Story mode."
+    assert s.x_limit == 4000
+    assert Settings.load(None, env={}).x_thread_prompt is None
+
+
+def test_arxiv_defaults_and_overrides(tmp_path: Path) -> None:
+    s = Settings.load(None, env={})
+    assert (s.arxiv_candidates, s.arxiv_summary_chars) == (30, 4000)
+    assert len(s.arxiv_categories) == 9
+    assert "trading" in s.arxiv_topics
+    cfg = write(
+        tmp_path / "c.toml",
+        '[arxiv]\ncategories = ["q-fin.TR", "q-fin.PR", "q-fin.TR"]\ntopics = ["options", " "]\n'
+        "candidates = 10\nsummary_chars = 2500\n",
+    )
+    s = Settings.load(cfg, env={})
+    assert s.arxiv_categories == ("q-fin.TR", "q-fin.PR")
+    assert s.arxiv_topics == ("options",)
+    assert (s.arxiv_candidates, s.arxiv_summary_chars) == (10, 2500)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "categories = []",
+        'categories = ["cs.AI"]',
+        "categories = [1]",
+        "candidates = 2",
+        "candidates = 500",
+        "candidates = true",
+        'candidates = "30"',
+        "summary_chars = 100",
+        "summary_chars = 99999",
+    ],
+)
+def test_bad_arxiv_settings_raise(tmp_path: Path, body: str) -> None:
+    cfg = write(tmp_path / "c.toml", f"[arxiv]\n{body}\n")
+    with pytest.raises(ConfigError, match="arxiv"):
+        Settings.load(cfg, env={})
+
+
+@pytest.mark.parametrize("body", ['topics = "trading"', "topics = [1]", "topics = 5"])
+def test_arxiv_topics_must_be_a_list_of_strings(tmp_path: Path, body: str) -> None:
+    cfg = write(tmp_path / "c.toml", f"[arxiv]\n{body}\n")
+    with pytest.raises(ConfigError, match="topics"):
+        Settings.load(cfg, env={})
+
+
+def test_arxiv_must_be_a_table(tmp_path: Path) -> None:
+    cfg = write(tmp_path / "c.toml", 'arxiv = "yes"\n')
+    with pytest.raises(ConfigError, match="table"):
+        Settings.load(cfg, env={})
+
+
+def test_proofreader_settings(tmp_path: Path) -> None:
+    s = Settings.load(None, env={})
+    assert s.proofreader is False
+    assert s.proofreader_prompt is None
+    cfg = write(tmp_path / "c.toml", '[llm]\nproofreader = true\nproofreader_prompt = "Be harsh."\n')
+    s = Settings.load(cfg, env={})
+    assert s.proofreader is True
+    assert s.proofreader_prompt == "Be harsh."
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1", "[true]"])
+def test_proofreader_must_be_boolean(tmp_path: Path, value: str) -> None:
+    cfg = write(tmp_path / "c.toml", f"[llm]\nproofreader = {value}\n")
+    with pytest.raises(ConfigError, match="proofreader"):
         Settings.load(cfg, env={})

@@ -657,3 +657,14 @@ async def test_whoami_and_delete_also_retry_on_401(mg: MediaGuru, world: dict, m
     mg.store.put("x", Token("old", "r1", expires_at=None))
     assert (await mg.adelete("x", "1")).ok
     assert calls == ["old", "refreshed"]
+
+
+async def test_post_thread_sends_the_chunks_as_they_are(mg: MediaGuru, world: dict) -> None:
+    reports = await mg.apost_thread(["one", " ", "two"])
+    assert [r.ok for r in reports] == [True, True]
+    assert [(p[2], p[3]) for p in publishes(world)] == [("one", None), ("two", "x-1")]
+
+
+async def test_post_thread_rejects_empty(mg: MediaGuru, world: dict) -> None:
+    with pytest.raises(ValidationError, match="empty thread"):
+        await mg.apost_thread(["", "  "])

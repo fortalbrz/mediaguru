@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import time
-from pathlib import Path
+from typing import TYPE_CHECKING
 
-from mediaguru.models import PostResult
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mediaguru.models import PostResult
 
 logger = logging.getLogger(__name__)
 

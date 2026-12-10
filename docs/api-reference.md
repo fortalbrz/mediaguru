@@ -98,7 +98,7 @@ Source: https://docs.x.com/fundamentals/counting-characters.md
 - Manually typed @mentions count. Auto-populated leading reply mentions do not.
 - Text is counted after NFC normalization, and the API requires UTF-8.
 - Library: twitter-text (`parse_tweet` in Python). Docs example: `'Hello, world! 👋'` gives weighted length 16.
-- Premium or subscription limits are not covered on this page. UNVERIFIED, so default to 280. `x_tier = "premium"` uses 25000, the commonly cited Premium figure, UNVERIFIED against the official docs. The creation-of-a-post page says only "up to 280 unless X Premium".
+- Premium or subscription limits are not covered on this page. Sefault to 280. `x_tier = "pro"` uses 4000 and `"premium"` uses 25000. The creation-of-a-post page says only "up to 280 unless X Pro or Premium".
 - The full weight range table is UNVERIFIED. It lives in the twitter-text config.
 
 ## 6. Errors and limits

@@ -6,9 +6,10 @@ import asyncio
 import json
 import sys
 import types
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from typer.testing import CliRunner
@@ -330,8 +331,8 @@ def test_schedule_run_once_and_forever() -> None:
 def test_serve_lazy_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
-    def fake_serve(kind: str, settings: Settings, *, mg: Any) -> None:
-        seen.update(kind=kind, host=settings.host, port=settings.port, mg=mg)
+    def fake_serve(kind: str, settings: Settings, *, mg: Any, show: bool = False) -> None:
+        seen.update(kind=kind, host=settings.host, port=settings.port, mg=mg, show=show)
 
     mod = types.ModuleType("mediaguru.server.serve")
     mod.serve = fake_serve  # type: ignore[attr-defined]
@@ -340,6 +341,9 @@ def test_serve_lazy_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     assert run("serve", "mcp", "--host", "0.0.0.0", "--port", "9000").exit_code == 0
     assert (seen["kind"], seen["host"], seen["port"]) == ("mcp", "0.0.0.0", 9000)
     assert isinstance(seen["mg"], FakeMG)
+    assert seen["show"] is False
+    assert run("serve", "app", "--show").exit_code == 0
+    assert (seen["kind"], seen["show"]) == ("app", True)
     assert run("serve", "ftp").exit_code == 2
 
 
@@ -461,11 +465,13 @@ class FakeSession:
     instructions: list[str] = []
     result: list[Draft] = []
     raise_exc: Exception | None = None
+    image_prompt: str | None = None
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.image_prompt = FakeSession.image_prompt
 
-    async def adraft(self, instruction: str) -> list[Draft]:
+    async def adraft(self, instruction: str, *, thread: bool = False) -> list[Draft]:
         FakeSession.instructions.append(instruction)
         if FakeSession.raise_exc:
             raise FakeSession.raise_exc
@@ -477,6 +483,7 @@ def fake_session(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeSession.instructions = []
     FakeSession.result = _drafts()
     FakeSession.raise_exc = None
+    FakeSession.image_prompt = None
     monkeypatch.setattr(cli, "DraftSession", FakeSession)
 
 
@@ -570,3 +577,1146 @@ def test_select_helper() -> None:
     assert [x.text for x in cli._select(d, ["x"])] == ["x pt", "x en"]
     assert [x.text for x in cli._select(d, ["PT-br", "linkedin"])] == ["li pt"]
     assert cli._select(d, ["fr-FR"]) == []
+
+
+# -- images ----------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def gen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
+    """Stub image generation (prompts recorded); ``boom`` fails like an unavailable provider."""
+    from mediaguru import images
+
+    prompts: list[str] = []
+
+    async def fake(settings: Settings, prompt: str, *, directory: Path | None = None) -> images.GeneratedFile:  # ruff: ignore[unused-async]
+        prompts.append(prompt)
+        if prompt == "boom":
+            raise ConfigError("image generation failed: no provider")
+        path = tmp_path / "generated.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return images.GeneratedFile(path, "gemini", "m1", prompt)
+
+    monkeypatch.setattr(images, "agenerate_image", fake)
+    return prompts
+
+
+def posts_with_media() -> list[tuple[Any, dict[str, Any]]]:
+    return [(c[1][1], c[2]) for c in FakeMG.calls if c[0] == "post"]
+
+
+def test_post_generate_image_attaches_it(gen: list[str], tmp_path: Path) -> None:
+    res = run("post", "hi", "--generate-image", "a lighthouse", "--to", "x")
+    assert res.exit_code == 0, res.output
+    assert gen == ["a lighthouse"]
+    media, kw = posts_with_media()[-1]
+    assert media == [tmp_path / "generated.png"]
+    assert kw["alt"] == "a lighthouse"
+
+
+def test_post_generate_image_keeps_explicit_alt(gen: list[str]) -> None:
+    run("post", "hi", "-g", "a lighthouse", "--alt", "mine", "--to", "x")
+    assert posts_with_media()[-1][1]["alt"] == "mine"
+
+
+def test_post_generate_and_media_are_exclusive(gen: list[str], tmp_path: Path) -> None:
+    pic = tmp_path / "a.png"
+    pic.write_bytes(b"x")
+    res = run("post", "hi", "-m", str(pic), "-g", "p")
+    assert res.exit_code == 2
+    assert "either" in res.output
+    assert gen == []
+    assert FakeMG.calls == []
+
+
+def test_post_generation_failure_sends_nothing(gen: list[str]) -> None:
+    res = run("post", "hi", "-g", "boom")
+    assert res.exit_code == 2
+    assert "image generation failed" in res.output
+    assert FakeMG.calls == []
+
+
+def test_post_dry_run_does_not_generate(gen: list[str]) -> None:
+    assert run("post", "hi", "-g", "p", "--dry-run").exit_code == 0
+    assert gen == []
+
+
+def test_chat_image_generate_then_post_attaches_to_every_post(gen: list[str], tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image gen a red lighthouse\n/post\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert gen == ["a red lighthouse"]
+    assert len(chat_posts()) == 4
+    assert all(m == [tmp_path / "generated.png"] for m, _ in posts_with_media())
+    assert all(kw["alt"] == "a red lighthouse" for _, kw in posts_with_media())
+
+
+def test_chat_image_gen_without_prompt_uses_the_last_instruction(gen: list[str]) -> None:
+    runner.invoke(cli.app, ["chat"], input="market risk\n/image gen\n/quit\n")
+    assert "market risk" in gen[0]
+
+
+def test_chat_image_gen_prefers_the_llm_image_prompt(gen: list[str]) -> None:
+    FakeSession.image_prompt = "llm written prompt"
+    runner.invoke(cli.app, ["chat"], input="market risk\n/image gen\n/quit\n")
+    assert gen == ["llm written prompt"]
+
+
+def test_chat_image_path_and_off(tmp_path: Path) -> None:
+    pic = tmp_path / "my pic.png"
+    pic.write_bytes(b"\x89PNG")
+    res = runner.invoke(
+        cli.app, ["chat", "-y"], input=f"risk\n/image {pic}\n/image\n/post x pt-BR\n/image off\n/post x en-US\n/quit\n"
+    )
+    assert res.exit_code == 0, res.output
+    first, second = posts_with_media()
+    assert first[0] == [pic]
+    assert second[0] is None
+    assert "my pic.png" in res.output
+
+
+def test_chat_image_path_must_exist() -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image nope.png\n/post x pt-BR\n/quit\n")
+    assert "not a file" in res.output
+    assert posts_with_media()[0][0] is None
+
+
+def test_chat_image_generation_failure_keeps_the_loop(gen: list[str]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image gen boom\n/post x pt-BR\n/quit\n")
+    assert res.exit_code == 0
+    assert "image generation failed" in res.output
+    assert posts_with_media()[0][0] is None
+
+
+def test_chat_auto_generates_when_image_is_enabled(gen: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeSession.image_prompt = "auto prompt"
+    monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=True))
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post x pt-BR\n/quit\n")
+    assert gen == ["auto prompt"]
+    assert posts_with_media()[0][0] is not None
+    assert "generated image" in res.output
+
+
+def test_chat_auto_generation_failure_is_only_a_warning(gen: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeSession.image_prompt = "boom"
+    monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=True))
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post x pt-BR\n/quit\n")
+    assert res.exit_code == 0
+    assert "image generation failed" in res.output
+    assert posts_with_media()[0][0] is None
+
+
+# -- version / status ------------------------------------------------------------------------------------------
+
+LLM_INFO = {
+    "pyllmrouter": "0.4.5",
+    "provider": "ollama (auto)",
+    "model": "qwen3:8b",
+    "image_provider": "gemini",
+    "image_model": "gemini-2.5-flash-image",
+}
+
+
+@pytest.fixture(autouse=True)
+def fake_llm_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``status`` must not probe real providers in unit tests."""
+    monkeypatch.setattr(cli, "llm_info", lambda _settings: dict(LLM_INFO))
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_version_flag_prints_the_pyproject_version(flag: str) -> None:
+    import tomllib
+
+    expected = tomllib.loads(Path(cli.__file__).parents[2].joinpath("pyproject.toml").read_text(encoding="utf-8"))
+    res = run(flag)
+    assert res.exit_code == 0
+    assert res.output.strip() == f"mediaguru {expected['project']['version']}"
+    assert FakeMG.calls == []
+
+
+def test_status_shows_versions_and_llm_selection() -> None:
+    res = run("status")
+    assert res.exit_code == 0
+    for needle in ("mediaguru", "pyllmrouter", "0.4.5", "ollama (auto)", "qwen3:8b", "gemini-2.5-flash-image"):
+        assert needle in res.output
+    assert "image provider" in res.output
+    assert "image model" in res.output
+
+
+def test_status_json_has_versions_and_llm() -> None:
+    data = json.loads(run("--json", "status").output)
+    assert data["x"]["authorized"] is True  # platforms stay at the top level
+    assert data["mediaguru"] == cli.__version__
+    assert data["llm"] == LLM_INFO
+
+
+def test_status_without_pyllmrouter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "llm_info", lambda _settings: {"pyllmrouter": None})
+    res = run("status")
+    assert res.exit_code == 0
+    assert "not installed" in res.output
+
+
+def thread_drafts() -> list[Draft]:
+    return [
+        Draft("linkedin", None, "li", 2, 3000),
+        Draft("x", None, "t1\n---\nt2", 2, 280, parts=("t1", "t2")),
+    ]
+
+
+def test_chat_thread_toggle_is_passed_to_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[bool] = []
+
+    async def adraft(  # ruff: ignore[unused-async]
+        self: FakeSession, instruction: str, *, thread: bool = False
+    ) -> list[Draft]:
+        seen.append(thread)
+        return FakeSession.result
+
+    monkeypatch.setattr(FakeSession, "adraft", adraft)
+    res = runner.invoke(cli.app, ["chat"], input="a\n/thread\nb\n/thread off\nc\n/thread on\nd\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert seen == [False, True, False, True]
+    assert "a thread" in res.output
+    assert "a single post" in res.output
+
+
+def test_chat_shows_and_publishes_a_thread_as_a_reply_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeSession.result = thread_drafts()
+    sent: list[tuple[str, ...]] = []
+
+    class Mg:
+        settings = Settings(env={})
+
+        def post(self, text: str, media: object = None, **kw: object) -> Report:
+            return Report((PostResult("linkedin", ok=True, url="u"),))
+
+        def post_thread(self, parts: tuple[str, ...], **kw: object) -> list[Report]:
+            sent.append(tuple(parts))
+            return [Report((PostResult("x", ok=True, url=f"u{i}"),)) for i, _ in enumerate(parts)]
+
+    monkeypatch.setattr(cli, "_mg", lambda _ctx: Mg())
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/thread on\n/post\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "THREAD" in res.output
+    assert sent == [("t1", "t2")]
+
+
+# -- /arxiv ----------------------------------------------------------------------------------------------------
+
+
+class FakeArxiv:
+    """Stands in for ``ArxivResumePost``: scripted preparation and publication."""
+
+    instances: list[FakeArxiv] = []
+    error: Exception | None = None
+    fail = False
+
+    def __init__(self, mg: object) -> None:
+        self.blacklist = type("B", (), {"path": Path("bl.json")})()
+        self.dry_run: bool | None = None
+        FakeArxiv.instances.append(self)
+
+    links: ClassVar[list[str | None]] = []
+    already = False
+
+    async def prepare(self, link: str | None = None) -> object:
+        from mediaguru.pipelines.arxiv import Article, ArxivRun
+
+        FakeArxiv.links.append(link)
+        if FakeArxiv.error:
+            raise FakeArxiv.error
+        article = Article("2612.00001", "Alpha signals", "abs", ("Ada",), "2026-12-01", ("q-fin.TR",))
+        return ArxivRun(
+            article, "why it matters", Path("a.pdf"), "the summary", _drafts(), already_posted=FakeArxiv.already
+        )
+
+    async def publish(
+        self, run: object, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None
+    ) -> object:
+        import dataclasses as dc
+
+        self.dry_run = dry_run
+        if not dry_run and confirm is not None and not confirm(run):
+            return run
+        ok = not FakeArxiv.fail
+        results = [
+            (d, [PostResult(d.platform, ok=ok, url="u" if ok else None, error=None if ok else "boom", dry_run=dry_run)])
+            for d in run.drafts  # type: ignore[attr-defined]
+        ]
+        return dc.replace(run, results=results, published=ok and not dry_run)  # type: ignore[type-var]
+
+
+@pytest.fixture
+def fake_arxiv(monkeypatch: pytest.MonkeyPatch) -> type[FakeArxiv]:
+    FakeArxiv.instances, FakeArxiv.error, FakeArxiv.fail = [], None, False
+    FakeArxiv.links, FakeArxiv.already = [], False
+    monkeypatch.setattr("mediaguru.pipelines.arxiv.ArxivResumePost", FakeArxiv)
+    return FakeArxiv
+
+
+def test_chat_arxiv_shows_the_paper_summary_and_drafts_then_publishes(fake_arxiv: type[FakeArxiv]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/arxiv\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Alpha signals" in res.output
+    assert "https://arxiv.org/pdf/2612.00001" in res.output
+    assert "the summary" in res.output
+    assert "li pt" in res.output
+    assert "added to the blacklist" in res.output
+    assert fake_arxiv.instances[0].dry_run is False
+
+
+def test_chat_arxiv_asks_for_confirmation(fake_arxiv: type[FakeArxiv]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/arxiv\nn\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Publish 4 posts" in res.output
+    assert "nothing sent" in res.output
+    assert "added to the blacklist" not in res.output
+
+
+def test_chat_arxiv_confirmed_publishes(fake_arxiv: type[FakeArxiv]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/arxiv\ny\n/quit\n")
+    assert "added to the blacklist" in res.output
+
+
+def test_chat_arxiv_dry_never_asks_or_blacklists(fake_arxiv: type[FakeArxiv]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/arxiv dry\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "dry-run" in res.output
+    assert "added to the blacklist" not in res.output
+    assert fake_arxiv.instances[0].dry_run is True
+
+
+def test_chat_arxiv_failure_exits_1_without_blacklisting(fake_arxiv: type[FakeArxiv]) -> None:
+    fake_arxiv.fail = True
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/arxiv\n/quit\n")
+    assert res.exit_code == 1
+    assert "FAILED" in res.output
+    assert "added to the blacklist" not in res.output
+
+
+def test_chat_arxiv_error_is_one_red_line_and_the_chat_goes_on(fake_arxiv: type[FakeArxiv]) -> None:
+    fake_arxiv.error = ValidationError("no new arXiv q-fin paper to post")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/arxiv\n/help\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "no new arXiv q-fin paper" in res.output
+    assert "/arxiv" in res.output  # /help still works afterwards
+
+
+def test_arxiv_has_no_cli_command() -> None:
+    assert not any("arxiv" in (c.name or getattr(c.callback, "__name__", "")) for c in cli.app.registered_commands)
+
+
+# -- /common_topic ---------------------------------------------------------------------------------------------
+
+
+class FakeCommonTopic:
+    """Stands in for ``CommonTopicPost``."""
+
+    topic = "market risk"
+    error: Exception | None = None
+    fail = False
+    seen: ClassVar[list[dict[str, object]]] = []
+
+    def __init__(self, mg: object) -> None:
+        pass
+
+    def pick(self) -> str:
+        if FakeCommonTopic.error:
+            raise FakeCommonTopic.error
+        return FakeCommonTopic.topic
+
+    async def draft(self, topic: str, *, thread: bool = False) -> list[Draft]:  # ruff: ignore[unused-async]
+        FakeCommonTopic.seen.append({"topic": topic, "thread": thread})
+        return _drafts()
+
+    async def publish(self, run: Any, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None) -> Any:
+        import dataclasses as dc
+
+        if not dry_run and confirm is not None and not confirm(run):
+            return run
+        ok = not FakeCommonTopic.fail
+        results = [
+            (d, [PostResult(d.platform, ok=ok, url="u" if ok else None, error=None if ok else "boom", dry_run=dry_run)])
+            for d in run.drafts
+        ]
+        return dc.replace(run, results=results, published=ok and not dry_run)
+
+
+@pytest.fixture
+def fake_topic(monkeypatch: pytest.MonkeyPatch) -> type[FakeCommonTopic]:
+    FakeCommonTopic.error, FakeCommonTopic.fail, FakeCommonTopic.seen = None, False, []
+    monkeypatch.setattr("mediaguru.pipelines.common_topic.CommonTopicPost", FakeCommonTopic)
+    return FakeCommonTopic
+
+
+def test_chat_common_topic_shows_topic_and_posts_then_publishes(fake_topic: type[FakeCommonTopic]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/common_topic\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "market risk" in res.output
+    assert "li pt" in res.output
+    assert res.output.count("OK") == 4
+    assert fake_topic.seen == [{"topic": "market risk", "thread": False}]
+
+
+def test_chat_common_topic_follows_the_thread_toggle(fake_topic: type[FakeCommonTopic]) -> None:
+    runner.invoke(cli.app, ["chat", "-y"], input="/thread on\n/common_topic\n/quit\n")
+    assert fake_topic.seen == [{"topic": "market risk", "thread": True}]
+
+
+def test_chat_common_topic_confirmation_can_be_declined(fake_topic: type[FakeCommonTopic]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/common_topic\nn\n/quit\n")
+    assert "Publish 4 posts" in res.output
+    assert "nothing sent" in res.output
+    assert "OK" not in res.output
+
+
+def test_chat_common_topic_dry_never_asks(fake_topic: type[FakeCommonTopic]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/common_topic dry\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "dry-run" in res.output
+    assert "Publish 4 posts" not in res.output
+
+
+def test_chat_common_topic_failure_exits_1(fake_topic: type[FakeCommonTopic]) -> None:
+    fake_topic.fail = True
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/common_topic\n/quit\n")
+    assert res.exit_code == 1
+    assert "FAILED" in res.output
+
+
+def test_chat_common_topic_error_is_one_red_line(fake_topic: type[FakeCommonTopic]) -> None:
+    fake_topic.error = ConfigError("no topics to post about")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/common_topic\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "no topics to post about" in res.output
+
+
+def test_common_topic_has_no_cli_command() -> None:
+    assert not any("topic" in (c.name or getattr(c.callback, "__name__", "")) for c in cli.app.registered_commands)
+
+
+@pytest.mark.parametrize("command", ["/arxiv", "/common_topic"])
+def test_chat_pipeline_commands_reject_unknown_arguments(
+    command: str, fake_arxiv: type[FakeArxiv], fake_topic: type[FakeCommonTopic]
+) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"{command} dry dry\n{command} one two\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert res.output.count(f"usage: {command} [dry]") == 2
+    assert fake_arxiv.instances == []
+    assert fake_topic.seen == []
+
+
+def test_chat_arxiv_shows_the_blacklist_warning(fake_arxiv: type[FakeArxiv], monkeypatch: pytest.MonkeyPatch) -> None:
+    original = FakeArxiv.publish
+
+    async def with_warning(self: FakeArxiv, run: Any, **kw: Any) -> Any:
+        import dataclasses as dc
+
+        return dc.replace(await original(self, run, **kw), warning="cannot write the arXiv blacklist")  # type: ignore[type-var]
+
+    monkeypatch.setattr(FakeArxiv, "publish", with_warning)
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/arxiv\n/quit\n")
+    assert "warning: cannot write the arXiv blacklist" in res.output
+    assert "added to the blacklist" not in res.output
+
+
+PDF_LINK = "https://arxiv.org/pdf/2612.00001"
+
+
+@pytest.mark.parametrize("line", [f"/arxiv {PDF_LINK}", f"/arxiv dry {PDF_LINK}", f"/arxiv {PDF_LINK} DRY"])
+def test_chat_arxiv_accepts_an_optional_link_with_or_without_dry(line: str, fake_arxiv: type[FakeArxiv]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"{line}\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert fake_arxiv.links == [PDF_LINK]
+    assert fake_arxiv.instances[0].dry_run is ("dry" in line.lower())
+
+
+def test_chat_arxiv_without_a_link_searches(fake_arxiv: type[FakeArxiv]) -> None:
+    runner.invoke(cli.app, ["chat", "-y"], input="/arxiv\n/quit\n")
+    assert fake_arxiv.links == [None]
+
+
+def test_chat_arxiv_says_when_the_paper_was_already_posted(fake_arxiv: type[FakeArxiv]) -> None:
+    fake_arxiv.already = True
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"/arxiv {PDF_LINK}\n/quit\n")
+    assert "already in the blacklist" in res.output
+
+
+def test_chat_arxiv_bad_link_is_one_red_line(fake_arxiv: type[FakeArxiv]) -> None:
+    fake_arxiv.error = ValidationError("not an arXiv link: 'https://example.com/x.pdf'")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/arxiv https://example.com/x.pdf\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "not an arXiv link" in res.output
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("\\arxiv", "/arxiv"),
+        ("\\ARXIV dry", "/ARXIV dry"),
+        (f"\\arxiv dry {PDF_LINK}", f"/arxiv dry {PDF_LINK}"),
+        ("\\common_topic", "/common_topic"),
+        ("\\quit", "/quit"),
+        ("/arxiv", "/arxiv"),
+        ("\\unknown thing", "\\unknown thing"),
+        (r"\\server\share is a path", r"\\server\share is a path"),
+        ("write about \\arxiv", "write about \\arxiv"),
+    ],
+)
+def test_backslash_commands_mean_slash_commands(line: str, expected: str) -> None:
+    assert cli._normalize_command(line) == expected
+
+
+def test_chat_accepts_backslash_arxiv(fake_arxiv: type[FakeArxiv]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"\\arxiv {PDF_LINK}\n\\quit\n")
+    assert res.exit_code == 0, res.output
+    assert fake_arxiv.links == [PDF_LINK]
+
+
+# -- /resume ---------------------------------------------------------------------------------------------------
+
+X_LINK = "https://x.com/HuggingModels/status/2129668957653410064?s=08"
+
+
+class FakeResume:
+    """Stands in for ``LinkResumePost``: scripted preparation and publication."""
+
+    instances: ClassVar[list[FakeResume]] = []
+    seen: ClassVar[list[dict[str, object]]] = []
+    error: Exception | None = None
+    fail = False
+
+    def __init__(self, mg: object) -> None:
+        self.dry_run: bool | None = None
+        FakeResume.instances.append(self)
+
+    async def prepare(self, link: str, *, thread: bool = False) -> object:  # ruff: ignore[unused-async]
+        from mediaguru.pipelines.link_resume import Document, LinkResumeRun
+
+        FakeResume.seen.append({"link": link, "thread": thread})
+        if FakeResume.error:
+            raise FakeResume.error
+        doc = Document(link, "Quant models", "x" * 120, "X post")
+        return LinkResumeRun(doc, "the resume", _drafts())
+
+    async def publish(  # ruff: ignore[unused-async]
+        self, run: Any, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None
+    ) -> Any:
+        import dataclasses as dc
+
+        self.dry_run = dry_run
+        if not dry_run and confirm is not None and not confirm(run):
+            return run
+        ok = not FakeResume.fail
+        results = [
+            (d, [PostResult(d.platform, ok=ok, url="u" if ok else None, error=None if ok else "boom", dry_run=dry_run)])
+            for d in run.drafts
+        ]
+        return dc.replace(run, results=results, published=ok and not dry_run)
+
+
+@pytest.fixture
+def fake_resume(monkeypatch: pytest.MonkeyPatch) -> type[FakeResume]:
+    FakeResume.instances, FakeResume.seen, FakeResume.error, FakeResume.fail = [], [], None, False
+    monkeypatch.setattr("mediaguru.pipelines.link_resume.LinkResumePost", FakeResume)
+    return FakeResume
+
+
+@pytest.mark.parametrize(
+    ("cmd", "tokens", "expected"),
+    [
+        ("/resume", [], None),
+        ("/resume", ["dry"], None),
+        ("/resume", ["URI"], (False, "URI")),
+        ("/resume", ["dry", "URI"], (True, "URI")),
+        ("/resume", ["URI", "dry"], (True, "URI")),
+        ("/resume", ["URI", "DRY"], (True, "URI")),
+        ("/resume", ["one", "two"], None),
+        ("/resume", ["dry", "dry", "URI"], None),
+        ("/resume", ["dry", "dry"], None),
+        ("/arxiv", [], (False, None)),
+        ("/arxiv", ["dry"], (True, None)),
+        ("/arxiv", ["dry", "LINK"], (True, "LINK")),
+        ("/arxiv", ["one", "two"], None),
+        ("/arxiv", ["dry", "dry"], None),
+        ("/common_topic", [], (False, None)),
+        ("/common_topic", ["dry"], (True, None)),
+        ("/common_topic", ["something"], None),
+        ("/common_topic", ["dry", "dry"], None),
+    ],
+)
+def test_pipeline_args(cmd: str, tokens: list[str], expected: tuple[bool, str | None] | None) -> None:
+    assert cli._pipeline_args(cmd, tokens) == expected
+
+
+def test_resume_is_a_chat_word_and_a_help_row() -> None:
+    assert "resume" in cli.CHAT_WORDS
+    assert any(command.startswith("/resume [dry] URI") for command, _ in cli.CHAT_COMMANDS)
+    assert "/resume [dry] URI" in runner.invoke(cli.app, ["chat"], input="/help\n/quit\n").output
+
+
+def test_backslash_resume_means_slash_resume() -> None:
+    assert cli._normalize_command(f"\\resume {X_LINK}") == f"/resume {X_LINK}"
+    assert cli._normalize_command("\\resume dry u") == "/resume dry u"
+
+
+def test_resume_has_no_cli_command() -> None:
+    assert not any("resume" in (c.name or getattr(c.callback, "__name__", "")) for c in cli.app.registered_commands)
+
+
+def test_chat_resume_without_a_uri_prints_the_usage_and_runs_nothing(fake_resume: type[FakeResume]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/resume\n/resume dry\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert res.output.count("usage: /resume [dry] URI") == 2
+    assert fake_resume.instances == []
+    assert fake_resume.seen == []
+
+
+def test_chat_resume_rejects_two_uris_or_two_drys(fake_resume: type[FakeResume]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"/resume {X_LINK} {X_LINK}\n/resume dry dry {X_LINK}\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert res.output.count("usage: /resume [dry] URI") == 2
+    assert fake_resume.instances == []
+
+
+def test_chat_resume_shows_the_document_summary_and_drafts_then_publishes(fake_resume: type[FakeResume]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"/resume {X_LINK}\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Quant models" in res.output
+    assert "HuggingModels/status/2129668957653410064" in res.output
+    assert "X post, 120 characters" in res.output
+    assert "the resume" in res.output
+    assert "summary (10 characters)" in res.output
+    assert "li pt" in res.output
+    assert res.output.count("OK") == 4
+    assert fake_resume.seen == [{"link": X_LINK, "thread": False}]
+    assert fake_resume.instances[0].dry_run is False
+
+
+def test_chat_resume_follows_the_thread_toggle(fake_resume: type[FakeResume]) -> None:
+    res = runner.invoke(
+        cli.app, ["chat", "-y"], input=f"/thread on\n/resume {X_LINK}\n/thread off\n/resume {X_LINK}\n/quit\n"
+    )
+    assert res.exit_code == 0, res.output
+    assert [s["thread"] for s in fake_resume.seen] == [True, False]
+
+
+def test_chat_resume_asks_for_confirmation_and_publishes_when_agreed(fake_resume: type[FakeResume]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input=f"/resume {X_LINK}\ny\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Publish 4 posts" in res.output
+    assert res.output.count("OK") == 4
+    assert "nothing sent" not in res.output
+
+
+def test_chat_resume_confirmation_can_be_declined(fake_resume: type[FakeResume]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input=f"/resume {X_LINK}\nn\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Publish 4 posts" in res.output
+    assert "nothing sent" in res.output
+    assert "OK" not in res.output
+
+
+@pytest.mark.parametrize("line", [f"/resume dry {X_LINK}", f"/resume {X_LINK} dry", f"/resume {X_LINK} DRY"])
+def test_chat_resume_dry_never_asks(line: str, fake_resume: type[FakeResume]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input=f"{line}\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "dry-run" in res.output
+    assert "Publish 4 posts" not in res.output
+    assert fake_resume.seen == [{"link": X_LINK, "thread": False}]
+    assert fake_resume.instances[0].dry_run is True
+
+
+def test_chat_resume_failure_exits_1(fake_resume: type[FakeResume]) -> None:
+    fake_resume.fail = True
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"/resume {X_LINK}\n/quit\n")
+    assert res.exit_code == 1
+    assert "FAILED" in res.output
+    assert "boom" in res.output
+
+
+@pytest.mark.parametrize("error", [ValidationError("nothing readable at that link"), ConfigError("no LLM configured")])
+def test_chat_resume_error_is_one_red_line_and_the_chat_goes_on(
+    error: Exception, fake_resume: type[FakeResume]
+) -> None:
+    fake_resume.error = error
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"/resume {X_LINK}\n/help\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert str(error) in res.output
+    assert "/resume [dry] URI" in res.output  # /help still works afterwards
+    assert "OK" not in res.output
+
+
+def test_chat_resume_failure_is_remembered_after_later_commands(fake_resume: type[FakeResume]) -> None:
+    fake_resume.fail = True
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"/resume {X_LINK}\n/help\n/nope\n/quit\n")
+    assert res.exit_code == 1
+
+
+def test_chat_accepts_backslash_resume(fake_resume: type[FakeResume]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"\\resume dry {X_LINK}\n\\quit\n")
+    assert res.exit_code == 0, res.output
+    assert fake_resume.seen == [{"link": X_LINK, "thread": False}]
+    assert fake_resume.instances[0].dry_run is True
+
+
+# -- /scheduler and `mediaguru scheduler` ----------------------------------------------------------------------
+
+
+class FakeSchedulerPost:
+    """Stands in for ``SchedulerPost`` (the daily-post service, not the ``schedule`` queue): scripted plan and run."""
+
+    instances: ClassVar[list[FakeSchedulerPost]] = []
+    plan_items: ClassVar[list[Any]] = []
+    plan_error: Exception | None = None
+    run_error: BaseException | None = None
+    outcome = "ok"  # "ok" | "error" | "failed" | "no-run"
+    plans: ClassVar[list[int]] = []
+    runs: ClassVar[list[dict[str, Any]]] = []
+
+    def __init__(self, mg: object, *, schedule: object = None) -> None:
+        self.schedule = schedule
+        FakeSchedulerPost.instances.append(self)
+
+    def plan(self, days: int) -> list[Any]:
+        FakeSchedulerPost.plans.append(days)
+        if FakeSchedulerPost.plan_error:
+            raise FakeSchedulerPost.plan_error
+        return list(FakeSchedulerPost.plan_items)
+
+    async def arun(  # ruff: ignore[unused-async]
+        self,
+        days: int,
+        *,
+        plan: list[Any] | None = None,
+        dry_run: bool = False,
+        thread: bool = False,
+        on_wait: Callable[[Any], None] | None = None,
+        on_result: Callable[[Any], None] | None = None,
+    ) -> Any:
+        from mediaguru.pipelines.scheduler import ScheduledResult, SchedulerRun
+
+        FakeSchedulerPost.runs.append({"days": days, "dry_run": dry_run, "thread": thread})
+        plan = list(plan) if plan is not None else self.plan(days)
+        results: list[Any] = []
+        for item in plan:
+            if on_wait:
+                on_wait(item)
+            if FakeSchedulerPost.run_error:
+                raise FakeSchedulerPost.run_error
+            outcome = FakeSchedulerPost.outcome
+            if outcome == "error":
+                result = ScheduledResult(item, error="no new arXiv q-fin paper")
+            elif outcome == "no-run":
+                result = ScheduledResult(item)
+            else:
+                ok = outcome == "ok"
+                answers = [
+                    (
+                        d,
+                        [
+                            PostResult(
+                                d.platform,
+                                ok=ok,
+                                url="u" if ok else None,
+                                error=None if ok else "boom",
+                                dry_run=dry_run,
+                            )
+                        ],
+                    )
+                    for d in _drafts()
+                ]
+                result = ScheduledResult(item, types.SimpleNamespace(drafts=_drafts(), results=answers))
+            results.append(result)
+            if on_result:
+                on_result(result)
+        return SchedulerRun(plan, results)
+
+
+def _plan(*posts: str) -> list[Any]:
+    from datetime import datetime
+
+    from mediaguru.pipelines.scheduler import ScheduledPost
+
+    return [ScheduledPost(datetime(2030, 1, 2 + i // 2, 7 + 12 * (i % 2), 0), post) for i, post in enumerate(posts)]
+
+
+@pytest.fixture
+def fake_sched(monkeypatch: pytest.MonkeyPatch) -> type[FakeSchedulerPost]:
+    FakeSchedulerPost.instances, FakeSchedulerPost.plans, FakeSchedulerPost.runs = [], [], []
+    FakeSchedulerPost.plan_items = _plan("/common_topic", "/arxiv")
+    FakeSchedulerPost.plan_error = FakeSchedulerPost.run_error = None
+    FakeSchedulerPost.outcome = "ok"
+    monkeypatch.setattr("mediaguru.pipelines.scheduler.SchedulerPost", FakeSchedulerPost)
+    return FakeSchedulerPost
+
+
+@pytest.mark.parametrize(
+    ("tokens", "expected"),
+    [
+        (["3"], (False, 3)),
+        (["31"], (False, 31)),
+        (["dry", "3"], (True, 3)),
+        (["3", "dry"], (True, 3)),
+        (["DRY", "3"], (True, 3)),
+        (["Dry", "1"], (True, 1)),
+        (["0"], (False, 0)),  # the range is the service's business (ValidationError)
+        ([], None),
+        (["dry"], None),
+        (["1", "2"], None),
+        (["dry", "1", "2"], None),
+        (["abc"], None),
+        (["-1"], None),
+        (["+3"], None),
+        (["١٢"], None),  # Arabic-Indic digits: str.isdigit() is true, int() would accept them
+        (["3.5"], None),
+        (["3d"], None),
+        (["dry", "dry", "3"], None),
+        (["dry", "dry"], None),
+    ],
+)
+def test_scheduler_args(tokens: list[str], expected: tuple[bool, int] | None) -> None:
+    assert cli._scheduler_args(tokens) == expected
+
+
+def test_scheduler_is_a_chat_word_and_a_help_row() -> None:
+    assert "scheduler" in cli.CHAT_WORDS
+    assert any(command.startswith("/scheduler [dry] DAYS") for command, _ in cli.CHAT_COMMANDS)
+    assert "/scheduler [dry] DAYS" in runner.invoke(cli.app, ["chat"], input="/help\n/quit\n").output
+
+
+def test_backslash_scheduler_means_slash_scheduler() -> None:
+    assert cli._normalize_command("\\scheduler 3") == "/scheduler 3"
+    assert cli._normalize_command("\\SCHEDULER dry 3") == "/SCHEDULER dry 3"
+
+
+def test_chat_accepts_backslash_scheduler(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="\\scheduler dry 2\n\\quit\n")
+    assert res.exit_code == 0, res.output
+    assert fake_sched.runs == [{"days": 2, "dry_run": True, "thread": False}]
+
+
+@pytest.mark.parametrize("line", ["/scheduler", "/scheduler dry", "/scheduler 1 2", "/scheduler x", "/scheduler -1"])
+def test_chat_scheduler_bad_arguments_print_the_usage_and_run_nothing(
+    line: str, fake_sched: type[FakeSchedulerPost]
+) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"{line}\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert res.output.count("usage: /scheduler [dry] DAYS") == 1
+    assert fake_sched.instances == []
+    assert fake_sched.runs == []
+
+
+def test_chat_scheduler_shows_the_plan_and_runs_when_yes(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "2 scheduled post(s)" in res.output
+    assert "2030-01-02 07:00" in res.output
+    assert "2030-01-02 19:00" in res.output
+    assert "/common_topic" in res.output
+    assert "/arxiv" in res.output
+    assert "Publish these 2 posts" not in res.output
+    assert fake_sched.runs == [{"days": 2, "dry_run": False, "thread": False}]
+    assert "waiting for 2030-01-02 07:00" in res.output
+    assert "waiting for 2030-01-02 19:00" in res.output
+    assert "li pt" in res.output
+    assert res.output.count("OK") == 8 + 1  # 2 runs x 4 results, plus "posts OK" in the summary
+    assert "scheduler finished: 2/2 posts OK" in res.output
+
+
+def test_chat_scheduler_asks_for_confirmation_and_runs_when_agreed(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/scheduler 2\ny\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Publish these 2 posts unattended" in res.output
+    assert len(fake_sched.runs) == 1
+    assert "nothing scheduled" not in res.output
+
+
+def test_chat_scheduler_confirmation_can_be_declined(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/scheduler 2\nn\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Publish these 2 posts unattended" in res.output
+    assert "nothing scheduled" in res.output
+    assert "2 scheduled post(s)" in res.output  # the plan was shown
+    assert fake_sched.runs == []
+    assert "OK" not in res.output
+
+
+def test_chat_scheduler_end_of_input_at_the_question_declines(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/scheduler 2\n")
+    assert res.exit_code == 1, res.output  # nothing was confirmed: not a success for a script that wanted posts
+    assert "nothing scheduled: no confirmation" in res.output
+    assert fake_sched.runs == []
+
+
+@pytest.mark.parametrize("line", ["/scheduler dry 2", "/scheduler 2 dry", "/scheduler DRY 2"])
+def test_chat_scheduler_dry_never_asks(line: str, fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["chat"], input=f"{line}\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Publish these" not in res.output
+    assert "validating 2030-01-02 07:00" in res.output
+    assert "waiting for" not in res.output
+    assert "dry-run" in res.output
+    assert fake_sched.runs == [{"days": 2, "dry_run": True, "thread": False}]
+
+
+def test_chat_scheduler_follows_the_thread_toggle(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/thread on\n/scheduler 1\n/thread off\n/scheduler 1\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert [r["thread"] for r in fake_sched.runs] == [True, False]
+
+
+def test_chat_scheduler_passes_the_days_to_the_plan_and_the_run(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 7\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert fake_sched.plans == [7]  # the plan shown is the plan that runs: it is not made twice
+    assert fake_sched.runs[0]["days"] == 7
+
+
+def test_chat_scheduler_empty_plan_says_so_and_runs_nothing(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.plan_items = []
+    res = runner.invoke(cli.app, ["chat"], input="/scheduler 1\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "nothing to schedule" in res.output
+    assert "already passed today" in res.output
+    assert "Publish these" not in res.output
+    assert fake_sched.runs == []
+
+
+def test_chat_scheduler_failed_posts_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.outcome = "failed"
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+    assert res.exit_code == 1
+    assert "FAILED" in res.output
+    assert "boom" in res.output
+    assert "scheduler finished: 0/2 posts OK" in res.output
+
+
+def test_chat_scheduler_pipeline_error_is_one_red_line_per_post_and_exits_1(
+    fake_sched: type[FakeSchedulerPost],
+) -> None:
+    fake_sched.outcome = "error"
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+    assert res.exit_code == 1
+    assert res.output.count("/arxiv failed: no new arXiv q-fin paper") == 1
+    assert res.output.count("/common_topic failed: no new arXiv q-fin paper") == 1
+    assert "FAILED" not in res.output
+    assert "scheduler finished: 0/2 posts OK" in res.output
+
+
+def test_chat_scheduler_post_without_a_run_or_an_error_is_reported_as_failed(
+    fake_sched: type[FakeSchedulerPost],
+) -> None:
+    fake_sched.outcome = "no-run"
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+    assert res.exit_code == 1
+    assert "failed: no result" in res.output
+
+
+def test_chat_scheduler_markup_in_an_error_is_not_interpreted(
+    fake_sched: type[FakeSchedulerPost], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_sched.plan_items = _plan("/arxiv")
+
+    async def boom(self: Any, days: int, **kw: Any) -> Any:  # noqa: ARG001  # ruff: ignore[unused-async]
+        from mediaguru.pipelines.scheduler import ScheduledResult, SchedulerRun
+
+        plan = self.plan(days)
+        result = ScheduledResult(plan[0], error="bad [/red] tag [x]")
+        kw["on_result"](result)
+        return SchedulerRun(plan, [result])
+
+    monkeypatch.setattr(fake_sched, "arun", boom)
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 1\n/quit\n")
+    assert res.exit_code == 1
+    assert "bad [/red] tag [x]" in res.output
+
+
+def test_chat_scheduler_ctrl_c_stops_it_and_exits_1(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.run_error = KeyboardInterrupt()
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/help\n/quit\n")
+    assert res.exit_code == 1
+    assert "scheduler stopped" in res.output
+    assert "not yet due were cancelled" in res.output
+    assert "scheduler finished" not in res.output
+    assert "/scheduler [dry] DAYS" in res.output  # the chat went on (/help)
+
+
+@pytest.mark.parametrize(
+    "error", [ConfigError("nothing to schedule: set scheduler"), ValidationError("days must be 1 to 31")]
+)
+def test_chat_scheduler_plan_error_is_one_red_line_and_the_chat_goes_on(
+    error: Exception, fake_sched: type[FakeSchedulerPost]
+) -> None:
+    fake_sched.plan_error = error
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/help\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert res.output.count(str(error)) == 1
+    assert "scheduled post(s)" not in res.output
+    assert "/scheduler [dry] DAYS" in res.output  # /help still works afterwards
+    assert fake_sched.runs == []
+
+
+def test_chat_scheduler_failure_is_remembered_after_later_commands(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.outcome = "failed"
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 1\n/help\n/nope\n/quit\n")
+    assert res.exit_code == 1
+
+
+def test_chat_scheduler_declined_or_empty_does_not_mask_an_earlier_failure(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.outcome = "failed"
+    res = runner.invoke(cli.app, ["chat"], input="/scheduler 1\ny\n/scheduler 1\nn\n/quit\n")
+    assert res.exit_code == 1
+
+
+@pytest.mark.parametrize("days", ["0", "32"])
+def test_chat_scheduler_days_out_of_range_is_one_red_line_with_the_real_service(days: str) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"/scheduler {days}\n/help\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "whole number from 1 to 31" in " ".join(res.output.split())
+    assert "/scheduler [dry] DAYS" in res.output
+
+
+def test_chat_scheduler_without_the_setting_is_one_red_line_with_the_real_service() -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "nothing to schedule: set scheduler" in " ".join(res.output.split())
+
+
+# -- the `scheduler` CLI command
+
+
+def test_scheduler_is_a_cli_command_and_not_the_queue() -> None:
+    names = {c.name or getattr(c.callback, "__name__", "") for c in cli.app.registered_commands}
+    assert "scheduler" in names
+    assert "schedule" not in names  # `schedule` is a sub-app (the post queue)
+    assert "arxiv" not in names
+    assert "common_topic" not in names
+    assert "resume" not in names
+
+
+def test_scheduler_command_help_describes_it() -> None:
+    res = run("scheduler", "--help")
+    assert res.exit_code == 0
+    assert "--dry-run" in res.output
+    assert "--yes" in res.output
+    assert "--thread" in res.output
+    assert "DAYS" in res.output
+
+
+def test_scheduler_command_runs_after_confirmation(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["scheduler", "2"], input="y\n")
+    assert res.exit_code == 0, res.output
+    assert "2 scheduled post(s)" in res.output
+    assert "Publish these 2 posts unattended" in res.output
+    assert "scheduler finished: 2/2 posts OK" in res.output
+    assert fake_sched.runs == [{"days": 2, "dry_run": False, "thread": False}]
+
+
+def test_scheduler_command_declined_sends_nothing_and_exits_0(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = runner.invoke(cli.app, ["scheduler", "2"], input="n\n")
+    assert res.exit_code == 0, res.output
+    assert "nothing scheduled" in res.output
+    assert fake_sched.runs == []
+
+
+@pytest.mark.parametrize("flag", ["--yes", "-y"])
+def test_scheduler_command_yes_skips_the_question(flag: str, fake_sched: type[FakeSchedulerPost]) -> None:
+    res = run("scheduler", "3", flag)
+    assert res.exit_code == 0, res.output
+    assert "Publish these" not in res.output
+    assert fake_sched.runs == [{"days": 3, "dry_run": False, "thread": False}]
+
+
+def test_scheduler_command_dry_run_never_asks_and_does_not_wait(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = run("scheduler", "2", "--dry-run")
+    assert res.exit_code == 0, res.output
+    assert "Publish these" not in res.output
+    assert "validating" in res.output
+    assert "waiting for" not in res.output
+    assert "dry-run" in res.output
+    assert fake_sched.runs == [{"days": 2, "dry_run": True, "thread": False}]
+
+
+def test_scheduler_command_thread_option_is_passed(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = run("scheduler", "1", "--thread", "-y")
+    assert res.exit_code == 0, res.output
+    assert fake_sched.runs == [{"days": 1, "dry_run": False, "thread": True}]
+
+
+def test_scheduler_command_options_may_come_before_the_days(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = run("scheduler", "--dry-run", "--thread", "4")
+    assert res.exit_code == 0, res.output
+    assert fake_sched.runs == [{"days": 4, "dry_run": True, "thread": True}]
+
+
+@pytest.mark.parametrize("days", ["1", "31"])
+def test_scheduler_command_accepts_the_edges_of_the_range(days: str, fake_sched: type[FakeSchedulerPost]) -> None:
+    res = run("scheduler", days, "-y")
+    assert res.exit_code == 0, res.output
+    assert fake_sched.runs[0]["days"] == int(days)
+
+
+@pytest.mark.parametrize("days", ["0", "32", "-1", "abc", "2.5"])
+def test_scheduler_command_days_outside_1_to_31_is_a_usage_error(
+    days: str, fake_sched: type[FakeSchedulerPost]
+) -> None:
+    res = run("scheduler", "-y", "--", days)
+    assert res.exit_code == 2
+    assert fake_sched.instances == []
+    assert fake_sched.runs == []
+
+
+def test_scheduler_command_needs_the_days_argument(fake_sched: type[FakeSchedulerPost]) -> None:
+    res = run("scheduler", "-y")
+    assert res.exit_code == 2
+    assert fake_sched.instances == []
+
+
+def test_scheduler_command_failed_posts_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.outcome = "failed"
+    res = run("scheduler", "2", "-y")
+    assert res.exit_code == 1
+    assert "FAILED" in res.output
+    assert "scheduler finished: 0/2 posts OK" in res.output
+
+
+def test_scheduler_command_pipeline_error_exits_1(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.outcome = "error"
+    res = run("scheduler", "1", "-y")
+    assert res.exit_code == 1
+    assert "failed: no new arXiv q-fin paper" in res.output
+
+
+def test_scheduler_command_ctrl_c_exits_1(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.run_error = KeyboardInterrupt()
+    res = run("scheduler", "2", "-y")
+    assert res.exit_code == 1
+    assert "scheduler stopped" in res.output
+
+
+def test_scheduler_command_empty_plan_exits_0(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.plan_items = []
+    res = run("scheduler", "1")
+    assert res.exit_code == 0, res.output
+    assert "nothing to schedule" in res.output
+    assert fake_sched.runs == []
+
+
+@pytest.mark.parametrize(
+    "error", [ConfigError("nothing to schedule: set scheduler"), ValidationError("days must be 1 to 31")]
+)
+def test_scheduler_command_library_error_exits_2_with_one_line(
+    error: Exception, fake_sched: type[FakeSchedulerPost]
+) -> None:
+    fake_sched.plan_error = error
+    res = run("scheduler", "2", "-y")
+    assert res.exit_code == 2
+    assert f"error: {error}" in res.output
+    assert fake_sched.runs == []
+
+
+def test_scheduler_command_without_the_setting_exits_2_with_the_real_service() -> None:
+    res = run("scheduler", "2", "--yes")
+    assert res.exit_code == 2
+    assert "nothing to schedule" in " ".join(res.output.split())

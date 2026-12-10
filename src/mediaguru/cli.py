@@ -2,29 +2,47 @@
 
 Exit codes: ``0`` everything succeeded, ``1`` at least one publish/delete failed, ``2`` bad arguments, invalid
 post, missing credentials/authorization or bad configuration (rendered as one red line, never a traceback).
-"""
+"""  # noqa: E501
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import functools
 import inspect
 import json
 import logging
+import os
+import sys
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, TypeVar
 
 import typer
-from rich.console import Console
+from rich import box
+from rich.console import Console, Group
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from mediaguru import files, wizard
+from mediaguru._version import __version__
 from mediaguru.client import MediaGuru
-from mediaguru.config import LINKEDIN_LIMIT, PLATFORMS, Settings
+from mediaguru.config import (
+    EXAMPLE_TOML,
+    LINKEDIN_LIMIT,
+    PLATFORMS,
+    X_LIMITS,
+    ScheduleEntry,
+    Settings,
+    find_config,
+    parse_schedule,
+    read_dotenv,
+)
+from mediaguru.diagnose import Finding, diagnose as run_diagnose, has_errors, llm_info, probe_llm
 from mediaguru.drafting import Draft, DraftSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
 from mediaguru.models import PostResult, Report, Visibility
@@ -45,53 +63,30 @@ SECRET_ENV = (
     "LINKEDIN_REFRESH_TOKEN",
     "MEDIAGURU_API_KEY",
 )
-EXAMPLE_TOML = """\
-# NO secrets here: X_CLIENT_ID/_SECRET and LINKEDIN_CLIENT_ID/_SECRET are environment variables.
-data_dir = "~/.mediaguru"          # tokens.json, queue.json, history.jsonl
-platforms = ["x", "linkedin"]      # default targets of `mediaguru post`
-
-[server]
-host = "127.0.0.1"
-port = 8083
-public_url = "http://127.0.0.1:8083"   # redirect URIs become <public_url>/x/auth and <public_url>/linkedin/auth
-# media_dir = "~/media"                # MCP image_path must live inside this directory (unset: no confinement)
-
-[http]
-timeout = 30
-max_retries = 2
-
-[x]
-scopes = ["tweet.read", "tweet.write", "users.read", "media", "offline.access"]
-
-[linkedin]
-version = "202611"                 # Linkedin-Version header (YYYYMM)
-scopes = ["openid", "profile", "w_member_social"]
-
-[llm]                              # `mediaguru chat`, POST /draft, MCP draft_post (pip install "mediaguru[llm]")
-# provider = "claude-agent-login"  # pyllmrouter provider; unset: auto-detect
-# model = ""                       # unset: the provider's default
-languages = ["pt-BR", "en-US"]     # one post per language and platform; the first is the primary language
-# linkedin_prompt = "..."          # style instructions (the 3000-character limit is always enforced)
-# x_prompt = "..."                 # style instructions
-x_tier = "free"                    # "free" (280 characters) or "premium" (25000)
-image = false                      # reserved: create a post image (not used yet)
-"""
 
 app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
-    help="Publish to X and LinkedIn: post, thread, schedule, serve.",
+    help="Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler.",
 )
 schedule_app = typer.Typer(no_args_is_help=True, help="Queue posts for later.")
 config_app = typer.Typer(no_args_is_help=True, help="Inspect or create the configuration.")
 app.add_typer(schedule_app, name="schedule")
 app.add_typer(config_app, name="config")
 
-ToOpt = Annotated[list[str] | None, typer.Option("--to", "-t", help="Platform(s): x, linkedin. Default: configured.")]
-MediaOpt = Annotated[list[Path] | None, typer.Option("--media", "-m", help="Image/video file; repeatable.")]
+ToOpt = Annotated[list[str] | None, typer.Option("--to", "-t", help="Platform(s): x, linkedin. Default: configured.")]  # noqa: E501
+MediaOpt = Annotated[list[Path] | None, typer.Option("--media", "-m", help="Image/video file; repeatable.")]  # noqa: E501
 AltOpt = Annotated[str | None, typer.Option("--alt", help="Alt text for the media.")]
 DryOpt = Annotated[bool, typer.Option("--dry-run", help="Validate only; send nothing.")]
-MarkdownOpt = Annotated[bool, typer.Option("--markdown/--plain", help="Convert Markdown per platform.")]
+GenImageOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--generate-image",
+        "-g",
+        help="Generate the image from this prompt with pyllmrouter (not with --media).",
+    ),
+]
+MarkdownOpt = Annotated[bool, typer.Option("--markdown/--plain", help="Convert Markdown per platform.")]  # noqa: E501
 
 
 # ---------------------------------------------------------------------- plumbing
@@ -111,6 +106,13 @@ def _guard(fn: F) -> F:
     return wrapper  # type: ignore[return-value]
 
 
+def _show_version(value: bool) -> None:
+    """``--version``: print ``mediaguru X.Y.Z`` (from pyproject.toml) and exit."""
+    if value:
+        typer.echo(f"mediaguru {__version__}")
+        raise typer.Exit
+
+
 @app.callback()
 def root(
     ctx: typer.Context,
@@ -118,6 +120,10 @@ def root(
     json_out: Annotated[bool, typer.Option("--json", help="Machine readable output.")] = False,
     config: Annotated[Path | None, typer.Option("--config", help="Config file (default: auto-detect).")] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Debug logging.")] = False,
+    version: Annotated[  # ruff: ignore[unused-function-argument]  (handled by the eager callback)
+        bool,
+        typer.Option("--version", "-V", callback=_show_version, is_eager=True, help="Show the version and exit."),
+    ] = False,
 ) -> None:
     """Global options."""
     logging.getLogger("mediaguru").setLevel(logging.DEBUG if verbose else logging.WARNING)
@@ -156,20 +162,20 @@ def _names(mg: MediaGuru, to: list[str] | None) -> tuple[str, ...]:
 def _read_text(text: str | None, file: Path | None) -> str:
     """Return the post text from the argument or ``--file``."""
     if (text is None) == (file is None):
-        raise ValidationError("give the text as an argument or with --file (not both)")
+        raise ValidationError("give the text as an argument or with --file (not both)")  # noqa: TRY003
     if file is None:
         return str(text)
     try:
         return file.read_text(encoding="utf-8")
     except OSError as exc:
-        raise ValidationError(f"cannot read {file}: {exc.strerror or exc}") from exc
+        raise ValidationError(f"cannot read {file}: {exc.strerror or exc}") from exc  # noqa: TRY003
 
 
 def _format(text: str, platform: str, *, markdown: bool) -> str:
     """Markdown -> platform text (lazy import)."""
     if not markdown:
         return text
-    from mediaguru.markup import format_text
+    from mediaguru.markup import format_text  # noqa: PLC0415
 
     return format_text(text, platform=platform)
 
@@ -185,6 +191,11 @@ def _show_report(report: Report) -> None:
     out.print(table)
 
 
+def _error(exc: object) -> None:
+    """Print an error as one red line, whatever it contains (a page can put ``[/x]`` in a message)."""
+    err.print(Text(str(exc), style="red"))
+
+
 def _exit_for(ok: bool) -> None:
     """Exit 1 when something failed."""
     if not ok:
@@ -193,12 +204,66 @@ def _exit_for(ok: bool) -> None:
 
 # ---------------------------------------------------------------------- chat
 
-CHAT_HELP = """Describe the post you want (e.g. "create a post about market risk management") and the LLM
-drafts one post per platform and language. Keep talking to refine them ("make the X one shorter").
-  /post [x|linkedin] [lang ...]   publish the drafts (all, or only those matching the filters) after confirmation
-  /dry  [x|linkedin] [lang ...]   validate against the platforms, send nothing
-  /help                           this text
-  /quit                           leave"""
+CHAT_WORDS = frozenset(
+    {"post", "dry", "arxiv", "resume", "common_topic", "scheduler", "thread", "image", "help", "quit", "exit"}
+)
+
+
+def _normalize_command(line: str) -> str:
+    """``\\arxiv`` (a backslash, easy to type on Windows) means ``/arxiv``; other lines are left alone."""
+    head, _, rest = line.partition(" ")
+    if head.startswith("\\") and head[1:].lower() in CHAT_WORDS:
+        return f"/{head[1:]}{' ' + rest if rest else ''}"
+    return line
+
+
+CHAT_COMMANDS = (
+    (
+        "/post [x|linkedin] [lang ...]",
+        "publish the drafts (all, or only those matching the filters) after confirmation",
+    ),
+    ("/dry [x|linkedin] [lang ...]", "validate against the platforms, send nothing"),
+    (
+        "/arxiv [dry] [LINK]",
+        "summarize and publish a paper: the arXiv or PDF LINK you give (Google Drive too), else one it finds",
+    ),
+    ("/resume [dry] URI", "read the page, PDF or X post at URI, summarize it and post it with the original link"),
+    (
+        "/scheduler [dry] DAYS",
+        "post what the scheduler setting lists at its hours for DAYS days (today included); waits, unattended",
+    ),
+    ("/common_topic [dry]", "post about one of the configured common_topics, picked at random (confirmation first)"),
+    ("/thread [on|off]", "draft the X post as a thread (x_thread_prompt) instead of a single post (x_prompt)"),
+    ("/image PATH | gen [prompt] | off", "attach a file or a generated image (pyllmrouter) to every post"),
+    ("/help", "show this help"),
+    ("/quit", "leave"),
+)
+PLATFORM_STYLE = {"linkedin": "dodger_blue1", "x": "grey85"}
+
+
+def _chat_help() -> Table:
+    """The command reference shown by ``/help`` and at start-up."""
+    table = Table(box=box.SIMPLE_HEAD, title_justify="left", pad_edge=False)
+    table.add_column("Command", style="bold cyan", no_wrap=True)
+    table.add_column("What it does", overflow="fold")
+    for command, what in CHAT_COMMANDS:
+        table.add_row(escape(command), what)
+    return table
+
+
+def _chat_banner(settings: Settings) -> Panel:
+    """Welcome panel: what the chat does and the active settings."""
+    langs = ", ".join(settings.languages) or "single language"
+    image = "on" if settings.create_image else "off"
+    body = Group(
+        Text('Describe a post ("create a post about market risk management") and keep talking to refine it.'),
+        Text(
+            f"languages: {langs} | X limit: {settings.x_limit} | LinkedIn limit: {LINKEDIN_LIMIT} | image: {image}",
+            style="dim",
+        ),
+        _chat_help(),
+    )
+    return Panel(body, title="[bold]mediaguru chat[/bold]", title_align="left", border_style="cyan")
 
 
 def _select(drafts: list[Draft], tokens: list[str]) -> list[Draft]:
@@ -216,14 +281,82 @@ def _select(drafts: list[Draft], tokens: list[str]) -> list[Draft]:
 def _show_drafts(drafts: list[Draft]) -> None:
     """Print one panel per draft: platform, language, length/limit, problems."""
     for d in drafts:
-        title = " | ".join(x for x in (d.platform, d.language, f"{d.length}/{d.limit}") if x)
+        color = PLATFORM_STYLE.get(d.platform, "white")
+        title = Text.assemble(
+            (d.platform.upper() + (" THREAD" if d.thread else ""), f"bold {color}"),
+            (f"  {d.language}" if d.language else "", "bold"),
+        )
+        usage = Text(f"{d.length}/{d.limit}", style="green" if d.ok else "bold red")
         body = Text(d.text)
+        if d.thread:
+            body = Text("\n\n").join(
+                Text.assemble((f"{i}/{len(d.parts)} ", "dim"), tweet) for i, tweet in enumerate(d.parts, 1)
+            )
         for problem in d.problems:
             body.append(f"\n! {problem}", style="red")
-        out.print(Panel(body, title=title, title_align="left", border_style="green" if d.ok else "red"))
+        out.print(
+            Panel(
+                body,
+                title=title,
+                title_align="left",
+                subtitle=usage,
+                subtitle_align="right",
+                border_style=color if d.ok else "red",
+                padding=(1, 2),
+            )
+        )
 
 
-def _publish_drafts(mg: MediaGuru, drafts: list[Draft], tokens: list[str], *, dry_run: bool, yes: bool) -> bool:
+def _make_image(settings: Settings, prompt: str) -> tuple[Path, str]:
+    """Generate an image for ``prompt`` (``pyllmrouter``); returns the file and the alt text to use.
+
+    Raises:
+        ConfigError: No image backend is available or it failed (nothing has been published yet).
+    """  # ruff: ignore[docstring-extraneous-exception]
+    from mediaguru import images
+
+    got = images.generate_image(settings, prompt)
+    err.print(f"generated image ({got.provider}/{got.model}): {got.path}", soft_wrap=True, highlight=False)
+    return got.path, images.alt_for(prompt)
+
+
+@dataclasses.dataclass
+class _ChatImage:
+    """The image attached to the chat's posts (a file you chose or one that was generated)."""
+
+    path: Path | None = None
+    alt: str | None = None
+
+
+def _image_command(mg: MediaGuru, session: DraftSession, image: _ChatImage, arg: str, last: str) -> None:
+    """``/image`` (status), ``/image off``, ``/image gen [prompt]`` or ``/image PATH``."""
+    word, _, rest = arg.partition(" ")
+    if not arg:
+        out.print(
+            f"image: {image.path}" if image.path else "image: none (/image PATH, /image gen [prompt])", highlight=False
+        )
+    elif word == "off" and not rest:
+        image.path = image.alt = None
+        out.print("image removed")
+    elif word == "gen":
+        prompt = (
+            rest.strip()
+            or session.image_prompt
+            or (f"An eye-catching illustration for a social media post about: {last}. No text in the image.")
+        )
+        image.path, image.alt = _make_image(mg.settings, prompt)
+    else:
+        path = Path(arg.strip('"')).expanduser()
+        if not path.is_file():
+            err.print(f"[red]not a file: {escape(str(path))}[/red]", highlight=False)
+            return
+        image.path, image.alt = path, None
+        out.print(f"image: {path}", highlight=False)
+
+
+def _publish_drafts(  # noqa: PLR0913
+    mg: MediaGuru, drafts: list[Draft], tokens: list[str], *, dry_run: bool, yes: bool, image: _ChatImage
+) -> bool:
     """Publish (or validate) the selected drafts, one post each; True when nothing failed."""
     if not drafts:
         out.print("[yellow]nothing drafted yet: describe the post first[/yellow]")
@@ -234,7 +367,7 @@ def _publish_drafts(mg: MediaGuru, drafts: list[Draft], tokens: list[str], *, dr
         return True
     if blocked := [d for d in chosen if not d.ok]:
         for d in blocked:
-            err.print(f"[red]{d.platform} {d.language or ''}: {'; '.join(d.problems)}[/red]")
+            err.print(f"[red]{d.platform} {d.language or ''}: {escape('; '.join(d.problems))}[/red]")
         err.print("[red]nothing sent: ask the LLM to shorten those posts first[/red]")
         return True
     li = sum(d.platform == "linkedin" for d in chosen)
@@ -246,50 +379,651 @@ def _publish_drafts(mg: MediaGuru, drafts: list[Draft], tokens: list[str], *, dr
             return True
     ok = True
     for d in chosen:
-        report = mg.post(d.text, to=[d.platform], dry_run=dry_run)
-        for r in report.results:
+        extra: dict[str, Any] = {"alt": image.alt} if image.path and image.alt else {}
+        if d.thread:
+            reports = mg.post_thread(d.parts, dry_run=dry_run)
+            results = [r for rep in reports for r in rep.results]
+            ok = ok and len(reports) == len(d.parts) and all(rep.ok for rep in reports)
+        else:
+            report = mg.post(d.text, [image.path] if image.path else None, to=[d.platform], dry_run=dry_run, **extra)
+            results = list(report.results)
+        for r in results:
             ok = ok and r.ok
-            mark = "[green]ok[/green]" if r.ok else "[red]FAILED[/red]"
-            out.print(f"{mark} {r.platform} {d.language or ''} {'dry-run' if r.dry_run else r.url or r.error or ''}")
+            _print_result(d, r)
     return ok
+
+
+def _pipeline_args(cmd: str, tokens: list[str]) -> tuple[bool, str | None] | None:
+    """Arguments of ``/arxiv [dry] [LINK]``, ``/resume [dry] URI`` and ``/common_topic [dry]``: ``(dry_run, link)``.
+
+    Returns:
+        None when the arguments are invalid (``/resume`` needs its URI, ``/common_topic`` takes none).
+    """
+    dry = [t for t in tokens if t.lower() == "dry"]
+    rest = [t for t in tokens if t.lower() != "dry"]
+    if len(dry) > 1 or len(rest) > (0 if cmd == "/common_topic" else 1) or (cmd == "/resume" and not rest):
+        return None
+    return bool(dry), (rest[0] if rest else None)
+
+
+def _confirmer(*, yes: bool) -> Callable[[Any], bool]:
+    """The "Publish N posts?" question of the pipelines (a run object with ``drafts``); ``yes`` always agrees."""
+
+    def confirm(run: Any) -> bool:
+        li = sum(d.platform == "linkedin" for d in run.drafts)
+        question = f"Publish {len(run.drafts)} posts ({li} LinkedIn, {len(run.drafts) - li} X)?"
+        if yes:
+            return True
+        try:
+            return typer.confirm(question)
+        except typer.Abort:
+            return False
+
+    return confirm
+
+
+def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bool) -> bool:
+    """``/common_topic``: run the ``CommonTopicPost`` pipeline; True when nothing failed.
+
+    Raises:
+        MediaGuruError: Nothing could be prepared (no topics configured, no LLM...); nothing was published.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    from mediaguru.pipelines.common_topic import CommonTopicPost, CommonTopicRun  # noqa: PLC0415
+
+    service = CommonTopicPost(mg)
+
+    async def go() -> CommonTopicRun:
+        topic = service.pick()
+        out.print(Panel(Text(topic, style="bold"), title="common topic", title_align="left", border_style="magenta"))
+        with out.status("[cyan]writing the posts...[/cyan]", spinner="dots"):
+            prepared = CommonTopicRun(topic, await service.draft(topic, thread=thread))
+        _show_drafts(prepared.drafts)
+        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes))
+
+    run = asyncio.run(go())
+    ok = True
+    for draft, results in run.results:
+        for r in results:
+            ok = ok and r.ok
+            _print_result(draft, r)
+    if not run.results:
+        out.print("nothing sent")
+    return ok
+
+
+def _arxiv_command(mg: MediaGuru, *, dry_run: bool, yes: bool, link: str | None = None) -> bool:
+    """``/arxiv``: run the ``ArxivResumePost`` pipeline; True when nothing failed (a declined publish is not a failure).
+
+    Raises:
+        MediaGuruError: Nothing could be prepared (no network, no LLM, no new paper...); nothing was published.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    try:
+        from mediaguru.pipelines.arxiv import ArxivResumePost, ArxivRun  # noqa: PLC0415
+    except ImportError as exc:
+        raise ConfigError('/arxiv needs: pip install "mediaguru[arxiv]"') from exc  # noqa: TRY003
+
+    service = ArxivResumePost(mg)
+
+    confirm = _confirmer(yes=yes)
+
+    async def go() -> ArxivRun:
+        with out.status("[cyan]searching arXiv, reading the paper, writing the posts...[/cyan]", spinner="dots"):
+            prepared = await service.prepare(link)
+        a = prepared.article
+        if prepared.already_posted:
+            err.print("[yellow]this paper is already in the blacklist (posted before)[/yellow]")
+        out.print(
+            Panel(
+                Text.assemble(
+                    (a.title, "bold"), f"\n{', '.join(a.authors[:6])}\n{a.pdf_url}", ("\n" + prepared.reason, "italic")
+                ),
+                title=f"arXiv {a.id}  {a.published}",
+                title_align="left",
+                border_style="magenta",
+            )
+        )
+        out.print(
+            Panel(Text(prepared.summary), title=f"summary ({len(prepared.summary)} characters)", title_align="left")
+        )
+        _show_drafts(prepared.drafts)
+        return await service.publish(prepared, dry_run=dry_run, confirm=confirm)
+
+    run = asyncio.run(go())
+    ok = True
+    for draft, results in run.results:
+        for r in results:
+            ok = ok and r.ok
+            _print_result(draft, r)
+    if run.warning:
+        err.print(f"[yellow]warning: {run.warning}[/yellow]", highlight=False)
+    if run.published and not run.warning:
+        out.print(f"[green]{run.article.id} added to the blacklist[/green] ({service.blacklist.path})", highlight=False)
+    elif not run.results:
+        out.print("nothing sent")
+    return ok
+
+
+def _resume_command(mg: MediaGuru, *, link: str, dry_run: bool, yes: bool, thread: bool) -> bool:
+    """``/resume``: run the ``LinkResumePost`` pipeline; True when nothing failed.
+
+    Raises:
+        MediaGuruError: Nothing could be prepared (bad link, nothing readable there, no LLM...); nothing was published.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    from mediaguru.pipelines.link_resume import LinkResumePost, LinkResumeRun  # noqa: PLC0415
+
+    service = LinkResumePost(mg)
+
+    async def go() -> LinkResumeRun:
+        with out.status("[cyan]reading the link, writing the posts...[/cyan]", spinner="dots"):
+            prepared = await service.prepare(link, thread=thread)
+        doc = prepared.document
+        out.print(
+            Panel(
+                Text.assemble(
+                    (doc.title or doc.kind, "bold"),
+                    f"\n{doc.link}",
+                    (f"\n{doc.kind}, {len(doc.text)} characters", "italic"),
+                ),
+                title="resume",
+                title_align="left",
+                border_style="magenta",
+            )
+        )
+        out.print(
+            Panel(Text(prepared.summary), title=f"summary ({len(prepared.summary)} characters)", title_align="left")
+        )
+        _show_drafts(prepared.drafts)
+        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes))
+
+    run = asyncio.run(go())
+    ok = True
+    for draft, results in run.results:
+        for r in results:
+            ok = ok and r.ok
+            _print_result(draft, r)
+    if not run.results:
+        out.print("nothing sent")
+    return ok
+
+
+def _scheduler_args(tokens: list[str]) -> tuple[bool, int] | None:
+    """Arguments of ``/scheduler [dry] DAYS``: ``(dry_run, days)``, or None when invalid."""
+    dry = [t for t in tokens if t.lower() == "dry"]
+    rest = [t for t in tokens if t.lower() != "dry"]
+    if len(dry) > 1 or len(rest) != 1 or not rest[0].isascii() or not rest[0].isdigit() or len(rest[0]) > 4:  # noqa: PLR2004
+        return None
+    return bool(dry), int(rest[0])
+
+
+def _scheduler_command(
+    mg: MediaGuru,
+    *,
+    days: int,
+    dry_run: bool,
+    yes: bool,
+    thread: bool,
+    schedule: tuple[ScheduleEntry, ...] | None = None,
+) -> bool:
+    """``/scheduler``: run ``SchedulerPost`` (waits for each hour, posts unattended); True when every post went out.
+
+    Raises:
+        MediaGuruError: Nothing could be scheduled (no ``scheduler`` setting, bad number of days); nothing was sent.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    from mediaguru.pipelines.scheduler import ScheduledPost, ScheduledResult, SchedulerPost  # noqa: PLC0415
+
+    service = SchedulerPost(mg, schedule=schedule)
+    plan = service.plan(days)
+    if not plan:
+        out.print("[yellow]nothing to schedule: every hour of the scheduler has already passed today[/yellow]")
+        return True
+    table = Table(box=box.SIMPLE_HEAD, title=f"{len(plan)} scheduled post(s)", title_justify="left")
+    table.add_column("When", style="bold cyan")
+    table.add_column("Post")
+    for item in plan:
+        table.add_row(item.when.strftime("%Y-%m-%d %H:%M"), escape(item.post))
+    out.print(table)
+    if not (dry_run or yes):
+        try:
+            question = f"Publish these {len(plan)} posts unattended, waiting for each hour? (Ctrl+C stops)"
+            if not typer.confirm(question):
+                out.print("nothing scheduled")
+                return True
+        except typer.Abort:  # no answer (input closed, Ctrl+C): nothing was confirmed, so nothing runs
+            err.print("[yellow]nothing scheduled: no confirmation (use --yes to run unattended)[/yellow]")
+            return False
+
+    def waiting(item: ScheduledPost) -> None:
+        verb = "validating" if dry_run else "waiting for"
+        out.print(f"[cyan]{verb} {item.when:%Y-%m-%d %H:%M}[/cyan] {escape(item.post)}", highlight=False)
+
+    def done(result: ScheduledResult) -> None:
+        if result.error or result.run is None:
+            err.print(f"[red]{escape(result.item.post)} failed: {escape(result.error or 'no result')}[/red]")
+            return
+        _show_drafts(result.run.drafts)
+        for draft, answers in result.run.results:
+            for r in answers:
+                _print_result(draft, r)
+        if result.warning:
+            err.print(f"[yellow]warning: {escape(result.warning)}[/yellow]", highlight=False)
+
+    try:
+        run = asyncio.run(
+            service.arun(days, plan=plan, dry_run=dry_run, thread=thread, on_wait=waiting, on_result=done)
+        )
+    except KeyboardInterrupt:
+        err.print(
+            "[yellow]scheduler stopped: the posts not yet due were cancelled "
+            "(one that was being sent at that moment may have gone out)[/yellow]"
+        )
+        return False
+    out.print(f"scheduler finished: {sum(r.ok for r in run.results)}/{len(run.plan)} posts OK")
+    return run.ok
+
+
+def _print_result(d: Draft, r: PostResult) -> None:
+    """One line: whether a post succeeded and where."""
+    mark = "[bold green]OK[/]" if r.ok else "[bold red]FAILED[/]"
+    detail = "dry-run" if r.dry_run else r.url or r.error or ""
+    out.print(f"{mark} [bold]{r.platform}[/] {d.language or ''} {escape(detail)}", soft_wrap=True)
 
 
 @app.command()
 @_guard
-def chat(
+def chat(  # ruff: ignore[too-many-branches]
     ctx: typer.Context,
     *,
-    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before /post.")] = False,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Do not ask before publishing (/post, the pipelines and /scheduler).")
+    ] = False,
 ) -> None:
     """Chat with an LLM that drafts posts (LinkedIn + X, per configured language) and publishes them on request."""
     mg = _mg(ctx)
     session = DraftSession(mg.settings)
     drafts: list[Draft] = []
+    image, last, thread_mode = _ChatImage(), "", False
     all_ok = True
-    out.print("[bold]mediaguru chat[/bold]: describe a post, /help for commands, /quit to leave.")
+    out.print(_chat_banner(mg.settings))
     while True:
         try:
-            line = typer.prompt("you", prompt_suffix=" > ").strip()
+            line = typer.prompt(typer.style("you", fg="cyan", bold=True), prompt_suffix=" > ").strip()
         except typer.Abort:
             break
+        line = _normalize_command(line)
         if line.startswith("/"):
             cmd, *tokens = line.split()
             if cmd in {"/quit", "/exit"}:
                 break
             if cmd == "/help":
-                out.print(CHAT_HELP, markup=False, highlight=False)
+                out.print(_chat_help())
             elif cmd in {"/post", "/dry"}:
-                all_ok = _publish_drafts(mg, drafts, tokens, dry_run=cmd == "/dry", yes=yes) and all_ok
+                all_ok = _publish_drafts(mg, drafts, tokens, dry_run=cmd == "/dry", yes=yes, image=image) and all_ok
+            elif cmd in {"/arxiv", "/resume", "/common_topic"} and (parsed := _pipeline_args(cmd, tokens)) is None:
+                usage = {"/arxiv": " \\[dry] \\[LINK]", "/resume": " \\[dry] URI"}.get(cmd, " \\[dry]")
+                err.print(f"[red]usage: {escape(cmd)}{usage}[/red]")
+            elif cmd == "/arxiv":
+                try:
+                    dry, link = parsed or (False, None)
+                    all_ok = _arxiv_command(mg, dry_run=dry, yes=yes, link=link) and all_ok
+                except MediaGuruError as exc:
+                    _error(exc)
+            elif cmd == "/resume":
+                try:
+                    dry, link = parsed or (False, None)
+                    all_ok = _resume_command(mg, link=link or "", dry_run=dry, yes=yes, thread=thread_mode) and all_ok
+                except MediaGuruError as exc:
+                    _error(exc)
+            elif cmd == "/scheduler":
+                if (sched := _scheduler_args(tokens)) is None:
+                    err.print("[red]usage: /scheduler \\[dry] DAYS[/red]")
+                else:
+                    try:
+                        all_ok = (
+                            _scheduler_command(mg, days=sched[1], dry_run=sched[0], yes=yes, thread=thread_mode)
+                            and all_ok
+                        )
+                    except MediaGuruError as exc:
+                        _error(exc)
+            elif cmd == "/common_topic":
+                try:
+                    dry, _ = parsed or (False, None)
+                    all_ok = _common_topic_command(mg, dry_run=dry, yes=yes, thread=thread_mode) and all_ok
+                except MediaGuruError as exc:
+                    _error(exc)
+            elif cmd == "/thread":
+                arg = tokens[0].lower() if tokens else ""
+                thread_mode = arg == "on" if arg in {"on", "off"} else not thread_mode
+                out.print(f"X drafts are now {'a thread' if thread_mode else 'a single post'}")
+            elif cmd == "/image":
+                try:
+                    _image_command(mg, session, image, line.partition(" ")[2].strip(), last)
+                except MediaGuruError as exc:
+                    _error(exc)
             else:
-                err.print(f"[red]unknown command {cmd}[/red] (try /help)")
+                err.print(f"[red]unknown command {escape(cmd)}[/red] (try /help)")
             continue
         try:
-            drafts = asyncio.run(session.adraft(line))
+            with out.status("[cyan]drafting...[/cyan]", spinner="dots"):
+                drafts = asyncio.run(session.adraft(line, thread=thread_mode))
         except MediaGuruError as exc:
-            err.print(f"[red]{exc}[/red]")
+            _error(exc)
             continue
+        last = line
         _show_drafts(drafts)
+        if mg.settings.create_image and session.image_prompt:
+            try:
+                image.path, image.alt = _make_image(mg.settings, session.image_prompt)
+            except MediaGuruError as exc:
+                err.print(f"[yellow]no image: {exc}[/yellow]")
     _exit_for(all_ok)
+
+
+def _read_schedule(path: Path) -> tuple[ScheduleEntry, ...]:
+    """The schedule in a JSON file (same format as the ``scheduler`` setting).
+
+    Raises:
+        ConfigError: The file cannot be read or does not hold a valid schedule.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read the schedule {path}: {exc}") from exc  # noqa: TRY003
+    try:
+        entries = parse_schedule(text)
+    except ConfigError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc  # noqa: TRY003
+    if not entries:
+        raise ConfigError(f"{path} lists no posts")  # noqa: TRY003
+    return entries
+
+
+@app.command()
+@_guard
+def scheduler(
+    ctx: typer.Context,
+    days: Annotated[
+        int, typer.Argument(min=1, max=31, help="How many days to schedule, today included (1 = today only).")
+    ],
+    *,
+    dry_run: DryOpt = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before publishing unattended.")] = False,
+    thread: Annotated[bool, typer.Option("--thread", help="Draft the X posts as threads.")] = False,
+    input_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--input",
+            "-i",
+            dir_okay=False,
+            help='JSON schedule file, used instead of the `scheduler` setting: [{"hour": "07:00", "post": "/arxiv"}]',
+        ),
+    ] = None,
+) -> None:
+    """Post what the `scheduler` setting (or --input FILE) lists, at its hours, for DAYS days, today included.
+
+    Waits in the foreground for each hour and posts unattended (Ctrl+C cancels what has not run).
+
+    --dry-run does not wait and sends nothing. Hours already past today are skipped. Not the `schedule` post queue.
+    """
+    schedule = _read_schedule(input_file) if input_file else None
+    _exit_for(_scheduler_command(_mg(ctx), days=days, dry_run=dry_run, yes=yes, thread=thread, schedule=schedule))
+
+
+# ---------------------------------------------------------------------- doctor / init
+
+_ICONS = {"ok": "[green]OK[/]", "info": "[blue]INFO[/]", "warn": "[yellow]WARN[/]", "error": "[bold red]ERROR[/]"}
+
+
+def _show_findings(findings: list[Finding], title: str) -> None:
+    """Print the diagnosis table and a one-line verdict."""
+    table = Table(title=title, title_justify="left")
+    table.add_column("", no_wrap=True)
+    table.add_column("Check", style="bold", no_wrap=True)
+    table.add_column("Result", overflow="fold")
+    for f in findings:
+        text = escape(f.detail)
+        if f.fix:
+            text += f"\n[cyan]fix:[/] {escape(f.fix.label)}"
+        elif f.hint:
+            text += f"\n[dim]-> {escape(f.hint)}[/]"
+        table.add_row(_ICONS[f.level], escape(f.title), text)
+    out.print(table)
+    errors, warnings = (sum(f.level == lvl for f in findings) for lvl in ("error", "warn"))
+    verdict = "[bold red]problems found[/]" if errors else "[yellow]warnings[/]" if warnings else "[green]all good[/]"
+    out.print(f"{verdict}: {errors} error(s), {warnings} warning(s)")
+
+
+@app.command()
+@_guard
+def doctor(
+    ctx: typer.Context,
+    *,
+    fix: Annotated[bool, typer.Option("--fix", help="Apply every automatic fix without asking.")] = False,
+    env_file: Annotated[Path, typer.Option("--env-file", help="dotenv file to cross-check.")] = Path(".env"),
+) -> None:
+    """Diagnose configuration, credentials, authorization, servers and the optional LLM (--fix repairs)."""
+    findings = run_diagnose(ctx.obj["config"], None, env_file, probe_llm)
+    if _json(ctx):
+        _emit(
+            [
+                {"level": f.level, "title": f.title, "detail": f.detail, "hint": f.hint, "fixable": f.fix is not None}
+                for f in findings
+            ]
+        )
+        _exit_for(not has_errors(findings))
+        return
+    _show_findings(findings, "mediaguru doctor")
+    fixable = [f for f in findings if f.fix]
+    interactive = sys.stdin.isatty()
+    chosen = [
+        f
+        for f in fixable
+        if fix or (interactive and typer.confirm(f"Fix '{f.title}': {f.fix.label if f.fix else ''}?", default=True))
+    ]
+    if fixable and not chosen and not interactive:
+        out.print("[dim]Run `mediaguru doctor --fix` to apply the automatic fixes.[/]")
+    if chosen:
+        for f in chosen:
+            saved = f.fix.run() if f.fix else None
+            out.print(f"[green]fixed {escape(f.title)}[/]" + (f" (backup: {escape(str(saved))})" if saved else ""))
+        findings = run_diagnose(ctx.obj["config"], None, env_file, probe_llm)
+        _show_findings(findings, "After the fixes")
+    _exit_for(not has_errors(findings))
+
+
+def _ask(label: str, default: str = "") -> str:
+    """Ask one question; Enter accepts the default."""
+    return str(typer.prompt(label, default=default, show_default=bool(default))).strip()
+
+
+def _ask_secret(label: str, *, present: bool) -> str:
+    """Ask for a secret with hidden input ("" = keep what is there)."""
+    note = " (already set, Enter keeps it)" if present else " (hidden, Enter to skip)"
+    return str(typer.prompt(label + note, default="", show_default=False, hide_input=True)).strip()
+
+
+def _ask_platforms(current: tuple[str, ...]) -> list[str]:
+    """Ask which platforms to publish to until the answer is valid."""
+    while True:
+        answer = _ask(f"Platforms to publish to ({', '.join(PLATFORMS)})", ",".join(current))
+        names = list(dict.fromkeys(p.strip().lower() for p in answer.split(",") if p.strip()))
+        if names and all(n in PLATFORMS for n in names):
+            return names
+        err.print(f"[red]choose from: {', '.join(PLATFORMS)}[/]")
+
+
+def _ask_credentials(settings: Settings, names: list[str], stored: dict[str, str]) -> dict[str, str]:
+    """Ask for the OAuth app credentials of ``names``; returns only new or changed variables."""
+    updates: dict[str, str] = {}
+    for name in names:
+        out.print(f"\n[bold cyan]{name}[/] register this redirect URI: {escape(settings.redirect_uri(name))}")
+        for q in wizard.CREDENTIALS[name]:
+            current = stored.get(q.name) or settings.env.get(q.name, "")
+            if q.secret:
+                value = _ask_secret(f"{q.name} - {q.label}", present=bool(current))
+            else:
+                value = _ask(f"{q.name} - {q.label}", current)
+            if value and value != stored.get(q.name):
+                updates[q.name] = value
+    return updates
+
+
+def _clearable(label: str, current: str | None) -> str | None:
+    """Ask for an optional value: Enter keeps ``current``, ``-`` (or ``auto``) removes it."""
+    answer = _ask(label + " (- removes)", current or "")
+    return None if answer in {"-", "auto"} else (answer or current)
+
+
+def _ask_llm(document: dict[str, Any], settings: Settings) -> None:
+    """Ask the ``[llm]`` questions and write the answers into ``document``."""
+    probe = None
+    try:
+        probe = probe_llm()
+    except MediaGuruError as exc:
+        err.print(f"[yellow]{exc}[/]")
+    if probe is None:
+        out.print('[dim]pyllmrouter is not installed: pip install "mediaguru[llm]" before using the chat.[/]')
+    else:
+        usable = ", ".join(s.name for s in probe.chat if s.available) or "none"
+        out.print(f"[dim]usable chat providers here: {escape(usable)}[/]")
+    while True:
+        try:
+            languages = wizard.parse_languages(
+                _ask("Languages (e.g. pt-BR, en-US; none = one language)", ",".join(settings.languages))
+            )
+            break
+        except ValidationError as exc:
+            err.print(f"[red]{escape(str(exc))}[/]")
+    while (
+        tier := _ask("X account tier (free = 280 characters, pro = 4000, premium = 25000)", settings.x_tier)
+    ) not in X_LIMITS:
+        err.print(f"[red]choose from: {', '.join(X_LIMITS)}[/]")
+    image = typer.confirm("Create an image for the posts?", default=settings.create_image)
+    wizard.set_key(document, "llm.languages", list(languages) or None)
+    wizard.set_key(document, "llm.x_tier", tier)
+    wizard.set_key(document, "llm.image", image)
+    wizard.set_key(document, "llm.provider", _clearable("Chat provider (auto = detect)", settings.llm_provider))
+    wizard.set_key(document, "llm.model", _clearable("Chat model (Enter = provider default)", settings.llm_model))
+    if image or settings.image_provider:
+        if probe is not None:
+            usable = ", ".join(s.name for s in probe.images if s.available) or "none"
+            out.print(f"[dim]usable image providers here: {escape(usable)}[/]")
+        wizard.set_key(
+            document,
+            "llm.image_provider",
+            _clearable("Image provider (auto = detect)", settings.image_provider),
+        )
+        wizard.set_key(
+            document,
+            "llm.image_model",
+            _clearable("Image model (Enter = provider default)", settings.image_model),
+        )
+
+
+def _review(rows: list[tuple[str, str, str]], env_updates: dict[str, str], stored: dict[str, str]) -> None:
+    """Show what will change (secrets masked)."""
+    table = Table(title="Review", title_justify="left")
+    for column in ("Where", "Setting", "Before", "After"):
+        table.add_column(column, overflow="fold")
+    for key, before, after in rows:
+        table.add_row("config", escape(key), escape(before), f"[green]{escape(after)}[/]")
+    secrets = {q.name for qs in wizard.CREDENTIALS.values() for q in qs if q.secret}
+    for name, value in env_updates.items():
+        old = stored.get(name)
+        secret = name in secrets
+        before = "-" if old is None else (files.mask(old) if secret else old)
+        after = files.mask(value) if secret else value
+        table.add_row(".env", name, escape(before), f"[green]{escape(after)}[/]")
+    out.print(table)
+
+
+@app.command()
+@_guard
+def init(
+    ctx: typer.Context,
+    *,
+    env_file: Annotated[Path, typer.Option("--env-file", help="dotenv file that receives the credentials.")] = Path(
+        ".env"
+    ),
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Ask and show the review, write nothing.")] = False,
+) -> None:
+    """Guided setup: platforms, credentials (.env) and LLM drafting options (mediaguru.toml). Asks before saving."""
+    out.print(
+        Panel(
+            "Answer a few questions; nothing is written until you confirm at the end.\n"
+            "Enter keeps the value shown in brackets. Ctrl-C cancels.",
+            title="mediaguru init",
+            title_align="left",
+        )
+    )
+    try:
+        _run_init(ctx, env_file, dry_run=dry_run)
+    except (typer.Abort, EOFError, KeyboardInterrupt):
+        err.print("\n[yellow]Cancelled. Nothing was saved.[/]")
+        raise typer.Exit(1) from None
+
+
+def _run_init(ctx: typer.Context, env_file: Path, *, dry_run: bool) -> None:  # ruff: ignore[too-many-branches]
+    """The wizard of :func:`init`."""
+    stored = read_dotenv(env_file)
+    env = {**stored, **os.environ}
+    target = ctx.obj["config"] or find_config(None, env) or Path("mediaguru.toml")
+    base, note = wizard.read_document(target)
+    if note:
+        err.print(f"[yellow]{escape(note)}[/]")
+    try:
+        settings = Settings.load(target if target.exists() and not note else None, env)
+    except ConfigError:
+        settings = Settings(env=env)
+    document = copy.deepcopy(base)
+
+    names = _ask_platforms(settings.platforms)
+    if tuple(names) != PLATFORMS or "platforms" in base:
+        wizard.set_key(document, "platforms", names)
+    settings = dataclasses.replace(settings, platforms=tuple(names))
+    env_updates = _ask_credentials(settings, names, stored)
+    if typer.confirm("Set up LLM drafting (mediaguru chat, /draft)?", default=bool(base.get("llm"))):
+        _ask_llm(document, settings)
+
+    rows = wizard.change_rows(base, document)
+    if not rows and not env_updates:
+        out.print("\n[green]Nothing to change: the configuration already matches your answers.[/]")
+        return
+    out.print()
+    _review(rows, env_updates, stored)
+    out.print(f"config file : {escape(str(target.resolve()))}", soft_wrap=True)
+    if env_updates:
+        out.print(f"env file    : {escape(str(env_file.resolve()))}", soft_wrap=True)
+        if files.env_file_ignored_by_git(env_file) is False:
+            out.print(
+                f"[yellow]warning: {env_file.name} is not in .gitignore: never commit secrets (doctor --fix adds it)[/]"  # noqa: E501
+            )
+    if dry_run:
+        out.print("\n[yellow]Dry run: nothing was written.[/]")
+        return
+    if not typer.confirm("Save these changes?", default=False):
+        err.print("[yellow]Cancelled. Nothing was saved.[/]")
+        raise typer.Exit(1)
+    saved: list[Path] = []
+    if rows:
+        if target.exists() and (backup := files.backup(target)):
+            saved.append(backup)
+        try:
+            text = files.dump_toml(
+                document,
+                "mediaguru configuration (written by `mediaguru init`). Comments of the old file are not kept.",
+            )
+        except TypeError as exc:
+            raise ConfigError(f"cannot rewrite {target}: {exc}") from exc  # noqa: TRY003
+        files.write_private(target, text)
+    if env_updates:
+        if backup := files.backup(env_file):
+            saved.append(backup)
+        existing = env_file.read_text(encoding="utf-8") if env_file.exists() else ""
+        files.write_private(env_file, files.merge_env_text(existing, env_updates))
+    out.print("\n[bold green]Saved.[/]")
+    for path in saved:
+        out.print(f"[dim]previous file kept as {escape(str(path))}[/]", soft_wrap=True)
+    out.print("Next: [bold]mediaguru doctor[/] to verify, then [bold]mediaguru auth x|linkedin[/].")
 
 
 # ---------------------------------------------------------------------- auth
@@ -303,7 +1037,7 @@ def _on_url_kwargs(settings: Settings, platform: str) -> dict[str, Any]:
         err.print(f"Register this redirect URI in the developer console: {redirect}", soft_wrap=True)
         err.print(f"Authorize at: {url}", soft_wrap=True)
 
-    from mediaguru.oauth import run_local_auth
+    from mediaguru.oauth import run_local_auth  # noqa: PLC0415
 
     if "on_url" in inspect.signature(run_local_auth).parameters:
         return {"on_url": on_url}
@@ -321,8 +1055,8 @@ def auth(
 ) -> None:
     """Authorize an account (OAuth 2.0 in the browser, loopback callback)."""
     if platform not in PLATFORMS:
-        raise ValidationError(f"unknown platform {platform!r}; expected one of {PLATFORMS}")
-    from mediaguru.oauth import run_local_auth
+        raise ValidationError(f"unknown platform {platform!r}; expected one of {PLATFORMS}")  # noqa: TRY003
+    from mediaguru.oauth import run_local_auth  # noqa: PLC0415
 
     mg = _mg(ctx)
     extra = _on_url_kwargs(mg.settings, platform)
@@ -357,10 +1091,16 @@ def post(
     visibility: Annotated[Visibility, typer.Option("--visibility", case_sensitive=False)] = Visibility.PUBLIC,
     markdown: MarkdownOpt = True,
     dry_run: DryOpt = False,
+    generate_image: GenImageOpt = None,
 ) -> None:
-    """Publish text (and optional media) to X and/or LinkedIn."""
+    """Publish text (and optional media or a generated image) to X and/or LinkedIn."""
     body = _read_text(text, file)
     mg = _mg(ctx)
+    if generate_image and media:
+        raise ValidationError("give either --media or --generate-image, not both")
+    if generate_image and not dry_run:
+        path, generated_alt = _make_image(mg.settings, generate_image)
+        media, alt = [path], alt or generated_alt
     names = _names(mg, to)
     groups = _group_by_text(names, body, markdown=markdown)
     kwargs: dict[str, Any] = {"alt": alt, "visibility": visibility}
@@ -455,9 +1195,11 @@ def preview(
 @_guard
 def status(ctx: typer.Context) -> None:
     """Show credentials, authorization and account per platform."""
-    info = _mg(ctx).status()
+    mg = _mg(ctx)
+    info = mg.status()
+    llm = llm_info(mg.settings)
     if _json(ctx):
-        _emit(info)
+        _emit({**info, "mediaguru": __version__, "llm": llm})
         return
     table = Table("platform", "credentials", "authorized", "account", "error")
     for name, d in info.items():
@@ -465,6 +1207,14 @@ def status(ctx: typer.Context) -> None:
         who = str(account.get("name") or account.get("id")) if isinstance(account, dict) else "-"
         table.add_row(name, _yn(d.get("credentials")), _yn(d.get("authorized")), who, Text(str(d.get("error") or "-")))
     out.print(table)
+    about = Table("", "", show_header=False, title="Versions and LLM", title_justify="left")
+    about.add_row("mediaguru", __version__)
+    if llm.get("pyllmrouter") is None:
+        about.add_row("pyllmrouter", 'not installed (pip install "mediaguru[llm]")')
+    else:
+        for key in ("pyllmrouter", "provider", "model", "image_provider", "image_model"):
+            about.add_row(key.replace("_", " "), Text(str(llm.get(key))))
+    out.print(about)
 
 
 def _yn(value: object) -> str:
@@ -481,7 +1231,7 @@ def delete(
 ) -> None:
     """Delete a post this account published."""
     if platform not in PLATFORMS:
-        raise ValidationError(f"unknown platform {platform!r}; expected one of {PLATFORMS}")
+        raise ValidationError(f"unknown platform {platform!r}; expected one of {PLATFORMS}")  # noqa: TRY003
     result = _mg(ctx).delete(platform, post_id)
     _emit(result.to_dict()) if _json(ctx) else _show_report(Report((result,)))
     _exit_for(result.ok)
@@ -514,13 +1264,13 @@ def _parse_at(value: str) -> datetime:
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError as exc:
-        raise ValidationError(f"cannot parse --at {value!r}; use e.g. '2026-12-25 09:00'") from exc
+        raise ValidationError(f"cannot parse --at {value!r}; use e.g. '2026-12-25 09:00'") from exc  # noqa: TRY003
     return parsed.astimezone()  # naive -> local zone
 
 
 def _scheduler(ctx: typer.Context) -> Any:
     """Build the scheduler (lazy import)."""
-    from mediaguru.scheduler import Scheduler
+    from mediaguru.scheduler import Scheduler  # noqa: PLC0415
 
     return Scheduler(_mg(ctx))
 
@@ -541,7 +1291,7 @@ def _job_dict(job: Any) -> dict[str, Any]:
 
 @schedule_app.command("add")
 @_guard
-def schedule_add(
+def schedule_add(  # noqa: PLR0913
     ctx: typer.Context,
     text: Annotated[str, typer.Argument(help="Post text.")],
     *,
@@ -617,18 +1367,19 @@ def schedule_run(
 @_guard
 def serve(
     ctx: typer.Context,
-    kind: Annotated[str, typer.Argument(help="api or mcp")],
+    kind: Annotated[str, typer.Argument(help="api, mcp or app (the web chat)")],
     host: Annotated[str | None, typer.Option(help="Bind address (default from config).")] = None,
     port: Annotated[int | None, typer.Option(help="Port (default from config).")] = None,
+    show: Annotated[bool, typer.Option("--show", help="Open the server URL in the browser.")] = False,
 ) -> None:
-    """Run the REST API or MCP server (needs the matching extra)."""
-    if kind not in {"api", "mcp"}:
-        raise ValidationError(f"unknown server {kind!r}; expected api or mcp")
+    """Run the REST API, the MCP server or the web chat (app); needs the matching extra."""
+    if kind not in {"api", "mcp", "app"}:
+        raise ValidationError(f"unknown server {kind!r}; expected api, mcp or app")
     settings = _settings(ctx)
     settings = dataclasses.replace(settings, host=host or settings.host, port=port or settings.port)
     from mediaguru.server.serve import serve as run_server
 
-    run_server(kind, settings, mg=_mg(ctx, settings))
+    run_server(kind, settings, mg=_mg(ctx, settings), show=show)
 
 
 # ---------------------------------------------------------------------- config

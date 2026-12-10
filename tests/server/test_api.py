@@ -349,3 +349,93 @@ def test_api_draft_requires_api_key(
     c = TestClient(api.create_app(make_fake_mg(s, authorized)), base_url="http://localhost")
     assert c.post("/draft", json={"instruction": "x"}).status_code == 401
     assert c.post("/draft", json={"instruction": "x"}, headers={"Authorization": "Bearer k3y"}).status_code == 200
+
+
+def test_api_draft_returns_image_prompt_when_enabled(
+    settings: Settings, authorized: TokenStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_llm(monkeypatch, GOOD + "===IMAGE===\na lighthouse at dawn\n")
+    s = dataclasses.replace(settings, create_image=True)
+    c = TestClient(api.create_app(make_fake_mg(s, authorized)), base_url="http://localhost")
+    assert c.post("/draft", json={"instruction": "x"}).json()["image_prompt"] == "a lighthouse at dawn"
+
+
+def test_api_draft_has_no_image_prompt_by_default(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    use_llm(monkeypatch, GOOD)
+    assert "image_prompt" not in client.post("/draft", json={"instruction": "x"}).json()
+
+
+# -- generated image -------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def gen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
+    """Replace image generation with a stub that writes a tiny PNG; returns the prompts it received."""
+    from mediaguru import images
+    from mediaguru.errors import ConfigError
+
+    prompts: list[str] = []
+
+    async def fake(settings: Settings, prompt: str, *, directory: Path | None = None) -> images.GeneratedFile:  # ruff: ignore[unused-async]
+        prompts.append(prompt)
+        if prompt == "boom":
+            raise ConfigError("image generation failed: no provider")
+        path = tmp_path / "generated.png"
+        path.write_bytes(PNG)
+        return images.GeneratedFile(path, "gemini", "m1", prompt)
+
+    monkeypatch.setattr(images, "agenerate_image", fake)
+    return prompts
+
+
+def test_publish_generates_and_attaches_image(client: TestClient, mg: MediaGuru, gen: list[str]) -> None:
+    res = client.post("/publish", data={"text": "hi", "platforms": "x", "generate_image": "a lighthouse at dawn"})
+    assert res.status_code == 200, res.text
+    assert gen == ["a lighthouse at dawn"]
+    post = fake(mg, "x").published[0]
+    assert [m.path.name for m in post.media] == ["generated.png"]
+    assert post.media[0].alt == "a lighthouse at dawn"
+    assert res.json()["generated_image"]["provider"] == "gemini"
+
+
+def test_publish_generated_image_keeps_explicit_alt(client: TestClient, mg: MediaGuru, gen: list[str]) -> None:
+    client.post("/publish", data={"text": "hi", "platforms": "x", "generate_image": "p", "alt": "my alt"})
+    assert fake(mg, "x").published[0].media[0].alt == "my alt"
+
+
+def test_publish_generate_image_and_upload_are_exclusive(client: TestClient, mg: MediaGuru, gen: list[str]) -> None:
+    res = client.post(
+        "/publish",
+        data={"text": "hi", "platforms": "x", "generate_image": "p"},
+        files={"image": ("a.png", PNG, "image/png")},
+    )
+    assert res.status_code == 422
+    assert gen == []
+    assert fake(mg, "x").published == []
+
+
+def test_publish_generation_failure_publishes_nothing(client: TestClient, mg: MediaGuru, gen: list[str]) -> None:
+    res = client.post("/publish", data={"text": "hi", "platforms": "x,linkedin", "generate_image": "boom"})
+    assert res.status_code == 400
+    assert "image generation failed" in res.json()["detail"]
+    assert fake(mg, "x").published == []
+    assert fake(mg, "linkedin").published == []
+
+
+def test_publish_dry_run_does_not_generate(client: TestClient, gen: list[str]) -> None:
+    res = client.post("/publish", data={"text": "hi", "platforms": "x", "generate_image": "p", "dry_run": "true"})
+    assert res.status_code == 200
+    assert gen == []
+    assert "generated_image" not in res.json()
+
+
+def test_api_draft_thread_returns_tweets(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    use_llm(monkeypatch, "===LINKEDIN===\nli\n===X===\nhook\n---\nsecond\n")
+    res = client.post("/draft", json={"instruction": "market risk", "thread": True})
+    assert res.status_code == 200
+    assert res.json()["posts"][1]["parts"] == ["hook", "second"]
+
+
+def test_api_draft_thread_must_be_boolean(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    use_llm(monkeypatch, GOOD)
+    assert client.post("/draft", json={"instruction": "x", "thread": "yes"}).status_code == 422

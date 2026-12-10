@@ -27,6 +27,7 @@ Workflow and testing: [docs/development.md](docs/development.md). Verified X/Lin
 | Resilience | Two error tiers (see operating model). |
 | Simplicity | Few files; no framework the task does not need. |
 | `notes/` is private | Never read, list, grep, copy from or reference `./notes`. |
+| Suppression comments | **Never remove, rewrite or "clean up" an existing `# noqa` (or `# ruff: ignore[...]`) comment**, not by hand and not through `ruff --fix`; `ruff.toml` ignores `unused-noqa` and `noqa-comments` so the fixer leaves them alone. Add a new one only when a rule really fires. |
 
 ## 2. Stack
 

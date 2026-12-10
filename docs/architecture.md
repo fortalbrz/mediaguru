@@ -33,7 +33,7 @@ exposed four ways: the Python SDK, a CLI, an optional REST API and an optional M
 |---|---|
 | `models.py` | `Post`, `Media`, `PostResult`, `Report`, `Visibility`. |
 | `errors.py` | `MediaGuruError` → `ConfigError`, `AuthError`, `ValidationError`, `PlatformError`. |
-| `config.py` | `Settings.load()` (TOML + env), `credentials(platform)`, `redirect_uri(platform)`. |
+| `config.py` | `Settings.load()` (TOML + env), `credentials(platform)`, `redirect_uri(platform)`; the `scheduler` setting is parsed and validated here into `ScheduleEntry`s (`SCHEDULER_POSTS`). |
 | `tokens.py` | `Token`, `TokenStore` (JSON file + `*_ACCESS_TOKEN` / `*_REFRESH_TOKEN` env seed; rotated tokens are saved to the file and win while the env refresh token is unchanged). |
 | `http.py` | `send()`: retries 429/5xx/network, truncates and redacts error bodies. All platform I/O goes through it. |
 | `history.py` | Append-only JSONL publish log. |
@@ -44,9 +44,19 @@ exposed four ways: the Python SDK, a CLI, an optional REST API and an optional M
 | `oauth.py` | PKCE/state helpers and the one-shot loopback callback server used by `mediaguru auth`. |
 | `markup.py` | Markdown-ish → platform text (Unicode bold/italic, LinkedIn reserved-character escaping), `split_thread()`. |
 | `drafting.py` | LLM drafting: `DraftSession` (one chat), prompts with the always-on limits, marker parser, one shorten-retry, `Draft`. `pyllmrouter` imported lazily (extra `llm`). |
-| `scheduler.py` | JSON-file queue of future posts; `due()`, `run_once()`, `run_forever()`. |
+| `pipelines/arxiv.py` | `ArxivResumePost`: the `/arxiv` pipeline (see "arXiv pipeline" below); chat and scheduler only, no CLI command of its own. |
+| `pipelines/common_topic.py` | `CommonTopicPost`: the `/common_topic` pipeline (see "Common topic pipeline" below); chat and scheduler only. |
+| `pipelines/link_resume.py` | `LinkResumePost`: the `/resume` pipeline (see "Link resume pipeline" below); chat only, no CLI command. |
+| `pipelines/web.py` | Shared web reading: `fetch_page` (size-capped, retried GET returning a `Page`), `drive_download_url`, `pdf_text`, `html_text`, `decode`. |
+| `pipelines/publishing.py` | `publish_drafts` (dry-run pre-flight, per-draft isolation), `ensure_link` (the link exactly once, before the hashtags) and `strip_links`, shared by the pipelines. |
+| `pipelines/scheduler.py` | `SchedulerPost`: the `/scheduler` pipeline and `mediaguru scheduler` (see "Scheduler pipeline" below). Not `scheduler.py`. |
+| `images.py` | `agenerate_image(settings, prompt)`: `pyllmrouter` image generation (lazy import) saved under `media_dir` or `<data_dir>/images`; `alt_for()`. Used by `post --generate-image`, chat `/image`, REST/MCP publish. |
+| `diagnose.py` | `mediaguru doctor`: `diagnose()` returns `Finding`s (optional `Fix`), `probe_llm()` / `llm_info()` ask pyllmrouter what is usable / selected. |
+| `wizard.py`, `files.py` | `mediaguru init`: config document helpers, `.env` merge, TOML dump, backups, masking, git-ignore check. |
+| `_version.py` | `__version__` from `pyproject.toml` (checkout) or package metadata. |
+| `scheduler.py` | `Scheduler`: JSON-file queue of future one-off posts (`mediaguru schedule ...`); `due()`, `run_once()`, `run_forever()`. Unrelated to `pipelines/scheduler.py`. |
 | `cli.py` / `__main__.py` | Typer app (`mediaguru`). |
-| `server/` | `routes.py` (shared auth + publish handlers), `api.py` (FastAPI), `mcp.py` (FastMCP), `serve.py` (waitress + a2wsgi). |
+| `server/` | `routes.py` (shared auth + publish handlers), `api.py` (FastAPI), `mcp.py` (FastMCP), `serve.py` (waitress + a2wsgi), `webchat.py` (the `serve app` web chat: FastAPI, markdown-it with raw HTML off, per-browser sessions, two-step publishing) and `webpage.py` (its HTML). |
 
 ## 3. Key flows
 
@@ -92,18 +102,86 @@ Media: X uses v2 `initialize → append (≤4 MB chunks) → finalize → poll S
 `DraftSession.adraft(instruction)`: one LLM call returns every (language x platform) post delimited by
 `===LINKEDIN:pt-BR===` markers; `parse_reply` splits it, each text is validated with the platform's own `validate`
 (so the X tier limit is the same one publishing uses), over-limit posts get one shorten request, the rest is flagged.
-Drafting never publishes: the CLI publishes only on `/post` (one `MediaGuru.post` per post), REST/MCP only return drafts.
+Drafting never publishes: the chat publishes a draft only on `/post` (one `MediaGuru.post` per post), REST/MCP only return drafts; the pipelines below publish after their own confirmation (or, for the scheduler, unattended).
+Every draft goes through `place_links`, which moves its links to the end of the post, once, just before the trailing hashtags (`trim_url` strips trailing punctuation, markdown and quotes the model glued to a link, but keeps a closing `)` that belongs to the link, Wikipedia style). `ensure_link` keeps a thread's link on the last tweet only and drops a tweet that was only the link or its `2/` number.
+Proofreader (`[llm] proofreader`): after `_fit`, `_proofread` asks one fresh reviewer chat per platform (system prompt: the
+`proofreader_prompt` persona, the platform's own style brief and limit, and the fixed "numbered list or NO ISSUES" format) to
+critique that platform's drafts in every language; the critiques are sent back to the author chat for one revision, which goes
+through `_fit` again. Failures and revisions that no longer fit leave the first drafts untouched.
 Localization: the primary language (first of `languages`) is written first, the others are written natively for the
 target culture, not translated literally.
 
-### Scheduling
+Images: the post carries either a file or a generated image, never both. Generation happens before the platform
+preflight (an unavailable generator raises, nothing is sent); with `[llm] image = true` the model also returns an
+`===IMAGE===` prompt (`DraftSession.image_prompt`) that chat turns into a picture.
+
+Threads: `adraft(instruction, thread=True)` keeps the system prompt (with `x_prompt`) and adds, to that turn only,
+`thread_rules` (`x_thread_prompt`, tweets separated by a `---` line, each tweet within the X limit). `Draft.parts` holds
+the tweets and `length` the longest one; each tweet is validated on its own. Publishing a thread draft calls
+`MediaGuru.apost_thread(parts)` (a reply chain, no splitting or counters added; `athread` is the same chain after
+`split_thread`). LinkedIn stays a single post.
+
+### arXiv pipeline (`/arxiv`)
+
+`pipelines/arxiv.py`: `ArxivResumePost(mg)` with `search -> select -> download -> extract_text -> summarize -> draft ->
+publish` (`prepare` runs the first five, `arun` all). It is reachable from the chat command `/arxiv` and as an entry of the
+scheduler (no CLI command of its own, REST route or MCP tool). `/arxiv LINK` (`prepare(link)`) processes one given paper instead (an arXiv link, or any http(s) PDF link such as a Google Drive "view" link,
+which `external_article` turns into a direct download, the title being read from the PDF):
+`article_from_link` reads arXiv metadata from the API `id_list` query, search and selection are skipped and the blacklist does not veto it. arXiv's Atom feed is parsed with `defusedxml`; the LLM chooses among the
+non-blacklisted candidates (invalid answers: one retry, then keyword matching on `[arxiv] topics`); the PDF is read with
+`pypdf`; drafting reuses `DraftSession` (thread mode when `x_limit < summary_chars`) and `ensure_link` guarantees every post
+carries the PDF link. Publishing goes through `MediaGuru.apost` / `apost_thread`; the paper is added to
+`<data_dir>/arxiv_blacklist.json` only when at least one platform accepted a post (dry runs and declined
+confirmations never blacklist). Everything before publishing raises (`ConfigError` / `ValidationError`); a failing
+platform afterwards only yields `PostResult(ok=False)`.
+
+### Common topic pipeline (`/common_topic`)
+
+`pipelines/common_topic.py`: `CommonTopicPost(mg)` with `pick -> draft -> publish` (`prepare` = pick + draft, `arun` = all).
+`pick` is `random.Random().choice` over `[llm] common_topics` (a `;`-separated string parsed into `Settings.common_topics`;
+the RNG is injectable for tests). Drafting reuses `DraftSession` and `ensure_valid`. Publishing is shared with the arXiv
+pipeline: `pipelines/publishing.publish_drafts` dry-run validates every draft first (tier-1 errors raise before anything is
+sent), then sends them one by one, turning later errors into failed `PostResult`s. Chat and scheduler only, like `/arxiv`.
+
+### Link resume pipeline (`/resume`)
+
+`pipelines/link_resume.py`: `LinkResumePost(mg)` with `read -> summarize -> draft -> publish` (`prepare` = the first three,
+`arun` = all). Chat-only (`/resume [dry] URI`; no CLI command, REST route or MCP tool). `read` accepts only well-formed `http(s)` links without
+credentials (`check_link`) and downloads through `pipelines/web.fetch_page` (capped at 60 MB, retried on 429/5xx like `http.send`): HTML becomes
+title + visible text (`html_text`), a body starting with `%PDF` goes through `pypdf` (`pdf_text`; needs extra `arxiv`), `text/*` is
+decoded as is, a Google Drive view link is rewritten to its direct download by `drive_download_url` (the file must be shared with
+anyone with the link), and an X/Twitter status link is read through `https://publish.twitter.com/oembed` (the page itself needs
+JavaScript; only the tweet's own `<p>` is used, and a 403/404 means "deleted or protected": `ValidationError`). Safety: `web.refuse_private` (an httpx request hook, also used for `/arxiv LINK` downloads) refuses non-public addresses (loopback, private, link-local/cloud metadata) on every request including each redirect hop; links with `user:password@` are refused (also for `/arxiv LINK`) and malformed addresses are a one-line error; posts may carry only the original link, matched case-insensitively and with `www.` ignored; terminal escape sequences are removed from titles, text and summaries and titles are capped at 200 characters; HTML is parsed up to 5 MB and PDFs up to 300 pages; untrusted text cannot close the prompt fences; a page built by JavaScript contributes its meta description; the log never contains the link's query string (httpx's own INFO log lines do contain request URLs). Binary data, other content types and Drive's
+virus-scan page are `ValidationError`s; so is less than 80 readable characters. `html_text` always drops script/style/svg/iframe-like elements and drops nav/footer/aside
+only when something else is left; `<form>` content is kept. URLs are stripped from the source text, which is untrusted:
+it is fenced as data in the prompts, and `draft` rejects any post carrying a link other than the original (`ensure_link` guarantees the
+original one exactly once, at the end before the hashtags and on the last tweet of a thread; it repairs a decorated link through `trim_url` and replaces a
+shortened copy of it). The summary targets `min(2000, len(text) // 2)` characters (a short source gets
+a short free summary). X is a thread only when the caller asks (`/thread on`). Nothing is blacklisted. `ensure_link` lives in
+`pipelines/publishing.py`; `pipelines/arxiv.py` re-imports it, and the web helpers moved from `arxiv.py` to `web.py`.
+
+### Scheduling (the `schedule` queue)
 
 `scheduler.py` stores `{id, at, text, media paths, platforms}` in `<data_dir>/queue.json`. `mediaguru schedule run`
 loops (or `--once` for cron/Task Scheduler), posting due items through `MediaGuru`; a failed item is marked and
 logged, never blocks the rest. Before publishing, a due job is claimed by setting its status to `running`; a job
 interrupted mid-publish therefore stays `running` and is never re-posted automatically (at-most-once: a duplicate
-public post is worse than a missed one). `schedule add` formats Markdown like `post` and queues one job per distinct
+public post is worse than a missed one); once it is older than `STALE_RUNNING` (1 h) the next run marks it `failed`. `schedule add` formats Markdown like `post` and queues one job per distinct
 platform text.
+
+### Scheduler pipeline (`/scheduler`, `mediaguru scheduler`)
+
+`pipelines/scheduler.py`: `SchedulerPost(mg, *, schedule=None, runners=None, now=..., sleep=...)` with `plan(days) -> arun(days, *, plan=None, dry_run, thread, on_wait, on_result)`. `schedule=` (a sequence of `ScheduleEntry`) replaces `Settings.scheduler`, e.g. a file given to `--input`; entries always run in time-of-day order. `arun(plan=)` takes the plan already shown to the user, so the confirmed plan is the one that runs. Unlike the queue above it generates
+its posts: the `scheduler` setting (top level or `[llm]`, a JSON string of `{"hour": "HH:MM", "post": "/common_topic" | "/arxiv"}`, parsed by
+`config.parse_schedule` (public; the CLI `--input` file uses it too) into `Settings.scheduler`, a tuple of `ScheduleEntry` sorted by hour) says what to run and when, and each run is a normal
+`CommonTopicPost` / `ArxivResumePost` pass. `plan(days)` lists every entry for each of the next `days` days (1 to `MAX_DAYS` = 31), today included, minus
+today's hours that are not after `now`. `arun` runs in the foreground: `_wait_until` sleeps in steps of at most `WAKE_SECONDS` = 30 s and re-reads the clock
+(a suspended machine or a clock change is noticed), then `run_one` runs the pipeline **without a confirmation callback**, so scheduled posts are unattended.
+A `MediaGuruError` (or any other exception, logged) becomes `ScheduledResult(error=...)`: one failing post never stops the schedule (non-stop batch). `dry_run`
+skips the waiting and sends nothing. Nothing is persisted: cancelling (`KeyboardInterrupt`, closing the chat) drops what has not run; the posts already done were
+reported through `on_result`. The CLI side (`cli._scheduler_command`, shared by the chat command and `mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]`; `--input` reads a JSON file in the `scheduler` format through `cli._read_schedule`, used instead of the setting: an unreadable file, invalid JSON/entry or an empty list is a `ConfigError`, exit 2; `/scheduler` in chat has no file option) shows the
+plan, asks one up-front confirmation (skipped by `--yes` / `dry`; no answer, i.e. input closed or Ctrl+C, prints `nothing scheduled: no confirmation (use --yes to run unattended)` and exits 1, while `n` exits 0), prints progress and exits 1 when a post failed or on Ctrl+C (one that was being sent at that moment may have gone out). The plan shown is passed to `arun(plan=)`.
+`plan` refuses up front (`ConfigError`) a schedule whose commands cannot run (`/common_topic` without `common_topics`; `/arxiv` without defusedxml and pypdf). In `arun`, a post more than `GRACE` (30 minutes) late (a suspended machine, a long previous run) is skipped and reported as `missed`, never posted stale (dry runs ignore this); after an `/arxiv` post whose blacklist could not be saved (`ArxivRun.warning`) the remaining `/arxiv` posts are skipped and that result counts as not OK; errors in the `on_wait` / `on_result` display callbacks are logged and never end the schedule. `/scheduler DAYS` in chat accepts at most 4 digits, else the usage line. The `runners` / `now` / `sleep` constructor arguments let tests run it with a fake clock.
 
 ### Markup note
 
@@ -135,7 +213,8 @@ Escape exactly once, at the end of formatting (`format_text` does).
 ## 5. Configuration
 
 `mediaguru.toml` (see [mediaguru.example.toml](../mediaguru.example.toml)): `data_dir`, `platforms`,
-`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/linkedin_prompt/x_prompt/x_tier/image`.
+`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/image_provider/image_model/linkedin_prompt/x_prompt/x_thread_prompt/proofreader/proofreader_prompt/common_topics/x_tier/image` (unset provider/model keys fall back to pyllmrouter's own environment variables),
+`[arxiv] categories/topics/candidates/summary_chars` and `scheduler` (top level or `[llm]`: a JSON string, see "Scheduler pipeline").
 Environment: the four client variables, optional `MEDIAGURU_CONFIG`, `MEDIAGURU_HOME`, `MEDIAGURU_API_KEY`,
 and `*_ACCESS_TOKEN` / `*_REFRESH_TOKEN` seeds for CI. A 401 with a refresh token available triggers one refresh and one retry (`MediaGuru._authed`). See `.env.example`.
 

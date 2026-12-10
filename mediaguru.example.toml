@@ -1,6 +1,17 @@
 # Copy to ./mediaguru.toml or ~/.mediaguru/config.toml. NO secrets here: they are environment variables.
-data_dir = "~/.mediaguru"          # tokens.json, queue.json, history.jsonl
-platforms = ["x", "linkedin"]      # default targets of `mediaguru post`
+data_dir = "~/.mediaguru"              # tokens.json, queue.json, history.jsonl, images/, arxiv/, arxiv_blacklist.json
+platforms = ["x", "linkedin"]          # default targets of `mediaguru post`
+# scheduler: what `/scheduler DAYS` (in `mediaguru chat`) and `mediaguru scheduler DAYS` post every day, unattended.
+# One JSON string (not a TOML array): a list of {"hour": "H:MM" or "HH:MM", "post": "/common_topic" or "/arxiv"} objects, hours in
+# local time. Put it here (before the first [section]) or inside [llm], not both. It is commented out: to use it, uncomment ALL the lines
+# below (remove the leading "# "). `mediaguru scheduler DAYS --input FILE` reads the same JSON from a file instead.
+# scheduler = """
+# [
+#     {"hour": "07:00", "post": "/common_topic"},
+#     {"hour": "16:00", "post": "/common_topic"},
+#     {"hour": "19:00", "post": "/arxiv"}
+# ]
+# """
 
 [server]
 host = "127.0.0.1"
@@ -16,14 +27,28 @@ max_retries = 2
 scopes = ["tweet.read", "tweet.write", "users.read", "media", "offline.access"]
 
 [linkedin]
-version = "202611"                 # Linkedin-Version header (YYYYMM)
+version = "202611"                      # Linkedin-Version header (YYYYMM)
 scopes = ["openid", "profile", "w_member_social"]
 
-[llm]                              # `mediaguru chat`, POST /draft, MCP draft_post (pip install "mediaguru[llm]")
-# provider = "claude-agent-login"  # pyllmrouter provider; unset: auto-detect
-# model = ""                       # unset: the provider's default
-languages = ["pt-BR", "en-US"]     # one post per language and platform; the first is the primary language
-# linkedin_prompt = "..."          # style instructions (the 3000-character limit is always enforced)
-# x_prompt = "..."                 # style instructions
-x_tier = "free"                    # "free" (280 characters) or "premium" (25000)
-image = false                      # reserved: create a post image (not used yet)
+[llm]                                   # `mediaguru chat`, POST /draft, MCP draft_post (pip install "mediaguru[llm]")
+provider = "claude-agent-token"         # pyllmrouter provider; unset: auto-detect
+model = "sonnet"                        # unset: the provider's default
+languages = ["pt-BR", "en-US"]          # one post per language and platform; the first is the primary language
+# linkedin_prompt = "..."               # style instructions (the 3000-character limit is always enforced)
+# x_prompt = "..."                      # style instructions for a regular X post
+# x_thread_prompt = "..."               # style instructions for an X thread
+# common_topics = "market risk;portfolio construction"   # topics `/common_topic` (chat, `scheduler`) picks from, separated by ";"
+proofreader = false                     # true: an adversarial reviewer critiques the first drafts, then the drafts are revised
+# proofreader_prompt = "..."            # the reviewer's persona (default: quantitative-journal editor + cynical risk manager)
+x_tier = "free"                         # "free" (280 characters), "pro" (4000 characters) or "premium" (25000)
+image = true                            # true: the LLM also writes an image prompt; `mediaguru chat` generates it
+image_provider = "gemini"               # pyllmrouter image provider: gemini, openai, antigravity, claude, codex, diffusers
+image_model = "gemini-2.5-flash-image"  # unset: the provider's default
+# Unset provider/model/image_* keys are left to pyllmrouter's own variables (LLMROUTER_PROVIDER, CLAUDE_MODEL,
+# GEMINI_MODEL, LLMROUTER_IMAGE_PROVIDER, GEMINI_IMAGE_MODEL, OPENAI_IMAGE_MODEL ...), see .env.example.
+
+[arxiv]                                 # `/arxiv` in `mediaguru chat` and in `scheduler` (pip install "mediaguru[arxiv]")
+# categories = ["q-fin.TR", "q-fin.PR"] # arXiv q-fin subjects to search; default: all nine
+# topics = ["trading", "derivatives strategies", "artificial intelligence and machine learning"]  # preferred topics
+# candidates = 30                       # recent papers ranked per search (5-100)
+# summary_chars = 4000                  # target length of the paper summary (500-20000)

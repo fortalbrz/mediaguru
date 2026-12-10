@@ -4,12 +4,14 @@ OAuth *client* secrets live in environment variables only. User *tokens* are obt
 rotate (X refresh tokens are single use), so they must be persisted: one JSON file in ``data_dir``
 (outside the repository). Tokens are never logged or returned by the API/MCP servers.
 
-Environment seed (CI / containers): ``<X|LINKEDIN>_ACCESS_TOKEN`` and/or ``<X|LINKEDIN>_REFRESH_TOKEN`` (plus
-optional ``LINKEDIN_PERSON_URN``). Without a refresh token the access token is used as is (not refreshable). With a
-refresh token the access token (X: valid 2 hours) is renewed automatically, also when it is missing, and because X
-refresh tokens are single use the rotated tokens are saved to ``tokens.json``, tagged with a fingerprint of the env
-refresh token they descend from: while the env value is unchanged the file wins, when you put a new value in the
-environment it wins again.
+Environment seed (CI / containers): ``<X|LINKEDIN>_ACCESS_TOKEN`` and/or
+``<X|LINKEDIN>_REFRESH_TOKEN`` (plus optional ``LINKEDIN_PERSON_URN``).
+Without a refresh token the access token is used as is (not refreshable).
+With a refresh token the access token (X: valid 2 hours) is renewed automatically,
+also when it is missing, and because X refresh tokens are single use the rotated
+tokens are saved to ``tokens.json``, tagged with a fingerprint of the env refresh
+token they descend from: while the env value is unchanged the file wins, when you
+put a new value in the environment it wins again.
 """
 
 from __future__ import annotations
@@ -43,7 +45,7 @@ class Token:
         refresh_token: Refresh token when the platform issued one (secret).
         expires_at: Unix time the access token expires; ``None`` when unknown.
         scope: Space separated granted scopes.
-        extra: Platform data kept with the token, for example ``{"person_urn": "urn:li:person:..."}``.
+        extra: Platform data kept with the token, e.g. ``{"person_urn": "urn:li:person:..."}``.
     """
 
     access_token: str = field(repr=False)
@@ -78,7 +80,7 @@ class Token:
         """
         expires_in = data.get("expires_in")
         if not data.get("access_token"):
-            raise AuthError("token response has no access_token")
+            raise AuthError("token response has no access_token")  # noqa: TRY003
         return cls(
             access_token=str(data["access_token"]),
             refresh_token=str(data["refresh_token"]) if data.get("refresh_token") else None,
@@ -113,7 +115,8 @@ class TokenStore:
         """
         self.path = directory / "tokens.json"
         self._env = os.environ if env is None else env
-        self._lock = threading.Lock()  # one process, many threads; cross-process writers are not coordinated
+        # one process, many threads; cross-process writers are not coordinated
+        self._lock = threading.Lock()
 
     def get(self, platform: str) -> Token | None:
         """Return the token for ``platform`` or None (env override first, then file).
@@ -193,7 +196,8 @@ class TokenStore:
         on the ACL inherited from the per-user profile directory; keep ``data_dir`` there.
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".tokens-", suffix=".tmp")  # mkstemp is 0600
+        # mkstemp is 0600
+        fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".tokens-", suffix=".tmp")
         tmp = Path(name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -220,5 +224,8 @@ class TokenStore:
 
 
 def _fingerprint(refresh_token: str) -> str:
-    """Short non-reversible tag of an env refresh token (so the secret itself is never written twice)."""
+    """Short non-reversible tag of an env refresh token.
+
+    (so the secret itself is never written twice).
+    """
     return hashlib.sha256(refresh_token.encode()).hexdigest()[:16]

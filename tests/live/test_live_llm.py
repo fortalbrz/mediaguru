@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -34,7 +35,7 @@ EMOJI = re.compile(r"[\U0001f300-\U0001faff☀-➿]")
 def llm_settings(live_settings: Settings) -> Settings:
     """Live settings with two languages; skips the module when no LLM is usable."""
     pytest.importorskip("pyllmrouter", reason='pip install "mediaguru[llm]"')
-    settings = dataclasses.replace(live_settings, languages=("pt-BR", "en-US"), x_tier="free")
+    settings = dataclasses.replace(live_settings, languages=("pt-BR", "en-US"), x_tier="free", create_image=False)
     try:  # one tiny real call: a provider can be detected yet unusable (e.g. a CLI that is not signed in)
         asyncio.run(_say(default_chat(settings), "Reply with the single word OK."))
     except ConfigError as exc:
@@ -102,3 +103,43 @@ async def test_live_mcp_draft_post(llm_settings: Settings) -> None:
         data: Any = (await client.call_tool("draft_post", {"instruction": INSTRUCTION})).data
     assert data["ok"] is True, data
     assert len(data["posts"]) == 4
+
+
+async def test_live_generate_image(live_settings: Settings, tmp_path: Path) -> None:
+    """A real image from pyllmrouter; skips when no image backend is usable (``pyllmrouter providers --images``)."""
+    pytest.importorskip("pyllmrouter", reason='pip install "mediaguru[llm]"')
+    from mediaguru import images
+
+    settings = dataclasses.replace(live_settings, data_dir=tmp_path, media_dir=None)
+    try:
+        got = await images.agenerate_image(settings, "a small red lighthouse on a cliff at dawn, flat illustration")
+    except ConfigError as exc:
+        pytest.skip(f"no usable image provider: {exc}")
+    assert got.path.parent == tmp_path / "images"
+    data = got.path.read_bytes()
+    assert data[:4] in {b"\x89PNG", b"\xff\xd8\xff\xe0", b"\xff\xd8\xff\xe1", b"RIFF"} or data[:3] == b"\xff\xd8\xff"
+    assert got.provider
+
+
+async def test_live_draft_includes_image_description(llm_settings: Settings) -> None:
+    """With ``[llm] image = true`` the LLM also describes the picture; the description is a usable image prompt."""
+    settings = dataclasses.replace(llm_settings, create_image=True)
+    session = DraftSession(settings)
+    drafts = ensure_valid(await session.adraft(INSTRUCTION))
+    check(drafts, settings)
+    prompt = session.image_prompt
+    assert prompt, "the model returned no ===IMAGE=== block"
+    assert len(prompt.split()) >= 4, prompt
+    assert "===" not in prompt
+
+
+def test_live_rest_draft_returns_image_prompt(llm_settings: Settings) -> None:
+    from fastapi.testclient import TestClient
+
+    from mediaguru.server import api
+
+    settings = dataclasses.replace(llm_settings, create_image=True)
+    client = TestClient(api.create_app(MediaGuru(settings)), base_url="http://localhost")
+    res = client.post("/draft", json={"instruction": INSTRUCTION})
+    assert res.status_code == 200, res.text
+    assert res.json().get("image_prompt")

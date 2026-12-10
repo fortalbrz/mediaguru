@@ -4,15 +4,18 @@ Neither X nor LinkedIn renders Markdown, so ``**bold**``, ``*italic*`` / ``_ital
 to the Unicode Mathematical Alphanumeric Symbols (bold, italic, bold-italic, monospace). Characters without a
 styled twin (accents, emoji, CJK, punctuation) pass through; ``#hashtags``, ``@mentions`` and URLs are never
 restyled. LinkedIn's reserved-character escaping is the platform's job (``escape_commentary``), not done here.
-"""
+"""  # noqa: E501
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING
 
 from mediaguru.config import PLATFORMS
 from mediaguru.errors import ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 # (upper A, lower a, digit 0) code points of each styled block; None = no styled digits.
 _BLOCKS: dict[str, tuple[int, int, int | None]] = {
@@ -70,9 +73,9 @@ def style_text(text: str, style: str) -> str:
 
     Raises:
         ValidationError: Unknown ``style``.
-    """
+    """  # noqa: E501
     if style not in _TABLES:
-        raise ValidationError(f"unknown style {style!r}; expected one of {sorted(_TABLES)}")
+        raise ValidationError(f"unknown style {style!r}; expected one of {sorted(_TABLES)}")  # noqa: TRY003
     return text.translate(_TABLES[style])
 
 
@@ -92,9 +95,9 @@ def format_text(text: str, *, platform: str) -> str:
 
     Raises:
         ValidationError: Unknown ``platform``.
-    """
+    """  # noqa: E501
     if platform not in PLATFORMS:
-        raise ValidationError(f"unknown platform {platform!r}; expected one of {PLATFORMS}")
+        raise ValidationError(f"unknown platform {platform!r}; expected one of {PLATFORMS}")  # noqa: TRY003
     free = _placeholders(text)
     stash: dict[int, str] = {}
 
@@ -138,7 +141,7 @@ def split_thread(text: str, *, limit: int = 280, length: Callable[[str], int] = 
 
     Raises:
         ValidationError: ``limit`` is too small to hold any content.
-    """
+    """  # noqa: E501
     text = text.strip()
     if not text:
         return []
@@ -147,16 +150,20 @@ def split_thread(text: str, *, limit: int = 280, length: Callable[[str], int] = 
     for n in range(2, len(text) + 2):
         budget = limit - max(length(f" ({i}/{n})") for i in range(1, n + 1))
         if budget < 1:
-            raise ValidationError(f"limit {limit} is too small for a numbered thread")
+            raise ValidationError(f"limit {limit} is too small for a numbered thread")  # noqa: TRY003
         chunks = _paragraphs(text, budget, length)
         if len(chunks) <= n:
             total = len(chunks)
             return [f"{c} ({i}/{total})" for i, c in enumerate(chunks, 1)]
-    raise ValidationError("cannot split text into a thread")  # pragma: no cover - loop always returns
+    raise ValidationError("cannot split text into a thread")  # noqa: TRY003
 
 
 def _pack(
-    units: list[str], sep: str, budget: int, length: Callable[[str], int], deeper: Callable[..., list[str]]
+    units: list[str],
+    sep: str,
+    budget: int,
+    length: Callable[[str], int],
+    deeper: Callable[..., list[str]],
 ) -> list[str]:
     """Greedily join ``units`` with ``sep``; units that alone exceed ``budget`` go to ``deeper``."""
     chunks: list[str] = []
@@ -200,7 +207,7 @@ def _characters(text: str, budget: int, length: Callable[[str], int]) -> list[st
     cur = ""
     for ch in text:
         if length(ch) > budget:
-            raise ValidationError(f"limit too small to hold the character {ch!r}")
+            raise ValidationError(f"limit too small to hold the character {ch!r}")  # noqa: TRY003
         if length(cur + ch) > budget:
             chunks.append(cur)
             cur = ""

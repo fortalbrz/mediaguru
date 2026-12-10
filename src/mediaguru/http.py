@@ -42,7 +42,7 @@ async def send(
     Raises:
         PlatformError: Non-success status or network failure after the retries; the message never contains
             request headers or tokens, and the response body is truncated.
-    """
+    """  # noqa: E501
     attempt = 0
     while True:
         try:
@@ -52,8 +52,8 @@ async def send(
                 await _backoff(attempt, None)
                 attempt += 1
                 continue
-            raise PlatformError(f"{method} {_host(url)} failed: {type(exc).__name__}", retryable=True) from exc
-        if resp.status_code < 400:
+            raise PlatformError(f"{method} {_host(url)} failed: {type(exc).__name__}", retryable=True) from exc  # noqa: TRY003
+        if resp.status_code < 400:  # noqa: PLR2004
             return resp
         transient = resp.status_code in RETRY_STATUS
         if transient and attempt < retries and (idempotent or resp.status_code == 429):
@@ -61,7 +61,7 @@ async def send(
             attempt += 1
             continue
         body = resp.text[:MAX_BODY_IN_ERROR].replace("\n", " ")
-        raise PlatformError(
+        raise PlatformError(  # noqa: TRY003
             f"{method} {_host(url)} -> HTTP {resp.status_code}: {body}",
             status=resp.status_code,
             retryable=transient,

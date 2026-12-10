@@ -122,8 +122,9 @@ def _add_tools(mcp: FastMCP, mg: MediaGuru, media_dir: Path | None = None) -> No
         alt: str | None = None,
         dry_run: bool = False,
         markdown: bool = True,
+        generate_image: str | None = None,
     ) -> dict[str, Any]:
-        """Publish text (optionally with one local image or video) to X and/or LinkedIn.
+        """Publish text (optionally with one local image or video, or a generated image) to X and/or LinkedIn.
 
         Args:
             text: Post body (Markdown is converted per platform unless markdown is false).
@@ -132,10 +133,18 @@ def _add_tools(mcp: FastMCP, mg: MediaGuru, media_dir: Path | None = None) -> No
             alt: Alt text for the media.
             dry_run: Validate only; nothing is sent.
             markdown: Convert Markdown per platform (default); false sends the text unchanged.
+            generate_image: Prompt of an image to generate and attach (instead of image_path). Alt text defaults to it.
         """
         media = [_local_file(image_path, media_dir)] if image_path else []
         return await routes.publish(
-            mg, text, platforms=platforms, media=media, alt=alt, dry_run=dry_run, markdown=markdown
+            mg,
+            text,
+            platforms=platforms,
+            media=media,
+            alt=alt,
+            dry_run=dry_run,
+            markdown=markdown,
+            generate_image=generate_image,
         )
 
     @mcp.tool
@@ -165,13 +174,14 @@ def _add_tools(mcp: FastMCP, mg: MediaGuru, media_dir: Path | None = None) -> No
 
     @mcp.tool
     @_guard
-    async def draft_post(instruction: str) -> dict[str, Any]:
+    async def draft_post(instruction: str, thread: bool = False) -> dict[str, Any]:
         """Draft LinkedIn and X posts (one per configured language) with the LLM. Publishes nothing.
 
         Args:
             instruction: What to write about, e.g. "create a post about market risk management".
+            thread: True to draft the X post as a thread (each tweet in ``parts``) instead of a single post.
         """
-        return await routes.draft(mg, instruction)
+        return await routes.draft(mg, instruction, thread)
 
     @mcp.tool
     def preview_post(text: str, platforms: list[str] | None = None) -> dict[str, Any]:

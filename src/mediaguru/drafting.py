@@ -6,7 +6,7 @@ model for every post in one reply delimited by markers (``===LINKEDIN:pt-BR===``
 platform limit and asks the model once to shorten the ones that are too long. Text is never truncated here:
 posts that still do not fit are returned flagged (``Draft.problems``) and :func:`ensure_valid` turns that into an
 error for callers that cannot show them.
-"""
+"""  # noqa: E501
 
 from __future__ import annotations
 
@@ -23,17 +23,90 @@ from mediaguru.models import Post
 
 logger = logging.getLogger(__name__)
 
-_MARKER = re.compile(r"^===(LINKEDIN|X)(?::([A-Za-z]{2,3}(?:-[A-Za-z]{2})?))?===[ \t]*$", re.MULTILINE)
+_MARKER = re.compile(r"^===(LINKEDIN|X|IMAGE)(?::([A-Za-z]{2,3}(?:-[A-Za-z]{2})?))?===[ \t]*$", re.MULTILINE)
 
 DEFAULT_LINKEDIN_PROMPT = (
-    "LinkedIn: a professional, insightful post for a business audience: a strong first line (hook), short "
-    "paragraphs, concrete takeaways, a closing question or call to action and a few relevant hashtags. "
+    "LinkedIn: a professional, insightful post for a business audience: a strong first line (hook), short "  # noqa: E501
+    "paragraphs, concrete takeaways, a closing question or call to action and a few relevant hashtags. "  # noqa: E501
     "Use plenty of emoji as visual bullets and accents."
 )
 DEFAULT_X_PROMPT = (
-    "X: an informal, punchy, conversational post: direct, a bit playful, one clear idea, optional hashtags. "
+    "X: an informal, punchy, conversational post: direct, a bit playful, one clear idea, optional hashtags. "  # noqa: E501
     "Use plenty of emoji."
 )
+DEFAULT_X_THREAD_PROMPT = (
+    "X thread: 3 to 8 tweets. The first tweet is a scroll-stopping hook; each next tweet carries one idea and moves "
+    "the story forward; the last one is a takeaway or call to action. Informal, punchy, conversational, plenty of "
+    "emoji, hashtags only in the last tweet."
+)
+THREAD_SEPARATOR = "---"
+_SEPARATOR = re.compile(r"^[ \t]*-{3,}[ \t]*$", re.MULTILINE)
+
+
+_URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+_TRAILING_HASHTAGS = re.compile(r"(?:\s+#\w+)+\s*\Z")
+_URL_END_PUNCTUATION = (
+    ".,;:!?)]}\"'*~\u2019\u201d\u00bb\u2026"  # what a model may glue to a link (sentence/markup/quotes)
+)
+
+
+def trim_url(url: str) -> str:
+    """``url`` without the punctuation or markup a model glued to its end (``.``, ``**``, ``)``, ``\u201d``...).
+
+    A closing parenthesis is kept when the link opens one itself (``.../Sharpe_(ratio)``).
+
+    Args:
+        url: A match of ``https?://\\S+``.
+
+    Returns:
+        The link proper.
+    """
+    while url and url[-1] in _URL_END_PUNCTUATION:
+        if url[-1] == ")" and url.count("(") >= url.count(")"):
+            break
+        url = url[:-1]
+    return url
+
+
+def place_links(text: str) -> str:
+    """Move every link to the end of the post, on its own line(s), just before the trailing hashtags.
+
+    Args:
+        text: A drafted post.
+
+    Returns:
+        The text with each distinct URL (first occurrence order) after the body and before the hashtags; unchanged
+        when it has no link. Idempotent.
+    """
+    if not _URL.search(text):
+        return text
+    links = list(dict.fromkeys(trim_url(m.group()) for m in _URL.finditer(text)))
+    body = _URL.sub(lambda m: m.group()[len(trim_url(m.group())) :], text)  # keep ")" "." etc.
+    body = re.sub(r"[(\[{][ \t]*[)\]}]", "", body)  # brackets that only wrapped a link
+    body = re.sub(r"(\*\*|__|~~)[ \t]*\1", "", body)  # emphasis markers that only wrapped a link
+    body = re.sub(r"[\u201c\u00ab][ \t]*[\u201d\u00bb]", "", body)  # quotes that only wrapped a link
+    body = re.sub(r"(?<=\S)[ \t]{2,}", " ", body)
+    body = re.sub(r"[ \t]+([.,;:!?)\]}])", r"\1", body)
+    body = "\n".join(line.rstrip() for line in body.split("\n"))
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    tags = _TRAILING_HASHTAGS.search(body)
+    body, hashtags = (body[: tags.start()].rstrip(), tags.group().strip()) if tags else (body, "")
+    return "\n\n".join(part for part in (body, "\n".join(links), hashtags) if part)
+
+
+DEFAULT_PROOFREADER_PROMPT = (
+    "You are an associate editor of a quantitative finance journal with the attitude of a cynical risk manager who "
+    "has seen every backtest blow up. You review a draft social media post before it is published. Attack it: check "
+    "internal consistency, factual accuracy, empirical coherence (claims without evidence, survivorship or "
+    "look-ahead bias, overfitting, cherry-picked periods, causality claims from correlations), mathematical veracity "
+    "(formulas, signs, units, orders of magnitude, statistics) and the viability of any code (does it run, is it "
+    "correct, edge cases, hidden assumptions). Be adversarial, specific and never flattering."
+)
+_PROOFREADER_FORMAT = (
+    "Do NOT rewrite the post. Reply with a short numbered list (at most 8 items, under 1500 characters in all): each "
+    "item names the exact defective claim and the concrete fix. If nothing is wrong, reply with exactly: NO ISSUES"
+)
+NO_ISSUES = "NO ISSUES"
 
 
 class ChatLike(Protocol):
@@ -65,6 +138,12 @@ class Draft:
     length: int
     limit: int
     problems: tuple[str, ...] = ()
+    parts: tuple[str, ...] = ()
+
+    @property
+    def thread(self) -> bool:
+        """True for an X thread: ``parts`` holds one text per tweet (``text`` is the whole reply block)."""
+        return bool(self.parts)
 
     @property
     def ok(self) -> bool:
@@ -81,6 +160,7 @@ class Draft:
             "limit": self.limit,
             "ok": self.ok,
             "problems": list(self.problems),
+            "parts": list(self.parts),
         }
 
 
@@ -97,13 +177,13 @@ def default_chat(settings: Settings) -> ChatLike:
         ConfigError: ``pyllmrouter`` is not installed or no provider is usable.
     """
     try:
-        from pyllmrouter import LLMError, create_chat
+        from pyllmrouter import LLMError, create_chat  # noqa: PLC0415
     except ImportError as exc:
-        raise ConfigError('drafting needs pyllmrouter: pip install "mediaguru[llm]"') from exc
+        raise ConfigError('drafting needs pyllmrouter: pip install "mediaguru[llm]"') from exc  # noqa: TRY003
     try:
         return create_chat(settings.llm_provider, settings.llm_model)
     except LLMError as exc:
-        raise ConfigError(f"LLM provider unavailable: {exc}") from exc
+        raise ConfigError(f"LLM provider unavailable: {exc}") from exc  # noqa: TRY003
 
 
 class _NeverRaised(Exception):  # ruff: ignore[error-suffix-on-exception-name]
@@ -113,13 +193,13 @@ class _NeverRaised(Exception):  # ruff: ignore[error-suffix-on-exception-name]
 async def _say(chat: ChatLike, prompt: str) -> str:
     """One chat turn; any ``pyllmrouter`` failure (provider unusable, timeout...) becomes ``ConfigError``."""
     try:
-        from pyllmrouter import LLMError
+        from pyllmrouter import LLMError  # noqa: PLC0415
     except ImportError:
         LLMError = _NeverRaised  # ruff: ignore[non-lowercase-variable-in-function]
     try:
         return await chat.achat(prompt)
     except LLMError as exc:
-        raise ConfigError(f"LLM request failed: {exc}") from exc
+        raise ConfigError(f"LLM request failed: {exc}") from exc  # noqa: TRY003
 
 
 def _limits(settings: Settings) -> dict[str, int]:
@@ -130,6 +210,11 @@ def _limits(settings: Settings) -> dict[str, int]:
 def _marker(platform: str, language: str | None) -> str:
     """The delimiter line the model must emit before a post."""
     return f"==={platform.upper()}{f':{language}' if language else ''}==="
+
+
+def split_tweets(text: str) -> tuple[str, ...]:
+    """The tweets of a thread block: pieces separated by a line holding only ``---`` (empty pieces dropped)."""
+    return tuple(piece.strip() for piece in _SEPARATOR.split(text) if piece.strip())
 
 
 def _platforms(settings: Settings) -> tuple[str, ...]:
@@ -156,11 +241,14 @@ def build_system(settings: Settings) -> str:
         "linkedin": settings.linkedin_prompt or DEFAULT_LINKEDIN_PROMPT,
         "x": settings.x_prompt or DEFAULT_X_PROMPT,
     }
-    parts = ["You write social media posts from the user's instructions. Plain text only (no Markdown)."]
+    parts = ["You write social media posts from the user's instructions. Plain text only (no Markdown)."]  # noqa: E501
     parts += [styles[p] for p in _platforms(settings)]
     parts.append(
+        "If a post contains a link, put the link at the end of the post, on its own line, before the hashtags."
+    )
+    parts.append(
         "HARD LIMITS, never exceeded: "
-        + "; ".join(f"{'LinkedIn' if p == 'linkedin' else 'X'} {limits[p]} characters" for p in _platforms(settings))
+        + "; ".join(f"{'LinkedIn' if p == 'linkedin' else 'X'} {limits[p]} characters" for p in _platforms(settings))  # noqa: E501
         + ". On X an emoji counts as 2 characters and any URL as 23. Count before answering."
     )
     if settings.languages:
@@ -168,17 +256,65 @@ def build_system(settings: Settings) -> str:
         parts.append(
             f"Languages: write the original post in {primary}. "
             + (
-                f"Then localize it (do not translate word for word) for: {', '.join(others)}. Write each version as "
-                "a native of that country would write it from scratch: natural, colloquial, with local idioms, "
-                "examples, and number/date/currency formats; keep the facts, the message and the emoji style. "
+                f"Then localize it (do not translate word for word) for: {', '.join(others)}. Write each version as "  # noqa: E501
+                "a native of that country would write it from scratch: natural, colloquial, with local idioms, "  # noqa: E501
+                "examples, and number/date/currency formats; keep the facts, the message and the emoji style. "  # noqa: E501
                 if others
                 else ""
             )
             + "Each language gets its own post on every platform, within that platform's limit."
         )
     layout = "\n".join(f"{_marker(p, lang)}\n<post text>" for p, lang in _slots(settings))
+    if settings.create_image:
+        layout += (
+            "\n===IMAGE===\n<one English prompt for an image generator: a concrete, eye-catching visual that fits "
+            "the posts; no text, letters or logos in the image>"
+        )
     parts.append(f"Reply with exactly these blocks and nothing else:\n{layout}")
     return "\n\n".join(parts)
+
+
+def thread_rules(settings: Settings) -> str:
+    """Instructions that turn the X block of a reply into a thread (its own style prompt, format and limit)."""
+    return (
+        "The X block of this reply is a THREAD, not a single post. Ignore the earlier X style and follow this one: "
+        f"{settings.x_thread_prompt or DEFAULT_X_THREAD_PROMPT} Separate the tweets with a line containing only "
+        f"{THREAD_SEPARATOR} (no numbering needed). EVERY tweet is at most {settings.x_limit} characters on its own "
+        "(emoji count 2, URLs 23). LinkedIn stays a single normal post."
+    )
+
+
+def _blocks(reply: str) -> dict[tuple[str, str | None], str]:
+    """Every marker block of a reply, keyed by ``(platform or "image", language)``.
+
+    Raises:
+        ValidationError: The same marker appears twice.
+    """
+    found: dict[tuple[str, str | None], str] = {}
+    matches = list(_MARKER.finditer(reply))
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(reply)
+        language = m.group(2)
+        if language:  # tolerate "pt-br" from the model
+            head, _, tail = language.partition("-")
+            language = f"{head.lower()}-{tail.upper()}" if tail else head.lower()
+        key = (m.group(1).lower(), language)
+        if key in found:
+            raise ValidationError(f"model reply has {m.group(0)} twice")
+        found[key] = reply[m.end() : end].strip()
+    return found
+
+
+def parse_image_prompt(reply: str) -> str | None:
+    """The ``===IMAGE===`` block of a reply.
+
+    Args:
+        reply: Raw model text.
+
+    Returns:
+        The image prompt, or None when the block is missing or empty.
+    """
+    return _blocks(reply).get(("image", None)) or None
 
 
 def parse_reply(reply: str, platforms: Sequence[str], languages: Sequence[str]) -> list[tuple[str, str | None, str]]:
@@ -195,27 +331,16 @@ def parse_reply(reply: str, platforms: Sequence[str], languages: Sequence[str]) 
     Raises:
         ValidationError: A marker is missing, repeated or has an empty post.
     """
-    found: dict[tuple[str, str | None], str] = {}
-    matches = list(_MARKER.finditer(reply))
-    for i, m in enumerate(matches):
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(reply)
-        language = m.group(2)
-        if language:  # tolerate "pt-br" from the model
-            head, _, tail = language.partition("-")
-            language = f"{head.lower()}-{tail.upper()}" if tail else head.lower()
-        key = (m.group(1).lower(), language)
-        if key in found:
-            raise ValidationError(f"model reply has {m.group(0)} twice")
-        found[key] = reply[m.end() : end].strip()
+    found = _blocks(reply)
     out: list[tuple[str, str | None, str]] = []
     for lang in languages or (None,):
         for platform in platforms:
             text = found.get((platform, lang))
             label = f"{platform.upper()}{f' ({lang})' if lang else ''}"
             if text is None:
-                raise ValidationError(f"model reply is missing the {label} post")
+                raise ValidationError(f"model reply is missing the {label} post")  # noqa: TRY003
             if not text:
-                raise ValidationError(f"model reply has an empty {label} post")
+                raise ValidationError(f"model reply has an empty {label} post")  # noqa: TRY003
             out.append((platform, lang, text))
     return out
 
@@ -251,6 +376,8 @@ class DraftSession:
         self.settings = settings
         self._factory = chat_factory
         self._chat: ChatLike | None = None
+        self.image_prompt: str | None = None  # from the last reply when ``create_image`` is on
+        self._thread = False  # the turn in progress asks for an X thread
 
     def _ask(self) -> ChatLike:
         """The chat, created (with its system prompt) on first use."""
@@ -262,26 +389,52 @@ class DraftSession:
     def _reminder(self) -> str:
         """Per-turn format reminder (models drift in long chats)."""
         blocks = ", ".join(_marker(p, lang) for p, lang in _slots(self.settings))
-        return f"Reply with exactly these blocks: {blocks}."
+        extra = ", ===IMAGE===" if self.settings.create_image else ""
+        x_mode = thread_rules(self.settings) if self._thread else "Every X block is a single post, not a thread."
+        return f"Reply with exactly these blocks: {blocks}{extra}. {x_mode}"
 
     def _draft(self, parsed: list[tuple[str, str | None, str]]) -> list[Draft]:
         """Measure and validate parsed posts."""
-        from mediaguru.platforms import build
-        from mediaguru.platforms.x import x_weighted_length
+        from mediaguru.platforms import build  # noqa: PLC0415
+        from mediaguru.platforms.x import x_weighted_length  # noqa: PLC0415
 
         limits = _limits(self.settings)
         drafts = []
-        for platform, language, text in parsed:
+        for platform, language, raw in parsed:
+            text = place_links(raw)
+            if platform == "x" and self._thread:
+                tweets = tuple(place_links(t) for t in split_tweets(raw))
+                problems = tuple(
+                    f"tweet {i}: {msg}"
+                    for i, tweet in enumerate(tweets, 1)
+                    for msg in build(platform, self.settings).validate(Post(text=tweet))
+                )
+                if len(tweets) < 2:
+                    problems = (f"a thread needs at least 2 tweets separated by a '{THREAD_SEPARATOR}' line", *problems)
+                length = max((x_weighted_length(t) for t in tweets), default=0)
+                drafts.append(
+                    Draft(
+                        platform,
+                        language,
+                        f"\n{THREAD_SEPARATOR}\n".join(tweets),
+                        length,
+                        limits[platform],
+                        problems,
+                        tweets,
+                    )
+                )
+                continue
             length = x_weighted_length(text) if platform == "x" else len(text)
             problems = tuple(build(platform, self.settings).validate(Post(text=text)))
             drafts.append(Draft(platform, language, text, length, limits[platform], problems))
         return drafts
 
-    async def adraft(self, instruction: str) -> list[Draft]:
+    async def adraft(self, instruction: str, *, thread: bool = False) -> list[Draft]:
         """Create (or revise, on later turns) the posts for ``instruction``.
 
         Args:
             instruction: What to write about, or how to change the previous drafts.
+            thread: Draft the X post as a thread (``[llm] x_thread_prompt``) instead of one post (``x_prompt``).
 
         Returns:
             One draft per platform and language; over-limit ones are shortened once, then flagged, never cut.
@@ -291,11 +444,24 @@ class DraftSession:
             ConfigError: The LLM could not be set up.
         """  # ruff: ignore[docstring-extraneous-exception]
         if not instruction.strip():
-            raise ValidationError("instruction must not be empty")
+            raise ValidationError("instruction must not be empty")  # noqa: TRY003
         chat = self._ask()
-        languages, platforms = self.settings.languages, _platforms(self.settings)
+        self._thread = thread and "x" in self.settings.platforms
         reply = await _say(chat, f"{instruction.strip()}\n\n{self._reminder()}")
+        drafts = await self._fit(chat, reply)
+        if self.settings.proofreader:
+            drafts = await self._proofread(chat, drafts)
+        return drafts
+
+    async def _fit(self, chat: ChatLike, reply: str) -> list[Draft]:
+        """Parse a model reply into drafts; over-limit ones get one shorten request, then stay flagged.
+
+        Raises:
+            ValidationError: The reply does not follow the format.
+        """  # ruff: ignore[docstring-extraneous-exception]
+        languages, platforms = self.settings.languages, _platforms(self.settings)
         drafts = self._draft(parse_reply(reply, platforms, languages))
+        self.image_prompt = parse_image_prompt(reply)
         too_long = [d for d in drafts if not d.ok]
         if too_long:
             logger.info("%d draft(s) over the limit; asking the model to shorten", len(too_long))
@@ -307,14 +473,89 @@ class DraftSession:
                 f"emoji style, and send ALL posts again. {self._reminder()}"
             )
             try:
-                drafts = self._draft(parse_reply(await _say(chat, retry), platforms, languages))
+                again = await _say(chat, retry)
+                drafts = self._draft(parse_reply(again, platforms, languages))
+                self.image_prompt = parse_image_prompt(again) or self.image_prompt
             except (ValidationError, ConfigError):
                 logger.warning("shortened reply was unusable; keeping the first drafts (flagged)")
         return drafts
 
+    def _reviewer_system(self, platform: str) -> str:
+        """The reviewer's system prompt: persona, the platform's own style brief, the reply format."""
+        s = self.settings
+        if platform == "linkedin":
+            brief = s.linkedin_prompt or DEFAULT_LINKEDIN_PROMPT
+        elif self._thread:
+            brief = s.x_thread_prompt or DEFAULT_X_THREAD_PROMPT
+        else:
+            brief = s.x_prompt or DEFAULT_X_PROMPT
+        limit = _limits(s)[platform]
+        return (
+            f"{s.proofreader_prompt or DEFAULT_PROOFREADER_PROMPT}\n\nThe post is written for "
+            f"{'LinkedIn' if platform == 'linkedin' else 'X'} under this brief (judge fitness for it, but your job is "
+            f"substance, not style): {brief} Hard limit: {limit} characters.\n\n{_PROOFREADER_FORMAT}"
+        )
+
+    async def _review(self, platform: str, drafts: Sequence[Draft]) -> str | None:
+        """The reviewer's critique of one platform's drafts; None when it found nothing or could not run."""
+        body = "\n\n".join(
+            f"--- {d.language or 'post'} ---\n"
+            + ("\n".join(f"[tweet {i}] {t}" for i, t in enumerate(d.parts, 1)) if d.thread else d.text)
+            for d in drafts
+        )
+        try:
+            chat = (self._factory or default_chat)(self.settings)
+            chat.set_system_message(self._reviewer_system(platform))
+            critique = (await _say(chat, f"Review this draft:\n\n{body}")).strip()
+        except ConfigError:
+            logger.warning("the proofreader is unavailable for %s; keeping the first drafts", platform)
+            return None
+        if not critique or critique.upper().rstrip(".! ") == NO_ISSUES:
+            return None
+        return critique
+
+    async def _proofread(self, chat: ChatLike, drafts: list[Draft]) -> list[Draft]:
+        """One adversarial review round: critique each platform's drafts, then have the author revise them.
+
+        The first drafts are kept when the reviewer finds nothing, when it or the revision fails, or when the
+        revision no longer fits the platform limits while the first drafts did.
+        """
+        platforms = _platforms(self.settings)
+        critiques = await asyncio.gather(*(self._review(p, [d for d in drafts if d.platform == p]) for p in platforms))
+        notes = {p: c for p, c in zip(platforms, critiques, strict=True) if c}
+        if not notes:
+            logger.info("proofreader: no issues found")
+            return drafts
+        logger.info("proofreader: issues found for %s; asking for a revision", ", ".join(notes))
+        review = "\n\n".join(
+            f"Critique of the {'LinkedIn' if p == 'linkedin' else 'X'} post(s):\n{c}" for p, c in notes.items()
+        )
+        prompt = (
+            "An adversarial reviewer (a journal editor with a risk manager's cynicism) critiqued your drafts.\n\n"
+            f"{review}\n\nRevise the posts to fix every valid point: correct or remove unsupported or wrong claims, "
+            "keep what is sound, keep the style, the language(s) and the limits, and do not mention the review. "
+            f"Send ALL posts again. {self._reminder()}"
+        )
+        previous_image = self.image_prompt
+        try:
+            revised = await self._fit(chat, await _say(chat, prompt))
+        except (ValidationError, ConfigError):
+            logger.warning("the revision was unusable; keeping the first drafts")
+            self.image_prompt = previous_image
+            return drafts
+        if all(d.ok for d in drafts) and not all(d.ok for d in revised):
+            logger.warning("the revision does not fit the platform limits; keeping the first drafts")
+            self.image_prompt = previous_image
+            return drafts
+        return revised
+
 
 def draft(
-    settings: Settings, instruction: str, chat_factory: Callable[[Settings], ChatLike] | None = None
+    settings: Settings,
+    instruction: str,
+    chat_factory: Callable[[Settings], ChatLike] | None = None,
+    *,
+    thread: bool = False,
 ) -> list[Draft]:
     """One-shot synchronous drafting.
 
@@ -322,8 +563,9 @@ def draft(
         settings: Loaded settings.
         instruction: What to write about.
         chat_factory: Builds the chat (default :func:`default_chat`).
+        thread: Draft the X post as a thread.
 
     Returns:
         See :meth:`DraftSession.adraft`.
     """
-    return asyncio.run(DraftSession(settings, chat_factory).adraft(instruction))
+    return asyncio.run(DraftSession(settings, chat_factory).adraft(instruction, thread=thread))

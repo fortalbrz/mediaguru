@@ -65,7 +65,7 @@ class Fix:
     Attributes:
         label: What it does, in one sentence.
         run: Performs it; returns the backup it made, if any.
-    """
+    """  # noqa: E501
 
     label: str
     run: Callable[[], Path | None]
@@ -81,7 +81,7 @@ class Finding:
         detail: What was found.
         hint: What to do about it when there is no automatic fix.
         fix: The automatic repair, if any.
-    """
+    """  # noqa: E501
 
     level: Level
     title: str
@@ -103,7 +103,7 @@ def probe_llm() -> LlmProbe | None:
 
     Raises:
         ProbeError: It is installed but probing failed.
-    """
+    """  # noqa: E501
     try:
         import pyllmrouter  # noqa: PLC0415
         from pyllmrouter.images import get_image_class  # noqa: PLC0415
@@ -133,7 +133,7 @@ def _first_env(env: Mapping[str, str], names: Sequence[str]) -> str:
 
 def _chat_choice(settings: Settings) -> tuple[str, str]:
     """``(provider, model)`` pyllmrouter would use for chat. Raises ``pyllmrouter.LLMError`` when none works."""
-    import pyllmrouter
+    import pyllmrouter  # noqa: PLC0415
 
     wanted = settings.llm_provider or settings.env.get("LLMROUTER_PROVIDER", "")
     if wanted and wanted.lower() != "auto":
@@ -177,7 +177,7 @@ def llm_info(settings: Settings) -> dict[str, str | None]:
         ``image_model``; values marked ``(auto)`` were detected, ``(unavailable: ...)`` could not be resolved.
     """  # noqa: E501
     try:
-        import pyllmrouter
+        import pyllmrouter  # noqa: PLC0415
     except ImportError:
         return {"pyllmrouter": None}
     info: dict[str, str | None] = {"pyllmrouter": pyllmrouter.__version__}
@@ -203,7 +203,10 @@ def _config_findings(path: Path | None, env: Mapping[str, str]) -> tuple[list[Fi
     if file is None:
         return [
             Finding(
-                "info", "Config file", "none found: defaults are used", "mediaguru init (or config init) writes one"  # noqa: E501
+                "info",
+                "Config file",
+                "none found: defaults are used",
+                "mediaguru init (or config init) writes one",
             )
         ], Settings.load(None, env)
     try:
@@ -256,7 +259,10 @@ def _platform_findings(settings: Settings) -> list[Finding]:
         elif token.expired() and not token.refresh_token:
             out.append(
                 Finding(
-                    "warn", f"{title} authorization", "token expired and cannot be refreshed", f"mediaguru auth {name}"  # noqa: E501
+                    "warn",
+                    f"{title} authorization",
+                    "token expired and cannot be refreshed",
+                    f"mediaguru auth {name}",
                 )
             )
         else:
@@ -309,11 +315,17 @@ def _provider_finding(
         status = next((s for s in statuses if s.name == name), None)
         if name is None or status is None:
             return Finding(
-                "error", title, f"{configured!r} ({source}) is an unknown {kind} provider", "fix or unset it"  # noqa: E501
+                "error",
+                title,
+                f"{configured!r} ({source}) is an unknown {kind} provider",
+                "fix or unset it",
             )
         if not status.available:
             return Finding(
-                "error", title, f"{name} ({source}) is not usable: {status.detail}", "fix it or choose another"  # noqa: E501
+                "error",
+                title,
+                f"{name} ({source}) is not usable: {status.detail}",
+                "fix it or choose another",
             )
         return Finding("ok", title, f"{name} ({source}) is usable")
     first = next((s for s in statuses if s.available), None)
@@ -374,7 +386,7 @@ def diagnose(
 
     Returns:
         Findings in the order they should be shown.
-    """
+    """  # noqa: E501
     env_file = env_file or Path(".env")
     env = {**read_dotenv(env_file), **os.environ} if env is None else env
     findings, settings = _config_findings(path, env)

@@ -68,8 +68,7 @@ class Token:
         return (time.time() if now is None else now) >= self.expires_at - EXPIRY_SKEW
 
     @classmethod
-    def from_response(cls, data: Mapping[str, object], *,
-            extra: dict[str, str] | None = None) -> Token:
+    def from_response(cls, data: Mapping[str, object], *, extra: dict[str, str] | None = None) -> Token:
         """Build a token from an OAuth token-endpoint JSON body.
 
         Args:

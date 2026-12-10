@@ -3,8 +3,8 @@
 A job is claimed (``pending`` -> ``running``, persisted) **before** it is posted, so no other worker
 or process picks it up. A failing job is marked ``failed`` (with the error in ``result``) and never
 stops the others (non-stop batch). A job that reached only some platforms is also ``failed`` and is
-**not** retried automatically, so nothing is posted twice; its per-platform ``result`` shows what 
-went out. A ``running`` job older than the stale timeout (the process died mid-post) is marked 
+**not** retried automatically, so nothing is posted twice; its per-platform ``result`` shows what
+went out. A ``running`` job older than the stale timeout (the process died mid-post) is marked
 ``failed`` and is never re-posted.
 """
 

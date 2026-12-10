@@ -67,7 +67,7 @@ class MediaGuru:
             settings: Settings; default :meth:`Settings.load`.
             store: Token store; default a file store in ``settings.data_dir``.
             http: Shared HTTP client (tests inject ``httpx.MockTransport``); default one client per call.
-        """
+        """  # noqa: E501
         self.settings = settings or Settings.load()
         self.store = store or TokenStore(self.settings.data_dir, self.settings.env)
         self.history = History(self.settings.data_dir)
@@ -85,7 +85,7 @@ class MediaGuru:
 
         Returns:
             The platform.
-        """
+        """  # noqa: E501
         if name not in self._platforms:
             self._platforms[name] = platforms.build(name, self.settings)
         return self._platforms[name]
@@ -197,7 +197,27 @@ class MediaGuru:
             raise ValidationError("threads are only supported on X (to=['x'])")
         if not text.strip():
             raise ValidationError("empty thread: give some text")
-        parts = [Post(text=chunk) for chunk in split_thread(text, limit=limit, length=x_weighted_length)]
+        chunks = split_thread(text, limit=limit, length=x_weighted_length)
+        return await self.apost_thread(chunks, dry_run=dry_run)
+
+    async def apost_thread(self, chunks: Sequence[str], *, dry_run: bool = False) -> list[Report]:
+        """Publish ready-made posts as a reply chain on X (no splitting, no counters added).
+
+        Args:
+            chunks: One text per post, in order (each must fit the X limit on its own).
+            dry_run: Validate every post and send nothing.
+
+        Returns:
+            One ``Report`` per post sent (all of them on a dry run); the chain stops at the first failure.
+
+        Raises:
+            ValidationError: No posts, or a post breaks a limit (nothing is sent).
+            AuthError: X is not authorized.
+            ConfigError: X credentials are missing.
+        """  # ruff: ignore[docstring-extraneous-exception]
+        parts = [Post(text=chunk) for chunk in chunks if chunk.strip()]
+        if not parts:
+            raise ValidationError("empty thread: give some text")
         x = self.platform("x")
         problems = [f"part {i}: {m}" for i, part in enumerate(parts, 1) for m in x.validate(part)]
         if problems:
@@ -222,7 +242,7 @@ class MediaGuru:
 
         Returns:
             ``ok=True`` when deleted, otherwise a sentinel with ``error``.
-        """
+        """  # noqa: E501
         p = self.platform(platform)
         self._require_token(platform)
         async with self._client() as http:
@@ -241,7 +261,7 @@ class MediaGuru:
         Returns:
             ``{platform: {"credentials": bool, "authorized": bool, "account": {...}|None, "error": str|None}}``.
             Never raises.
-        """
+        """  # noqa: E501
         out: dict[str, dict[str, object]] = {}
         async with self._client() as http:
             for name in self.settings.platforms:
@@ -302,7 +322,7 @@ class MediaGuru:
 
         Raises:
             AuthError: Unknown/expired state, or the platform rejected the code.
-        """
+        """  # noqa: E501
         pending = self._pending.pop(state, None)
         if pending is None or pending[0] != platform or time.time() - pending[2] >= PENDING_TTL:
             raise AuthError("unknown or expired authorization state; start again")
@@ -325,6 +345,10 @@ class MediaGuru:
     def thread(self, text: str, **kwargs: Any) -> list[Report]:
         """Blocking :meth:`athread`."""
         return _run(self.athread(text, **kwargs))
+
+    def post_thread(self, chunks: Sequence[str], **kwargs: Any) -> list[Report]:
+        """Blocking :meth:`apost_thread`."""
+        return _run(self.apost_thread(chunks, **kwargs))
 
     def delete(self, platform: str, post_id: str) -> PostResult:
         """Blocking :meth:`adelete`."""
@@ -369,7 +393,7 @@ class MediaGuru:
 
         Raises:
             AuthError: Not authorized, or expired/rejected and not refreshable.
-        """
+        """  # noqa: E501
         token = self.store.get(p.name)
         if token is None:
             raise AuthError(f"{p.name} is not authorized; run `mediaguru auth {p.name}`")  # noqa: TRY003
@@ -378,7 +402,7 @@ class MediaGuru:
         if not token.refresh_token:
             raise AuthError(f"{p.title} token expired and cannot be refreshed; run `mediaguru auth {p.name}`")  # noqa: TRY003
         lock = _refresh_lock(p.name)
-        while not lock.acquire(blocking=False):  # noqa: ASYNC110
+        while not lock.acquire(blocking=False):  # ruff: ignore[async-busy-wait]
             await asyncio.sleep(_REFRESH_POLL)
         try:
             current = self.store.get(p.name) or token  # another task/thread may have refreshed already

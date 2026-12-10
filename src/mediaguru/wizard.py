@@ -97,11 +97,9 @@ def change_rows(old: dict[str, Any], new: dict[str, Any]) -> list[tuple[str, str
     def walk(prefix: str, before: Any, after: Any) -> None:
         if isinstance(after, dict):
             for key in after:
-                walk(f"{prefix}{key}.", before.get(key) 
-                    if isinstance(before, dict) else None, after[key])
+                walk(f"{prefix}{key}.", before.get(key) if isinstance(before, dict) else None, after[key])
         elif before != after:
-            rows.append((prefix.rstrip("."), "-" if before is None \
-                else json.dumps(before), json.dumps(after)))
+            rows.append((prefix.rstrip("."), "-" if before is None else json.dumps(before), json.dumps(after)))
 
     walk("", old, new)
     return rows
@@ -124,6 +122,5 @@ def parse_languages(text: str) -> tuple[str, ...]:
         return ()
     bad = [p for p in parts if not _LANGUAGE.match(p)]
     if bad:
-        raise ValidationError(f"invalid language tag(s) {', '.join(bad)} "  # noqa: TRY003
-                "(expected e.g. pt-BR, en-US)")
+        raise ValidationError(f"invalid language tag(s) {', '.join(bad)} (expected e.g. pt-BR, en-US)")
     return tuple(dict.fromkeys(parts))

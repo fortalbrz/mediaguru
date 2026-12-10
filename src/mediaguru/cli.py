@@ -31,15 +31,7 @@ from rich.text import Text
 from mediaguru import files, wizard
 from mediaguru._version import __version__
 from mediaguru.client import MediaGuru
-from mediaguru.config import (
-    EXAMPLE_TOML,
-    LINKEDIN_LIMIT,
-    PLATFORMS,
-    X_LIMITS,
-    Settings,
-    find_config,
-    read_dotenv,
-)
+from mediaguru.config import EXAMPLE_TOML, LINKEDIN_LIMIT, PLATFORMS, X_LIMITS, Settings, find_config, read_dotenv
 from mediaguru.diagnose import Finding, diagnose as run_diagnose, has_errors, llm_info, probe_llm
 from mediaguru.drafting import Draft, DraftSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
@@ -79,7 +71,9 @@ DryOpt = Annotated[bool, typer.Option("--dry-run", help="Validate only; send not
 GenImageOpt = Annotated[
     str | None,
     typer.Option(
-        "--generate-image", "-g", help="Generate the image from this prompt with pyllmrouter (not with --media)."  # noqa: E501
+        "--generate-image",
+        "-g",
+        help="Generate the image from this prompt with pyllmrouter (not with --media).",
     ),
 ]
 MarkdownOpt = Annotated[bool, typer.Option("--markdown/--plain", help="Convert Markdown per platform.")]  # noqa: E501
@@ -201,6 +195,7 @@ CHAT_COMMANDS = (
         "publish the drafts (all, or only those matching the filters) after confirmation",
     ),
     ("/dry [x|linkedin] [lang ...]", "validate against the platforms, send nothing"),
+    ("/thread [on|off]", "draft the X post as a thread (x_thread_prompt) instead of a single post (x_prompt)"),
     ("/image PATH | gen [prompt] | off", "attach a file or a generated image (pyllmrouter) to every post"),
     ("/help", "show this help"),
     ("/quit", "leave"),
@@ -249,9 +244,16 @@ def _show_drafts(drafts: list[Draft]) -> None:
     """Print one panel per draft: platform, language, length/limit, problems."""
     for d in drafts:
         color = PLATFORM_STYLE.get(d.platform, "white")
-        title = Text.assemble((d.platform.upper(), f"bold {color}"), (f"  {d.language}" if d.language else "", "bold"))
+        title = Text.assemble(
+            (d.platform.upper() + (" THREAD" if d.thread else ""), f"bold {color}"),
+            (f"  {d.language}" if d.language else "", "bold"),
+        )
         usage = Text(f"{d.length}/{d.limit}", style="green" if d.ok else "bold red")
         body = Text(d.text)
+        if d.thread:
+            body = Text("\n\n").join(
+                Text.assemble((f"{i}/{len(d.parts)} ", "dim"), tweet) for i, tweet in enumerate(d.parts, 1)
+            )
         for problem in d.problems:
             body.append(f"\n! {problem}", style="red")
         out.print(
@@ -293,8 +295,7 @@ def _image_command(mg: MediaGuru, session: DraftSession, image: _ChatImage, arg:
     word, _, rest = arg.partition(" ")
     if not arg:
         out.print(
-            f"image: {image.path}" if image.path else \
-                "image: none (/image PATH, /image gen [prompt])", highlight=False
+            f"image: {image.path}" if image.path else "image: none (/image PATH, /image gen [prompt])", highlight=False
         )
     elif word == "off" and not rest:
         image.path = image.alt = None
@@ -303,8 +304,7 @@ def _image_command(mg: MediaGuru, session: DraftSession, image: _ChatImage, arg:
         prompt = (
             rest.strip()
             or session.image_prompt
-            or (f"An eye-catching illustration for a social media post about: {last}. "
-                "No text in the image.")
+            or (f"An eye-catching illustration for a social media post about: {last}. No text in the image.")
         )
         image.path, image.alt = _make_image(mg.settings, prompt)
     else:
@@ -342,8 +342,14 @@ def _publish_drafts(  # noqa: PLR0913
     ok = True
     for d in chosen:
         extra: dict[str, Any] = {"alt": image.alt} if image.path and image.alt else {}
-        report = mg.post(d.text, [image.path] if image.path else None, to=[d.platform], dry_run=dry_run, **extra)
-        for r in report.results:
+        if d.thread:
+            reports = mg.post_thread(d.parts, dry_run=dry_run)
+            results = [r for rep in reports for r in rep.results]
+            ok = ok and len(reports) == len(d.parts) and all(rep.ok for rep in reports)
+        else:
+            report = mg.post(d.text, [image.path] if image.path else None, to=[d.platform], dry_run=dry_run, **extra)
+            results = list(report.results)
+        for r in results:
             ok = ok and r.ok
             mark = "[bold green]OK[/]" if r.ok else "[bold red]FAILED[/]"
             detail = "dry-run" if r.dry_run else r.url or r.error or ""
@@ -353,7 +359,7 @@ def _publish_drafts(  # noqa: PLR0913
 
 @app.command()
 @_guard
-def chat(
+def chat(  # ruff: ignore[too-many-branches]
     ctx: typer.Context,
     *,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before /post.")] = False,
@@ -362,7 +368,7 @@ def chat(
     mg = _mg(ctx)
     session = DraftSession(mg.settings)
     drafts: list[Draft] = []
-    image, last = _ChatImage(), ""
+    image, last, thread_mode = _ChatImage(), "", False
     all_ok = True
     out.print(_chat_banner(mg.settings))
     while True:
@@ -378,6 +384,10 @@ def chat(
                 out.print(_chat_help())
             elif cmd in {"/post", "/dry"}:
                 all_ok = _publish_drafts(mg, drafts, tokens, dry_run=cmd == "/dry", yes=yes, image=image) and all_ok
+            elif cmd == "/thread":
+                arg = tokens[0].lower() if tokens else ""
+                thread_mode = arg == "on" if arg in {"on", "off"} else not thread_mode
+                out.print(f"X drafts are now {'a thread' if thread_mode else 'a single post'}")
             elif cmd == "/image":
                 try:
                     _image_command(mg, session, image, line.partition(" ")[2].strip(), last)
@@ -388,7 +398,7 @@ def chat(
             continue
         try:
             with out.status("[cyan]drafting...[/cyan]", spinner="dots"):
-                drafts = asyncio.run(session.adraft(line))
+                drafts = asyncio.run(session.adraft(line, thread=thread_mode))
         except MediaGuruError as exc:
             err.print(f"[red]{exc}[/red]")
             continue
@@ -527,7 +537,9 @@ def _ask_llm(document: dict[str, Any], settings: Settings) -> None:
             break
         except ValidationError as exc:
             err.print(f"[red]{exc}[/]")
-    while (tier := _ask("X account tier (free = 280 characters, premium = 25000)", settings.x_tier)) not in X_LIMITS:
+    while (
+        tier := _ask("X account tier (free = 280 characters, pro = 4000, premium = 25000)", settings.x_tier)
+    ) not in X_LIMITS:
         err.print(f"[red]choose from: {', '.join(X_LIMITS)}[/]")
     image = typer.confirm("Create an image for the posts?", default=settings.create_image)
     wizard.set_key(document, "llm.languages", list(languages) or None)
@@ -540,10 +552,14 @@ def _ask_llm(document: dict[str, Any], settings: Settings) -> None:
             usable = ", ".join(s.name for s in probe.images if s.available) or "none"
             out.print(f"[dim]usable image providers here: {escape(usable)}[/]")
         wizard.set_key(
-            document, "llm.image_provider", _clearable("Image provider (auto = detect)", settings.image_provider)
+            document,
+            "llm.image_provider",
+            _clearable("Image provider (auto = detect)", settings.image_provider),
         )
         wizard.set_key(
-            document, "llm.image_model", _clearable("Image model (Enter = provider default)", settings.image_model)
+            document,
+            "llm.image_model",
+            _clearable("Image model (Enter = provider default)", settings.image_model),
         )
 
 
@@ -590,7 +606,7 @@ def init(
         raise typer.Exit(1) from None
 
 
-def _run_init(ctx: typer.Context, env_file: Path, *, dry_run: bool) -> None:  # noqa: C901, PLR0912, PLR0915
+def _run_init(ctx: typer.Context, env_file: Path, *, dry_run: bool) -> None:  # ruff: ignore[too-many-branches]
     """The wizard of :func:`init`."""
     stored = read_dotenv(env_file)
     env = {**stored, **os.environ}
@@ -665,7 +681,7 @@ def _on_url_kwargs(settings: Settings, platform: str) -> dict[str, Any]:
         err.print(f"Register this redirect URI in the developer console: {redirect}", soft_wrap=True)
         err.print(f"Authorize at: {url}", soft_wrap=True)
 
-    from mediaguru.oauth import run_local_auth
+    from mediaguru.oauth import run_local_auth  # noqa: PLC0415
 
     if "on_url" in inspect.signature(run_local_auth).parameters:
         return {"on_url": on_url}
@@ -859,7 +875,7 @@ def delete(
 ) -> None:
     """Delete a post this account published."""
     if platform not in PLATFORMS:
-        raise ValidationError(f"unknown platform {platform!r}; expected one of {PLATFORMS}")
+        raise ValidationError(f"unknown platform {platform!r}; expected one of {PLATFORMS}")  # noqa: TRY003
     result = _mg(ctx).delete(platform, post_id)
     _emit(result.to_dict()) if _json(ctx) else _show_report(Report((result,)))
     _exit_for(result.ok)

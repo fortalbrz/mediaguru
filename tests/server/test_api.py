@@ -427,3 +427,15 @@ def test_publish_dry_run_does_not_generate(client: TestClient, gen: list[str]) -
     assert res.status_code == 200
     assert gen == []
     assert "generated_image" not in res.json()
+
+
+def test_api_draft_thread_returns_tweets(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    use_llm(monkeypatch, "===LINKEDIN===\nli\n===X===\nhook\n---\nsecond\n")
+    res = client.post("/draft", json={"instruction": "market risk", "thread": True})
+    assert res.status_code == 200
+    assert res.json()["posts"][1]["parts"] == ["hook", "second"]
+
+
+def test_api_draft_thread_must_be_boolean(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    use_llm(monkeypatch, GOOD)
+    assert client.post("/draft", json={"instruction": "x", "thread": "yes"}).status_code == 422

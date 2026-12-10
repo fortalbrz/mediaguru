@@ -263,3 +263,12 @@ async def test_publish_post_generation_failure_is_a_dict(mg: MediaGuru, gen: lis
     assert out["ok"] is False
     assert "image generation failed" in out["error"]
     assert fake_published(mg) == 0
+
+
+async def test_draft_post_thread(mg: MediaGuru, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "mediaguru.drafting.default_chat",
+        lambda _s: FakeChat("===LINKEDIN===\nli\n===X===\nhook\n---\nsecond\n"),
+    )
+    out = await call(mg, "draft_post", {"instruction": "market risk", "thread": True})
+    assert out["posts"][1]["parts"] == ["hook", "second"]

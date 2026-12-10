@@ -31,7 +31,11 @@ DEFAULT_X_SCOPES = ("tweet.read", "tweet.write", "users.read", "media", "offline
 DEFAULT_LINKEDIN_SCOPES = ("openid", "profile", "w_member_social")
 DEFAULT_LINKEDIN_VERSION = "202611"  # YYYYMM; LinkedIn sunsets versions after ~12 months.
 LINKEDIN_LIMIT = 3000  # characters of a LinkedIn post (always enforced, also when drafting)
-X_LIMITS = {"free": 280, "premium": 25000}  # weighted characters per X account tier (premium: see api-reference.md)
+X_LIMITS = {
+    "free": 280,
+    "pro": 4000,
+    "premium": 25000,
+}  # weighted characters per X account tier (pro/premium: see api-reference.md)
 _LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")  # BCP-47 subset: "pt", "pt-BR"
 
 
@@ -62,14 +66,15 @@ scopes = ["openid", "profile", "w_member_social"]
 # model = ""                       # unset: the provider's default
 languages = ["pt-BR", "en-US"]     # one post per language and platform; the first is the primary language
 # linkedin_prompt = "..."          # style instructions (the 3000-character limit is always enforced)
-# x_prompt = "..."                 # style instructions
-x_tier = "free"                    # "free" (280 characters) or "premium" (25000)
+# x_prompt = "..."                 # style instructions for a regular X post
+# x_thread_prompt = "..."          # style instructions for an X thread (`/thread` in chat, "thread": true in REST/MCP)
+x_tier = "free"                    # "free" (280 characters), "pro" (4000 characters) or "premium" (25000)
 image = false                      # true: the LLM also writes an image prompt; `mediaguru chat` generates it
 # image_provider = "gemini"        # pyllmrouter image provider: gemini, openai, antigravity, claude, codex, diffusers
 # image_model = ""                 # unset: the provider's default
 # Unset provider/model/image_* keys are left to pyllmrouter's own variables (LLMROUTER_PROVIDER, CLAUDE_MODEL,
 # GEMINI_MODEL, LLMROUTER_IMAGE_PROVIDER, GEMINI_IMAGE_MODEL, OPENAI_IMAGE_MODEL ...), see .env.example.
-"""
+"""  # noqa: E501
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +108,8 @@ class Settings:
         llm_model: Model of that provider (None: its default).
         linkedin_prompt: Style prompt for LinkedIn drafts (None: built-in default).
         x_prompt: Style prompt for X drafts (None: built-in default).
-        x_tier: ``"free"`` (280) or ``"premium"`` (25000) X characters.
+        x_thread_prompt: Style prompt for X thread drafts (None: built-in default).
+        x_tier: ``"free"`` (280), ``"pro"`` (4000) or ``"premium"`` (25000) X characters.
         create_image: Whether drafting also asks for an image prompt (chat then generates the picture).
         image_provider: ``pyllmrouter`` image provider (None: its own environment/auto-detection).
         image_model: Model of that image provider (None: its default / ``*_IMAGE_MODEL``).
@@ -126,6 +132,7 @@ class Settings:
     llm_model: str | None = None
     linkedin_prompt: str | None = None
     x_prompt: str | None = None
+    x_thread_prompt: str | None = None
     x_tier: str = "free"
     create_image: bool = False
     image_provider: str | None = None
@@ -324,6 +331,7 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
         llm_model=str(llm["model"]) if llm.get("model") else None,
         linkedin_prompt=str(llm["linkedin_prompt"]) if llm.get("linkedin_prompt") else None,
         x_prompt=str(llm["x_prompt"]) if llm.get("x_prompt") else None,
+        x_thread_prompt=str(llm["x_thread_prompt"]) if llm.get("x_thread_prompt") else None,
         x_tier=x_tier,
         create_image=image,
         image_provider=str(llm["image_provider"]) if llm.get("image_provider") else None,

@@ -139,7 +139,7 @@ port = 8083
 version = "202611"
 [llm]                                  # LLM drafting, see "Draft posts with an LLM"
 languages = ["pt-BR", "en-US"]
-x_tier = "free"                        # or "premium"
+x_tier = "free"                        # "free", "pro" or "premium"
 ```
 
 Environment variables:
@@ -273,8 +273,9 @@ Settings in the `[llm]` section of `mediaguru.toml`:
 |---|---|---|
 | `languages` | e.g. `["pt-BR", "en-US"]`. The first is the primary language; the post is localized (not translated word for word) for every other one, as a native of that country would write it. Each language yields its own post on each platform | `[]`: one post per platform, in the language you write in |
 | `linkedin_prompt` | style instructions for LinkedIn | built-in professional prompt |
-| `x_prompt` | style instructions for X | built-in informal prompt |
-| `x_tier` | `"free"` (280 characters) or `"premium"` (25000) | `"free"` |
+| `x_prompt` | style instructions for a regular X post | built-in informal prompt |
+| `x_thread_prompt` | style instructions for an X thread (`/thread` in the chat, `"thread": true` in REST/MCP) | built-in thread prompt |
+| `x_tier` | `"free"` (280 characters), `"pro"` (4000 characters) or `"premium"` (25000) | `"free"` |
 | `image` | `true`: the LLM also writes an image prompt for the posts and `mediaguru chat` generates the picture with it (see [Images](#images)) | `false` |
 | `provider`, `model` | `pyllmrouter` chat provider and model | unset: pyllmrouter's own variables, else auto-detect |
 | `image_provider`, `image_model` | `pyllmrouter` image provider (`gemini`, `openai`, `antigravity`, `claude`, `codex`, `diffusers`) and model | unset: pyllmrouter's own variables, else the first usable backend |
@@ -300,6 +301,7 @@ goes to every post of the batch):
 | Where | Use a file | Generate |
 |---|---|---|
 | `mediaguru post` | `--media PATH` | `--generate-image "a red lighthouse at dawn"` (`-g`; alt text defaults to the prompt; `--dry-run` does not generate) |
+| `mediaguru chat` | `/thread [on\|off]` | draft the X post as a thread (tweets split by `---`, each within the X limit; published as a reply chain, no image) using `x_thread_prompt` instead of `x_prompt` |
 | `mediaguru chat` | `/image PATH` | `/image gen [prompt]` (no prompt: the image prompt the LLM wrote, else one built from your last message); `/image` shows it, `/image off` removes it. With `[llm] image = true` the picture is generated automatically after every draft |
 | `POST /publish` | multipart `image` / `video` | form field `generate_image` (prompt) |
 | MCP `publish_post` | `image_path` | `generate_image` (prompt) |
@@ -321,7 +323,7 @@ mediaguru serve api            # http://127.0.0.1:8083   (no OpenAPI/Swagger pag
 |---|---|
 | `GET /x/auth`, `GET /linkedin/auth` | start OAuth (no `code`) / finish it (OAuth redirect URI) |
 | `POST /publish` | multipart: `text`, `platforms=x,linkedin`, `alt`, `visibility`, `dry_run`, `markdown` (default true), `image`, `video`, `generate_image` (prompt of an image to generate; not with `image`/`video`) |
-| `POST /draft` | JSON `{"instruction": "create a post about market risk management"}`: LLM drafts per platform and language, nothing is published (needs `mediaguru[llm]`) |
+| `POST /draft` | JSON `{"instruction": "create a post about market risk management", "thread": false}`: LLM drafts per platform and language, nothing is published (needs `mediaguru[llm]`) |
 | `GET /status`, `GET /history`, `GET /health` | |
 | `DELETE /{platform}/posts/{id}` | |
 

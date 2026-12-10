@@ -6,11 +6,11 @@ Install: `pip install "mediaguru[all] @ git+https://github.com/fortalbrz/mediagu
 
 Surfaces: SDK (`MediaGuru`, `Post`, `Media`, `PostResult`, `Report`, `Settings`), CLI `mediaguru`, REST API (FastAPI) and MCP server (FastMCP, streamable HTTP at `/mcp`), both served by waitress through a2wsgi (`mediaguru serve api|mcp`, loopback by default).
 
-Platforms: X (OAuth 2.0 PKCE, 280 weighted characters, 4 images or 1 GIF or 1 video, threads; premium tier 25000 via `[llm] x_tier`) and LinkedIn (OAuth 2.0 code flow, `/rest/posts`, 3000 characters, 1..20 images or 1 video). Emoji count as 2 on X, URLs as 23.
+Platforms: X (OAuth 2.0 PKCE, 280 weighted characters, 4 images or 1 GIF or 1 video, threads; `[llm] x_tier`: free 280, pro 4000, premium 25000) and LinkedIn (OAuth 2.0 code flow, `/rest/posts`, 3000 characters, 1..20 images or 1 video). Emoji count as 2 on X, URLs as 23.
 
 Secrets only in environment variables (`X_CLIENT_ID`, `X_CLIENT_SECRET`, `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, optional `MEDIAGURU_API_KEY`); tokens only in `<data_dir>/tokens.json`; neither is ever logged or returned. `./.env` is read; real environment variables win.
 
-Configuration: `mediaguru.toml` (`--config`, `$MEDIAGURU_CONFIG`, `./mediaguru.toml`, `~/.mediaguru/config.toml`): `platforms`, `data_dir`, `[server]`, `[http]`, `[x]`, `[linkedin]`, `[llm]` (languages, provider, model, image, image_provider, image_model, linkedin_prompt, x_prompt, x_tier). Unset `[llm]` provider/model keys fall back to pyllmrouter's own environment variables. Template: `mediaguru.example.toml`, `.env.example`.
+Configuration: `mediaguru.toml` (`--config`, `$MEDIAGURU_CONFIG`, `./mediaguru.toml`, `~/.mediaguru/config.toml`): `platforms`, `data_dir`, `[server]`, `[http]`, `[x]`, `[linkedin]`, `[llm]` (languages, provider, model, image, image_provider, image_model, linkedin_prompt, x_prompt, x_thread_prompt, x_tier). Unset `[llm]` provider/model keys fall back to pyllmrouter's own environment variables. Template: `mediaguru.example.toml`, `.env.example`.
 
 LLM drafting: one instruction produces a professional LinkedIn post and an informal X post (both emoji-rich), one pair per configured language (the first language is primary, the others are localized for a native of that country, not translated). The limits are always enforced and appended to the prompt by code; a too-long post is sent back once to be shortened, then flagged, never truncated. Drafting never publishes; `mediaguru chat` publishes only on `/post`.
 

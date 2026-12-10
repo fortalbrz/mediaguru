@@ -76,7 +76,7 @@ def dump_toml(document: Mapping[str, Any], header: str = "") -> str:
 
     Raises:
         TypeError: A value TOML cannot hold here (None, a list of tables ...).
-    """
+    """  # ruff: ignore[docstring-extraneous-exception]
     lines = [f"# {header}", ""] if header else []
 
     def table(name: str, data: Mapping[str, Any]) -> None:

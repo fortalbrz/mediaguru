@@ -198,6 +198,7 @@ def test_draft_to_dict() -> None:
         "limit": 280,
         "ok": True,
         "problems": [],
+        "parts": [],
     }
     assert dataclasses.replace(d, problems=("bad",)).ok is False
 
@@ -302,3 +303,70 @@ async def test_image_prompt_survives_the_shorten_retry() -> None:
     s = session(chat, create_image=True)
     await s.adraft("risk")
     assert s.image_prompt == "new"
+
+
+# -- threads ---------------------------------------------------------------------------------------------------
+
+THREAD_REPLY = "===LINKEDIN===\nli\n===X===\nhook 🔥\n---\nsecond idea\n\n---\nlast one 🚀\n"
+
+
+def test_split_tweets_drops_empty_pieces() -> None:
+    assert drafting.split_tweets("a\n---\n\n----\n b \n---") == ("a", "b")
+
+
+async def test_thread_turn_uses_the_thread_prompt_and_splits_tweets() -> None:
+    chat = FakeChat(THREAD_REPLY)
+    drafts = await session(chat, x_thread_prompt="Tell a story.").adraft("risk", thread=True)
+    assert "THREAD" in chat.prompts[0]
+    assert "Tell a story." in chat.prompts[0]
+    assert drafts[0].parts == ()
+    x = drafts[1]
+    assert x.thread
+    assert x.parts == ("hook 🔥", "second idea", "last one 🚀")
+    assert x.ok
+    assert x.to_dict()["parts"] == ["hook 🔥", "second idea", "last one 🚀"]
+
+
+async def test_thread_default_prompt_and_regular_turn_after_a_thread() -> None:
+    chat = FakeChat(THREAD_REPLY, reply())
+    s = session(chat)
+    await s.adraft("risk", thread=True)
+    assert drafting.DEFAULT_X_THREAD_PROMPT in chat.prompts[0]
+    drafts = await s.adraft("now a single post")
+    assert "single post, not a thread" in chat.prompts[1]
+    assert not drafts[1].thread
+
+
+async def test_regular_turn_never_mentions_the_thread_prompt() -> None:
+    chat = FakeChat(reply())
+    await session(chat, x_thread_prompt="Tell a story.").adraft("risk")
+    assert "Tell a story." not in chat.system + chat.prompts[0]
+
+
+async def test_thread_tweets_are_checked_one_by_one() -> None:
+    chat = FakeChat(
+        f"===LINKEDIN===\nli\n===X===\nok\n---\n{'a' * 300}\n", f"===LINKEDIN===\nli\n===X===\nok\n---\n{'a' * 300}\n"
+    )
+    drafts = await session(chat).adraft("risk", thread=True)
+    assert len(chat.prompts) == 2  # one shorten retry
+    assert drafts[1].problems
+    assert drafts[1].problems[0].startswith("tweet 2:")
+    assert drafts[1].length > 280
+
+
+async def test_thread_with_a_single_tweet_is_flagged() -> None:
+    chat = FakeChat(reply(), reply())
+    drafts = await session(chat).adraft("risk", thread=True)
+    assert any("at least 2 tweets" in p for p in drafts[1].problems)
+
+
+async def test_thread_is_ignored_without_x() -> None:
+    chat = FakeChat("===LINKEDIN===\nli\n")
+    drafts = await session(chat, platforms=("linkedin",)).adraft("risk", thread=True)
+    assert [d.thread for d in drafts] == [False]
+    assert "THREAD" not in chat.prompts[0]
+
+
+def test_one_shot_draft_accepts_thread() -> None:
+    drafts = drafting.draft(Settings(env={}), "risk", lambda _s: FakeChat(THREAD_REPLY), thread=True)
+    assert drafts[1].thread

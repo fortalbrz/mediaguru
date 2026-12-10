@@ -152,14 +152,14 @@ def _add_routes(app: FastAPI, mg: MediaGuru, settings: Settings) -> None:
 
     @app.post("/draft")
     async def draft(request: Request) -> dict[str, object]:
-        """Draft posts with the LLM (JSON ``{"instruction": "..."}``); nothing is published."""
+        """Draft posts with the LLM (JSON ``{"instruction": "...", "thread": false}``); nothing is published."""
         try:
             body = await request.json()
         except ValueError as exc:
             raise ValidationError("body must be JSON") from exc
         if not isinstance(body, dict):
             raise ValidationError("body must be a JSON object")
-        return await routes.draft(mg, body.get("instruction"))
+        return await routes.draft(mg, body.get("instruction"), body.get("thread", False))
 
 
 TRUE = frozenset({"1", "true", "yes", "on"})

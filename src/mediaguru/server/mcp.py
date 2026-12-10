@@ -174,13 +174,14 @@ def _add_tools(mcp: FastMCP, mg: MediaGuru, media_dir: Path | None = None) -> No
 
     @mcp.tool
     @_guard
-    async def draft_post(instruction: str) -> dict[str, Any]:
+    async def draft_post(instruction: str, thread: bool = False) -> dict[str, Any]:
         """Draft LinkedIn and X posts (one per configured language) with the LLM. Publishes nothing.
 
         Args:
             instruction: What to write about, e.g. "create a post about market risk management".
+            thread: True to draft the X post as a thread (each tweet in ``parts``) instead of a single post.
         """
-        return await routes.draft(mg, instruction)
+        return await routes.draft(mg, instruction, thread)
 
     @mcp.tool
     def preview_post(text: str, platforms: list[str] | None = None) -> dict[str, Any]:

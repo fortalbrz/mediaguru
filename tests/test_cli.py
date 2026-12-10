@@ -467,7 +467,7 @@ class FakeSession:
         self.settings = settings
         self.image_prompt = FakeSession.image_prompt
 
-    async def adraft(self, instruction: str) -> list[Draft]:
+    async def adraft(self, instruction: str, *, thread: bool = False) -> list[Draft]:
         FakeSession.instructions.append(instruction)
         if FakeSession.raise_exc:
             raise FakeSession.raise_exc
@@ -750,3 +750,48 @@ def test_status_without_pyllmrouter(monkeypatch: pytest.MonkeyPatch) -> None:
     res = run("status")
     assert res.exit_code == 0
     assert "not installed" in res.output
+
+
+def thread_drafts() -> list[Draft]:
+    return [
+        Draft("linkedin", None, "li", 2, 3000),
+        Draft("x", None, "t1\n---\nt2", 2, 280, parts=("t1", "t2")),
+    ]
+
+
+def test_chat_thread_toggle_is_passed_to_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[bool] = []
+
+    async def adraft(  # ruff: ignore[unused-async]
+        self: FakeSession, instruction: str, *, thread: bool = False
+    ) -> list[Draft]:
+        seen.append(thread)
+        return FakeSession.result
+
+    monkeypatch.setattr(FakeSession, "adraft", adraft)
+    res = runner.invoke(cli.app, ["chat"], input="a\n/thread\nb\n/thread off\nc\n/thread on\nd\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert seen == [False, True, False, True]
+    assert "a thread" in res.output
+    assert "a single post" in res.output
+
+
+def test_chat_shows_and_publishes_a_thread_as_a_reply_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeSession.result = thread_drafts()
+    sent: list[tuple[str, ...]] = []
+
+    class Mg:
+        settings = Settings(env={})
+
+        def post(self, text: str, media: object = None, **kw: object) -> Report:
+            return Report((PostResult("linkedin", ok=True, url="u"),))
+
+        def post_thread(self, parts: tuple[str, ...], **kw: object) -> list[Report]:
+            sent.append(tuple(parts))
+            return [Report((PostResult("x", ok=True, url=f"u{i}"),)) for i, _ in enumerate(parts)]
+
+    monkeypatch.setattr(cli, "_mg", lambda _ctx: Mg())
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/thread on\n/post\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "THREAD" in res.output
+    assert sent == [("t1", "t2")]

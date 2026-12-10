@@ -73,7 +73,7 @@ def style_text(text: str, style: str) -> str:
 
     Raises:
         ValidationError: Unknown ``style``.
-    """
+    """  # noqa: E501
     if style not in _TABLES:
         raise ValidationError(f"unknown style {style!r}; expected one of {sorted(_TABLES)}")  # noqa: TRY003
     return text.translate(_TABLES[style])
@@ -159,7 +159,11 @@ def split_thread(text: str, *, limit: int = 280, length: Callable[[str], int] = 
 
 
 def _pack(
-    units: list[str], sep: str, budget: int, length: Callable[[str], int], deeper: Callable[..., list[str]]  # noqa: E501
+    units: list[str],
+    sep: str,
+    budget: int,
+    length: Callable[[str], int],
+    deeper: Callable[..., list[str]],
 ) -> list[str]:
     """Greedily join ``units`` with ``sep``; units that alone exceed ``budget`` go to ``deeper``."""
     chunks: list[str] = []

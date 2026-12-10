@@ -231,3 +231,11 @@ def test_read_dotenv_empty_value_with_comment_is_empty(tmp_path: Path) -> None:
     f = tmp_path / ".env"
     f.write_text('A=   # unset on purpose\nB = x # c\nC="#kept"\nD=a#b\n', encoding="utf-8")
     assert read_dotenv(f) == {"A": "", "B": "x", "C": "#kept", "D": "a#b"}
+
+
+def test_x_thread_prompt_and_pro_tier(tmp_path: Path) -> None:
+    cfg = write(tmp_path / "c.toml", '[llm]\nx_tier = "pro"\nx_thread_prompt = "Story mode."\n')
+    s = Settings.load(cfg, env={})
+    assert s.x_thread_prompt == "Story mode."
+    assert s.x_limit == 4000
+    assert Settings.load(None, env={}).x_thread_prompt is None

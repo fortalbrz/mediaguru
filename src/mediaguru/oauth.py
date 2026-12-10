@@ -42,7 +42,7 @@ def new_state() -> str:
 
     Returns:
         URL-safe random string (well under X's 500 character limit).
-    """
+    """  # noqa: E501
     return secrets.token_urlsafe(24)
 
 
@@ -51,7 +51,7 @@ def pkce_pair() -> tuple[str, str]:
 
     Returns:
         The verifier (kept locally) and its base64url SHA-256 challenge (sent to the platform).
-    """
+    """  # noqa: E501
     verifier = secrets.token_urlsafe(64)
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
@@ -98,7 +98,7 @@ def _make_handler(
             self.end_headers()
             self.wfile.write(data)
 
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: object) -> None:  # ruff: ignore[builtin-argument-shadowing]
             """Silence the stdlib request log (the query string holds the code)."""
 
     return Handler
@@ -139,7 +139,7 @@ async def run_local_auth(
     platform: str,
     *,
     open_browser: bool = True,
-    timeout: float = 300.0,  #  public API; enforced with asyncio.wait_for below  # noqa: ASYNC109
+    timeout: float = 300.0,  # public API; enforced with asyncio.wait_for below  # ruff: ignore[async-function-with-timeout]
     on_url: Callable[[str], None] | None = None,
 ) -> Token:
     """Authorize ``platform`` without any server of your own: loopback callback + browser.
@@ -164,7 +164,7 @@ async def run_local_auth(
     Raises:
         ConfigError: Credentials missing or the redirect URI cannot be bound.
         AuthError: Timeout, user denied access, state mismatch or the code was rejected.
-    """
+    """  # ruff: ignore[docstring-extraneous-exception]
     if mg.settings.redirect_override(platform):
         return await run_server_auth(mg, platform, open_browser=open_browser, timeout=timeout, on_url=on_url)
     req = mg.begin_auth(platform)
@@ -183,8 +183,7 @@ async def run_local_auth(
 
     path = urlsplit(mg.settings.redirect_uri(platform)).path
     server = _bind(mg, platform, _make_handler(path, req.state, deliver))
-    thread = threading.Thread(target=server.serve_forever, args=(_POLL,), 
-        name="mediaguru-oauth", daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(_POLL,), name="mediaguru-oauth", daemon=True)
     thread.start()
     try:
         await _announce(req.url, platform, open_browser=open_browser, on_url=on_url)
@@ -242,7 +241,7 @@ async def run_server_auth(
     platform: str,
     *,
     open_browser: bool = True,
-    timeout: float = 300.0,  # public API; enforced by the poll deadline  # noqa: ASYNC109
+    timeout: float = 300.0,  # public API; enforced by the poll deadline  # ruff: ignore[async-function-with-timeout]
     on_url: Callable[[str], None] | None = None,
 ) -> Token:
     """Authorize ``platform`` through the FastAPI server at ``<PLATFORM>_AUTHORIZED_REDIRECT_URL``.
@@ -267,7 +266,7 @@ async def run_server_auth(
         ConfigError: Credentials missing, the redirect URL is not a local http URL, the ``api`` extra is not
             installed, or the port is taken by another program.
         AuthError: Timeout before the token appeared.
-    """  #  AuthError comes from _wait_for_token  # noqa: E501
+    """  # ruff: ignore[docstring-extraneous-exception]  (AuthError comes from _wait_for_token)
     mg.settings.credentials(platform)  # fail fast: the server route would only answer an HTML error page
     uri = urlsplit(mg.settings.redirect_uri(platform))
     host = (uri.hostname or "").lower()
@@ -313,8 +312,7 @@ async def _wait_for_token(mg: MediaGuru, platform: str, before: Token | None, li
         async with asyncio.timeout(limit):
             while True:
                 current = mg.store.stored(platform)
-                if current is not None and (before is None
-                    or current.access_token != before.access_token):
+                if current is not None and (before is None or current.access_token != before.access_token):
                     return current
                 await asyncio.sleep(_POLL_TOKEN)
     except TimeoutError as exc:
@@ -337,7 +335,7 @@ async def _announce(
         open_browser: Open the default browser.
         on_url: Called with ``log_url or url``.
         log_url: Secret-free form of ``url`` for the callback and the log (default ``url``).
-    """
+    """  # noqa: E501
     shown = log_url or url
     if on_url is not None:
         on_url(shown)

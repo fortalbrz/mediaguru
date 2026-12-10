@@ -27,6 +27,7 @@ mg = MediaGuru()                      # Settings.load(): mediaguru.toml + enviro
 report = mg.post("Hello", media="chart.png", alt="Q3 chart", to=["x", "linkedin"], visibility="PUBLIC", dry_run=False)
 report = await mg.apost(Post(text="Hi"), dry_run=True)       # async, platforms published concurrently
 mg.thread(text) / await mg.athread(text)                      # split a long text into an X thread (exact weighted counting)
+mg.post_thread(["tweet 1", "tweet 2"]) / await mg.apost_thread(...)   # ready-made tweets as a reply chain, no splitting
 mg.delete("x", "1234567890") / await mg.adelete(...) -> PostResult
 mg.status() / await mg.astatus() -> {platform: {credentials, authorized, account, error}}
 mg.build_post(text, media, alt=..., visibility=..., reply_to=...) -> Post
@@ -39,8 +40,8 @@ Report(results) .ok (all succeeded) .any_ok  report["x"] -> PostResult  .to_dict
 Visibility: PUBLIC | CONNECTIONS (LinkedIn only; X posts are always public)
 Settings: immutable; Settings.load(path=None, env=None); fields host, port, public_url, timeout, data_dir, platforms,
   x_scopes, linkedin_scopes, linkedin_version, max_retries, media_dir, languages, llm_provider, llm_model, linkedin_prompt,
-  x_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
-Constants in mediaguru.config: PLATFORMS=("x","linkedin"), LINKEDIN_LIMIT=3000, X_LIMITS={"free":280,"premium":25000}
+  x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
+Constants in mediaguru.config: PLATFORMS=("x","linkedin"), LINKEDIN_LIMIT=3000, X_LIMITS={"free":280,"pro":4000 ,"premium":25000}
 
 Drafting and images (need mediaguru[llm]; never publish):
 from mediaguru.drafting import DraftSession, Draft, draft, ensure_valid, build_system, parse_reply, default_chat
@@ -64,7 +65,7 @@ exceptions into PostResult. CLI exit codes: 0 success, 1 at least one publish/de
 </errors>
 
 <limits>
-X: 280 weighted characters (`[llm] x_tier = "premium"` raises the validation limit to 25000; the 25000 figure is
+X: 280 weighted characters (`[llm] x_tier = "pro"` raises the validation limit to 4000, `"premium"` to 25000; both figures are
    UNVERIFIED in docs/api-reference.md). Weighting (twitter-text): Latin 1, emoji 2 (ZWJ adds nothing), CJK 2, URL 23,
    after NFC normalization. Media: up to 4 images (5 MB each) or 1 GIF (15 MB) or 1 video; alt text <= 1000.
 LinkedIn: 3000 characters commentary (UNVERIFIED soft limit; the server error is surfaced anyway); 1..20 images or 1 video
@@ -83,6 +84,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
   preview TEXT                             formatted text, weighted length and problems per platform, no network
   chat [--yes|-y]                          LLM chat that drafts posts and publishes on request:
         /post [x|linkedin] [lang ...]  publish (confirmation unless --yes)   /dry  validate only
+        /thread [on|off]                   draft the X post as a thread (x_thread_prompt) instead of one post (x_prompt)
         /image PATH | gen [prompt] | off   attach a file or a generated image   /help   /quit
   status                                   authorization + account per platform, mediaguru/pyllmrouter versions,
                                            LLM provider/model and image provider/model
@@ -104,7 +106,7 @@ mediaguru serve api -> http://127.0.0.1:8083 (no OpenAPI/Swagger pages)
 GET /x/auth, GET /linkedin/auth          start OAuth (no code) / finish it (the registered redirect URI)
 POST /publish                            multipart: text, platforms=x,linkedin, alt, visibility, dry_run, markdown (default true),
                                          image, video, generate_image (prompt; exclusive with image/video; dry_run does not generate)
-POST /draft                              JSON {"instruction": "..."} -> {"ok": true, "posts": [Draft...], "image_prompt"?}; publishes nothing
+POST /draft                              JSON {"instruction": "...", "thread": false} -> {"ok": true, "posts": [Draft...], "image_prompt"?}; publishes nothing
 GET /status, GET /history, GET /health   DELETE /{platform}/posts/{id}
 Protections: MEDIAGURU_API_KEY (Authorization: Bearer; also ?key= to start OAuth) mandatory off loopback; Host/Origin allowlist
 (403); OAuth callback bound to the initiating browser by a cookie; responses never contain tokens or client secrets.
@@ -116,7 +118,7 @@ mediaguru serve mcp -> streamable HTTP at http://127.0.0.1:8083/mcp (stateless, 
 Tools (never raise for expected problems: they return {"ok": false, "error": ...}):
   publish_post(text, platforms=None, image_path=None, alt=None, dry_run=False, markdown=True, generate_image=None)
   delete_post(platform, post_id)   status()   history(limit=20)   preview_post(text, platforms=None)
-  draft_post(instruction)          LLM drafts per platform and language; publishes nothing
+  draft_post(instruction, thread=False)   LLM drafts per platform and language; publishes nothing
 `[server] media_dir` confines image_path (and receives generated images). Same API key and Host/Origin rules as the REST API.
 </mcp_server>
 
@@ -131,7 +133,8 @@ data_dir, platforms = ["x","linkedin"]
        image (bool)                    the LLM also writes an ===IMAGE=== prompt and `mediaguru chat` generates the picture
        image_provider image_model      gemini | openai | antigravity | claude | codex | diffusers (unset: pyllmrouter's variables, else first usable)
        linkedin_prompt x_prompt        style instructions (limits are appended by code and cannot be removed)
-       x_tier                          "free" (280) | "premium" (25000)
+       x_thread_prompt                 style instructions used instead of x_prompt when the X post is a THREAD
+       x_tier                          "free" (280) | "pro" (4000) | "premium" (25000)
 A value set in mediaguru.toml is passed as an explicit argument to pyllmrouter and wins over its environment variables.
 Templates: mediaguru.example.toml, .env.example.
 </configuration>
@@ -160,6 +163,9 @@ Authorize: begin_auth -> state (+ PKCE verifier for X) -> browser -> redirect to
   `mediaguru auth` runs a one-shot loopback callback server (or reuses `serve api` when X/LINKEDIN_AUTHORIZED_REDIRECT_URL forces a path).
 Publish: validate every post (no network) -> fresh token (one refresh + retry on 401) -> concurrent platform publish -> history entry.
   `post`/`/publish` group platforms that end up with the same text, preflight-validate every group, then send.
+Threads: adraft(instruction, thread=True) asks for the X block as tweets separated by a line holding only `---`
+  (x_thread_prompt, every tweet within the X limit on its own); Draft.parts holds the tweets, Draft.length is the longest
+  one; publish with MediaGuru.post_thread(parts). LinkedIn stays one post. Images are not attached to threads.
 Drafting: DraftSession.adraft(instruction) -> one LLM call returns ===LINKEDIN[:lang]=== / ===X[:lang]=== blocks (+ ===IMAGE===
   when `[llm] image`) -> parse_reply -> Platform.validate each draft -> over-limit drafts get ONE shorten request -> still too
   long: flagged in Draft.problems (never truncated); ensure_valid() raises ValidationError listing them (REST/MCP);

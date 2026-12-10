@@ -55,8 +55,7 @@ def alt_for(prompt: str) -> str:
     return text if len(text) <= MAX_ALT else text[: MAX_ALT - 1].rstrip() + "…"
 
 
-async def agenerate_image(settings: Settings, prompt: str, *,
-        directory: Path | None = None) -> GeneratedFile:
+async def agenerate_image(settings: Settings, prompt: str, *, directory: Path | None = None) -> GeneratedFile:
     """Generate an image for ``prompt`` and save it.
 
     Args:
@@ -87,8 +86,7 @@ async def agenerate_image(settings: Settings, prompt: str, *,
     return GeneratedFile(path, image.provider, image.model, prompt.strip())
 
 
-def generate_image(settings: Settings, prompt: str, *, 
-        directory: Path | None = None) -> GeneratedFile:
+def generate_image(settings: Settings, prompt: str, *, directory: Path | None = None) -> GeneratedFile:
     """Synchronous :func:`agenerate_image`.
 
     Args:

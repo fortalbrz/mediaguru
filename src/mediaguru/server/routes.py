@@ -381,12 +381,13 @@ def preview(mg: MediaGuru, text: str, platforms: str | Sequence[str] | None = No
     return {"ok": all(v["ok"] for v in out.values()), "platforms": out}
 
 
-async def draft(mg: MediaGuru, instruction: object) -> dict[str, object]:
+async def draft(mg: MediaGuru, instruction: object, thread: object = False) -> dict[str, object]:
     """Draft one post per platform and language with the LLM. Nothing is published.
 
     Args:
         mg: Client (its settings select platforms, languages, tier and LLM).
         instruction: What to write about.
+        thread: Draft the X post as a thread (``[llm] x_thread_prompt``); its ``parts`` hold the tweets.
 
     Returns:
         ``{"ok": True, "posts": [{"platform", "language", "text", "length", "limit", "ok", "problems"}, ...]}``,
@@ -400,8 +401,10 @@ async def draft(mg: MediaGuru, instruction: object) -> dict[str, object]:
 
     if not isinstance(instruction, str):
         raise ValidationError("'instruction' must be a string")
+    if not isinstance(thread, bool):
+        raise ValidationError("'thread' must be true or false")
     session = DraftSession(mg.settings)
-    drafts = ensure_valid(await session.adraft(instruction))
+    drafts = ensure_valid(await session.adraft(instruction, thread=thread))
     out: dict[str, object] = {"ok": True, "posts": [d.to_dict() for d in drafts]}
     if session.image_prompt:
         out["image_prompt"] = session.image_prompt

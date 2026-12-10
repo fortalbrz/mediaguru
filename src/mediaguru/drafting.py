@@ -34,6 +34,13 @@ DEFAULT_X_PROMPT = (
     "X: an informal, punchy, conversational post: direct, a bit playful, one clear idea, optional hashtags. "  # noqa: E501
     "Use plenty of emoji."
 )
+DEFAULT_X_THREAD_PROMPT = (
+    "X thread: 3 to 8 tweets. The first tweet is a scroll-stopping hook; each next tweet carries one idea and moves "
+    "the story forward; the last one is a takeaway or call to action. Informal, punchy, conversational, plenty of "
+    "emoji, hashtags only in the last tweet."
+)
+THREAD_SEPARATOR = "---"
+_SEPARATOR = re.compile(r"^[ \t]*-{3,}[ \t]*$", re.MULTILINE)
 
 
 class ChatLike(Protocol):
@@ -65,6 +72,12 @@ class Draft:
     length: int
     limit: int
     problems: tuple[str, ...] = ()
+    parts: tuple[str, ...] = ()
+
+    @property
+    def thread(self) -> bool:
+        """True for an X thread: ``parts`` holds one text per tweet (``text`` is the whole reply block)."""
+        return bool(self.parts)
 
     @property
     def ok(self) -> bool:
@@ -81,6 +94,7 @@ class Draft:
             "limit": self.limit,
             "ok": self.ok,
             "problems": list(self.problems),
+            "parts": list(self.parts),
         }
 
 
@@ -106,7 +120,7 @@ def default_chat(settings: Settings) -> ChatLike:
         raise ConfigError(f"LLM provider unavailable: {exc}") from exc  # noqa: TRY003
 
 
-class _NeverRaised(Exception):  # noqa: N818
+class _NeverRaised(Exception):  # ruff: ignore[error-suffix-on-exception-name]
     """Stands in for ``pyllmrouter.LLMError`` when that package is not installed (nothing to catch)."""
 
 
@@ -115,7 +129,7 @@ async def _say(chat: ChatLike, prompt: str) -> str:
     try:
         from pyllmrouter import LLMError  # noqa: PLC0415
     except ImportError:
-        LLMError = _NeverRaised  # noqa: N806
+        LLMError = _NeverRaised  # ruff: ignore[non-lowercase-variable-in-function]
     try:
         return await chat.achat(prompt)
     except LLMError as exc:
@@ -130,6 +144,11 @@ def _limits(settings: Settings) -> dict[str, int]:
 def _marker(platform: str, language: str | None) -> str:
     """The delimiter line the model must emit before a post."""
     return f"==={platform.upper()}{f':{language}' if language else ''}==="
+
+
+def split_tweets(text: str) -> tuple[str, ...]:
+    """The tweets of a thread block: pieces separated by a line holding only ``---`` (empty pieces dropped)."""
+    return tuple(piece.strip() for piece in _SEPARATOR.split(text) if piece.strip())
 
 
 def _platforms(settings: Settings) -> tuple[str, ...]:
@@ -184,6 +203,16 @@ def build_system(settings: Settings) -> str:
         )
     parts.append(f"Reply with exactly these blocks and nothing else:\n{layout}")
     return "\n\n".join(parts)
+
+
+def thread_rules(settings: Settings) -> str:
+    """Instructions that turn the X block of a reply into a thread (its own style prompt, format and limit)."""
+    return (
+        "The X block of this reply is a THREAD, not a single post. Ignore the earlier X style and follow this one: "
+        f"{settings.x_thread_prompt or DEFAULT_X_THREAD_PROMPT} Separate the tweets with a line containing only "
+        f"{THREAD_SEPARATOR} (no numbering needed). EVERY tweet is at most {settings.x_limit} characters on its own "
+        "(emoji count 2, URLs 23). LinkedIn stays a single normal post."
+    )
 
 
 def _blocks(reply: str) -> dict[tuple[str, str | None], str]:
@@ -259,8 +288,7 @@ def ensure_valid(drafts: list[Draft]) -> list[Draft]:
     Raises:
         ValidationError: Lists every problem with its platform and language.
     """
-    problems = [f"{d.platform}{f'/{d.language}' if d.language else ''}: {p}"
-        for d in drafts for p in d.problems]
+    problems = [f"{d.platform}{f'/{d.language}' if d.language else ''}: {p}" for d in drafts for p in d.problems]
     if problems:
         raise ValidationError("; ".join(problems))
     return drafts
@@ -269,8 +297,7 @@ def ensure_valid(drafts: list[Draft]) -> list[Draft]:
 class DraftSession:
     """A drafting conversation: one LLM chat, any number of turns."""
 
-    def __init__(self, settings: Settings, 
-            chat_factory: Callable[[Settings], ChatLike] | None = None) -> None:
+    def __init__(self, settings: Settings, chat_factory: Callable[[Settings], ChatLike] | None = None) -> None:
         """Bind the session to its settings; the chat is created on the first turn.
 
         Args:
@@ -281,6 +308,7 @@ class DraftSession:
         self._factory = chat_factory
         self._chat: ChatLike | None = None
         self.image_prompt: str | None = None  # from the last reply when ``create_image`` is on
+        self._thread = False  # the turn in progress asks for an X thread
 
     def _ask(self) -> ChatLike:
         """The chat, created (with its system prompt) on first use."""
@@ -293,7 +321,8 @@ class DraftSession:
         """Per-turn format reminder (models drift in long chats)."""
         blocks = ", ".join(_marker(p, lang) for p, lang in _slots(self.settings))
         extra = ", ===IMAGE===" if self.settings.create_image else ""
-        return f"Reply with exactly these blocks: {blocks}{extra}."
+        x_mode = thread_rules(self.settings) if self._thread else "Every X block is a single post, not a thread."
+        return f"Reply with exactly these blocks: {blocks}{extra}. {x_mode}"
 
     def _draft(self, parsed: list[tuple[str, str | None, str]]) -> list[Draft]:
         """Measure and validate parsed posts."""
@@ -303,16 +332,29 @@ class DraftSession:
         limits = _limits(self.settings)
         drafts = []
         for platform, language, text in parsed:
+            if platform == "x" and self._thread:
+                tweets = split_tweets(text)
+                problems = tuple(
+                    f"tweet {i}: {msg}"
+                    for i, tweet in enumerate(tweets, 1)
+                    for msg in build(platform, self.settings).validate(Post(text=tweet))
+                )
+                if len(tweets) < 2:
+                    problems = (f"a thread needs at least 2 tweets separated by a '{THREAD_SEPARATOR}' line", *problems)
+                length = max((x_weighted_length(t) for t in tweets), default=0)
+                drafts.append(Draft(platform, language, text, length, limits[platform], problems, tweets))
+                continue
             length = x_weighted_length(text) if platform == "x" else len(text)
             problems = tuple(build(platform, self.settings).validate(Post(text=text)))
             drafts.append(Draft(platform, language, text, length, limits[platform], problems))
         return drafts
 
-    async def adraft(self, instruction: str) -> list[Draft]:
+    async def adraft(self, instruction: str, *, thread: bool = False) -> list[Draft]:
         """Create (or revise, on later turns) the posts for ``instruction``.
 
         Args:
             instruction: What to write about, or how to change the previous drafts.
+            thread: Draft the X post as a thread (``[llm] x_thread_prompt``) instead of one post (``x_prompt``).
 
         Returns:
             One draft per platform and language; over-limit ones are shortened once, then flagged, never cut.
@@ -320,10 +362,11 @@ class DraftSession:
         Raises:
             ValidationError: Empty instruction or a model reply that does not follow the format.
             ConfigError: The LLM could not be set up.
-        """
+        """  # ruff: ignore[docstring-extraneous-exception]
         if not instruction.strip():
             raise ValidationError("instruction must not be empty")  # noqa: TRY003
         chat = self._ask()
+        self._thread = thread and "x" in self.settings.platforms
         languages, platforms = self.settings.languages, _platforms(self.settings)
         reply = await _say(chat, f"{instruction.strip()}\n\n{self._reminder()}")
         drafts = self._draft(parse_reply(reply, platforms, languages))
@@ -348,7 +391,11 @@ class DraftSession:
 
 
 def draft(
-    settings: Settings, instruction: str, chat_factory: Callable[[Settings], ChatLike] | None = None
+    settings: Settings,
+    instruction: str,
+    chat_factory: Callable[[Settings], ChatLike] | None = None,
+    *,
+    thread: bool = False,
 ) -> list[Draft]:
     """One-shot synchronous drafting.
 
@@ -356,8 +403,9 @@ def draft(
         settings: Loaded settings.
         instruction: What to write about.
         chat_factory: Builds the chat (default :func:`default_chat`).
+        thread: Draft the X post as a thread.
 
     Returns:
         See :meth:`DraftSession.adraft`.
     """
-    return asyncio.run(DraftSession(settings, chat_factory).adraft(instruction))
+    return asyncio.run(DraftSession(settings, chat_factory).adraft(instruction, thread=thread))

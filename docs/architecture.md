@@ -104,6 +104,12 @@ Images: the post carries either a file or a generated image, never both. Generat
 preflight (an unavailable generator raises, nothing is sent); with `[llm] image = true` the model also returns an
 `===IMAGE===` prompt (`DraftSession.image_prompt`) that chat turns into a picture.
 
+Threads: `adraft(instruction, thread=True)` keeps the system prompt (with `x_prompt`) and adds, to that turn only,
+`thread_rules` (`x_thread_prompt`, tweets separated by a `---` line, each tweet within the X limit). `Draft.parts` holds
+the tweets and `length` the longest one; each tweet is validated on its own. Publishing a thread draft calls
+`MediaGuru.apost_thread(parts)` (a reply chain, no splitting or counters added; `athread` is the same chain after
+`split_thread`). LinkedIn stays a single post.
+
 ### Scheduling
 
 `scheduler.py` stores `{id, at, text, media paths, platforms}` in `<data_dir>/queue.json`. `mediaguru schedule run`
@@ -143,7 +149,7 @@ Escape exactly once, at the end of formatting (`format_text` does).
 ## 5. Configuration
 
 `mediaguru.toml` (see [mediaguru.example.toml](../mediaguru.example.toml)): `data_dir`, `platforms`,
-`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/image_provider/image_model/linkedin_prompt/x_prompt/x_tier/image` (unset provider/model keys fall back to pyllmrouter's own environment variables).
+`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/image_provider/image_model/linkedin_prompt/x_prompt/x_thread_prompt/x_tier/image` (unset provider/model keys fall back to pyllmrouter's own environment variables).
 Environment: the four client variables, optional `MEDIAGURU_CONFIG`, `MEDIAGURU_HOME`, `MEDIAGURU_API_KEY`,
 and `*_ACCESS_TOKEN` / `*_REFRESH_TOKEN` seeds for CI. A 401 with a refresh token available triggers one refresh and one retry (`MediaGuru._authed`). See `.env.example`.
 

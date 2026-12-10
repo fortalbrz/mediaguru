@@ -15,6 +15,9 @@ from collections.abc import Callable
 from importlib import import_module
 from typing import Any
 
+from rich.console import Console
+from rich.text import Text
+
 from mediaguru.client import MediaGuru
 from mediaguru.config import Settings
 from mediaguru.errors import ConfigError
@@ -24,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 KINDS = ("api", "mcp", "app")
 STARTUP_TIMEOUT = 30.0
+LABELS = {"api": "REST API", "mcp": "MCP", "app": "web chat"}
 
 
 def is_loopback(host: str) -> bool:
@@ -49,6 +53,17 @@ def browse_url(settings: Settings) -> str:
     return f"http://{f'[{host}]' if ':' in host else host}:{settings.port}/"
 
 
+def announce(kind: str, settings: Settings) -> None:
+    """Print where the server listens and how to stop it (to stdout, so it is visible without logging set up)."""
+    # Configured host/port: waitress binds several sockets for ``localhost`` and then has no single effective_*.
+    console = Console()
+    console.print(
+        Text(f"starting {LABELS[kind]} server at ", style="bold")
+        + Text(f"http://{settings.host}:{settings.port}", style="bold cyan")
+    )
+    console.print(Text("press Ctrl+C to stop.", style="dim"))
+
+
 def serve(
     kind: str,
     settings: Settings | None = None,
@@ -69,8 +84,7 @@ def serve(
     """
     active = settings or (mg.settings if mg is not None else Settings.load())
     server, close = make_server(kind, active, mg=mg)
-    # Configured host/port: waitress binds several sockets for ``localhost`` and then has no single effective_*.
-    logger.info("serving %s on http://%s:%s", kind, active.host, active.port)
+    announce(kind, active)
     if show:  # the socket is already bound, so the browser's connection waits for ``run`` below
         import webbrowser  # noqa: PLC0415
 
@@ -78,7 +92,7 @@ def serve(
     try:
         server.run()
     except KeyboardInterrupt:
-        logger.info("shutting down")
+        Console().print(Text("stopped.", style="dim"))
     finally:
         close()
 

@@ -579,3 +579,50 @@ class HostOriginMiddleware:
             await _send_json(send, 403, "cross-origin request refused")
             return
         await self.app(scope, receive, send)
+
+
+# ---------------------------------------------------------------------- API docs (Swagger UI / ReDoc)
+
+DOCS_PATHS = frozenset({"/docs", "/redoc", "/openapi.json"})  # reachable without the key; the calls they make are not
+_CDN = "https://cdn.jsdelivr.net/npm"
+
+
+def secure_openapi(spec: dict[str, Any], *, open_paths: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Declare the bearer scheme in an OpenAPI document so the docs page offers an *Authorize* button.
+
+    Args:
+        spec: The OpenAPI document (modified in place).
+        open_paths: Paths that need no token (their operations get an empty security requirement).
+
+    Returns:
+        ``spec``.
+    """
+    spec.setdefault("components", {}).setdefault("securitySchemes", {})["bearerAuth"] = {
+        "type": "http",
+        "scheme": "bearer",
+        "description": f"The value of {API_KEY_ENV} (only needed when the server has it set).",
+    }
+    spec["security"] = [{"bearerAuth": []}]
+    for path in open_paths & spec.get("paths", {}).keys():
+        for operation in spec["paths"][path].values():
+            operation["security"] = []
+    return spec
+
+
+def swagger_html(title: str, spec_url: str = "/openapi.json") -> str:
+    """Swagger UI page (assets from a CDN) for the OpenAPI document at ``spec_url``."""
+    return (
+        f'<!doctype html><html><head><meta charset="utf-8"><title>{title} - Swagger UI</title>'
+        f'<link rel="stylesheet" href="{_CDN}/swagger-ui-dist@5/swagger-ui.css"></head><body>'
+        f'<div id="ui"></div><script src="{_CDN}/swagger-ui-dist@5/swagger-ui-bundle.js"></script>'
+        f'<script>SwaggerUIBundle({{url:"{spec_url}",dom_id:"#ui"}})</script></body></html>'
+    )
+
+
+def redoc_html(title: str, spec_url: str = "/openapi.json") -> str:
+    """ReDoc page (assets from a CDN) for the OpenAPI document at ``spec_url``."""
+    return (
+        f'<!doctype html><html><head><meta charset="utf-8"><title>{title} - ReDoc</title></head><body>'
+        f'<redoc spec-url="{spec_url}"></redoc><script src="{_CDN}/redoc@2/bundles/redoc.standalone.js"></script>'
+        "</body></html>"
+    )

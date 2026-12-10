@@ -71,8 +71,8 @@ def test_serve_runs_and_closes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == ["run", "close"]
 
 
-def test_serve_with_localhost_logs_configured_address(
-    monkeypatch: pytest.MonkeyPatch, settings: Settings, caplog: pytest.LogCaptureFixture
+def test_serve_with_localhost_prints_configured_address(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Regression: waitress returns a multi-socket server for 'localhost' without effective_host/port."""
 
@@ -82,9 +82,10 @@ def test_serve_with_localhost_logs_configured_address(
 
     monkeypatch.setattr(serve_mod, "make_server", lambda *_a, **_k: (MultiSocket(), lambda: None))
     s = dataclasses.replace(settings, host="localhost", port=8123)
-    with caplog.at_level("INFO", logger=serve_mod.logger.name):
-        serve_mod.serve("api", s)
-    assert "http://localhost:8123" in caplog.text
+    serve_mod.serve("mcp", s)
+    out = capsys.readouterr().out
+    assert "starting MCP server at http://localhost:8123" in out
+    assert "press Ctrl+C to stop." in out
 
 
 def test_application_that_fails_to_start(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -33,9 +33,26 @@ def fake(mg: MediaGuru, name: str) -> FakePlatform:
     return p
 
 
-def test_health_and_no_docs(client: TestClient) -> None:
+def test_health(client: TestClient) -> None:
     assert client.get("/health").json()["ok"] is True
-    assert client.get("/docs").status_code == 404
+
+
+def test_swagger_redoc_and_openapi(client: TestClient) -> None:
+    assert "swagger-ui" in client.get("/docs").text
+    assert "redoc" in client.get("/redoc").text
+    spec = client.get("/openapi.json").json()
+    assert {"/publish", "/draft", "/status", "/history", "/health"} <= spec.keys() | spec["paths"].keys()
+    assert "multipart/form-data" in spec["paths"]["/publish"]["post"]["requestBody"]["content"]
+    assert "application/json" in spec["paths"]["/draft"]["post"]["requestBody"]["content"]
+    assert spec["components"]["securitySchemes"]["bearerAuth"]["scheme"] == "bearer"
+    assert spec["paths"]["/health"]["get"]["security"] == []
+
+
+def test_docs_open_but_calls_still_need_the_key(settings: Settings, authorized: TokenStore) -> None:
+    s = dataclasses.replace(settings, env={**settings.env, "MEDIAGURU_API_KEY": "k3y"})
+    with TestClient(api.create_app(make_fake_mg(s, authorized)), base_url="http://localhost") as c:
+        assert all(c.get(p).status_code == 200 for p in ("/docs", "/redoc", "/openapi.json"))
+        assert c.get("/status").status_code == 401
 
 
 def test_status_has_no_secrets(client: TestClient) -> None:

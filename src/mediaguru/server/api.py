@@ -1,8 +1,9 @@
 """REST API (FastAPI). Install with ``pip install "mediaguru[api]"``; serve with ``mediaguru serve``.
 
 Endpoints: ``GET /{platform}/auth``, ``GET /status``, ``POST /publish`` (multipart), ``POST /draft`` (JSON: LLM-drafted
-posts, publishes nothing), ``DELETE /{platform}/posts/{id}``, ``GET /history``, ``GET /health``. Every route except
-the OAuth redirect and ``/health`` requires
+posts, publishes nothing), ``DELETE /{platform}/posts/{id}``, ``GET /history``, ``GET /health``;
+Swagger UI at ``/docs``, ReDoc at ``/redoc``, the schema at ``/openapi.json``.
+Every route except the OAuth redirect, ``/health`` and those docs requires
 ``Authorization: Bearer $MEDIAGURU_API_KEY`` when that variable is set (mandatory off loopback, see ``serve``);
 starting an OAuth flow also accepts ``?key=`` (browsers cannot set headers). Requests with a foreign ``Host`` or
 ``Origin`` are refused (403).
@@ -48,17 +49,73 @@ def create_app(mg: MediaGuru | None = None, settings: Settings | None = None) ->
         The ASGI app, with the API-key guard installed when ``MEDIAGURU_API_KEY`` is set.
     """
     mg, settings = routes.resolve(mg, settings)
-    app = FastAPI(title="mediaguru", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="mediaguru", version=__version__)  # /docs, /redoc and /openapi.json
     _install_handlers(app)
     _add_routes(app, mg, settings)
+    _document(app)
     app.add_middleware(
         routes.ApiKeyMiddleware,
         key=settings.env.get(routes.API_KEY_ENV),
-        open_paths=frozenset({"/health", *routes.auth_paths(settings)}),
+        open_paths=frozenset({"/health", *routes.DOCS_PATHS, *routes.auth_paths(settings)}),
         auth_paths=routes.auth_paths(settings),
     )
     app.add_middleware(routes.HostOriginMiddleware, hosts=routes.allowed_hosts(settings))  # outermost
     return app
+
+
+def _document(app: FastAPI) -> None:
+    """Add the bearer scheme to the generated OpenAPI document (the *Authorize* button of ``/docs``)."""
+    generate = app.openapi
+
+    def openapi() -> dict[str, object]:
+        if app.openapi_schema is None:
+            routes.secure_openapi(generate(), open_paths=frozenset({"/health"}))
+        return app.openapi_schema or {}
+
+    app.openapi = openapi  # type: ignore[method-assign]
+
+
+_PUBLISH_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["text"],
+                    "properties": {
+                        "text": {"type": "string", "description": "Post body (Markdown unless markdown=false)."},
+                        "platforms": {"type": "string", "description": 'Comma-separated subset, e.g. "x,linkedin".'},
+                        "image": {"type": "string", "format": "binary", "description": "Image or video file."},
+                        "video": {"type": "string", "format": "binary", "description": "Video file."},
+                        "alt": {"type": "string", "description": "Alt text for the media."},
+                        "visibility": {"type": "string", "description": "LinkedIn visibility."},
+                        "dry_run": {"type": "boolean", "default": False, "description": "Validate only."},
+                        "markdown": {"type": "boolean", "default": True, "description": "Convert Markdown."},
+                        "generate_image": {"type": "string", "description": "Prompt of an image to generate."},
+                    },
+                }
+            }
+        },
+    }
+}
+_DRAFT_BODY = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "required": ["instruction"],
+                    "properties": {
+                        "instruction": {"type": "string", "description": "What to write about."},
+                        "thread": {"type": "boolean", "default": False, "description": "Draft the X post as a thread."},
+                    },
+                }
+            }
+        },
+    }
+}
 
 
 def _install_handlers(app: FastAPI) -> None:
@@ -122,7 +179,7 @@ def _add_routes(app: FastAPI, mg: MediaGuru, settings: Settings) -> None:
     for path, platform in routes.auth_path_platforms(settings).items():
         app.add_api_route(path, forced(platform), methods=["GET"], include_in_schema=False)
 
-    @app.post("/publish")
+    @app.post("/publish", openapi_extra=_PUBLISH_BODY)
     async def publish(request: Request) -> dict[str, object]:
         # Parsed by hand: browsers send an empty string part for an unused file input, which typed
         # ``UploadFile`` parameters reject.
@@ -150,7 +207,7 @@ def _add_routes(app: FastAPI, mg: MediaGuru, settings: Settings) -> None:
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
 
-    @app.post("/draft")
+    @app.post("/draft", openapi_extra=_DRAFT_BODY)
     async def draft(request: Request) -> dict[str, object]:
         """Draft posts with the LLM (JSON ``{"instruction": "...", "thread": false}``); nothing is published."""
         try:

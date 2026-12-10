@@ -106,6 +106,28 @@ def test_app_auth_routes_and_health(mg: MediaGuru) -> None:
         assert "<b>" not in bad.text
 
 
+def test_app_docs_describe_the_tools(settings: Settings, authorized: TokenStore) -> None:
+    keyed = dataclasses.replace(settings, env={**settings.env, "MEDIAGURU_API_KEY": "k3y"})
+    with TestClient(create_mcp_app(make_fake_mg(keyed, authorized)), base_url="http://localhost") as c:
+        assert "swagger-ui" in c.get("/docs").text
+        assert "redoc" in c.get("/redoc").text
+        spec = c.get("/openapi.json").json()
+        assert c.post("/mcp", json={}, headers=HEADERS).status_code == 401
+    examples = spec["paths"]["/mcp"]["post"]["requestBody"]["content"]["application/json"]["examples"]
+    assert set(examples) == {
+        "tools/list",
+        "publish_post",
+        "delete_post",
+        "status",
+        "history",
+        "preview_post",
+        "draft_post",
+    }
+    assert examples["publish_post"]["value"]["params"]["arguments"]["text"] == "string"
+    assert "text" in spec["components"]["schemas"]["publish_post_arguments"]["properties"]
+    assert spec["components"]["securitySchemes"]["bearerAuth"]["type"] == "http"
+
+
 def test_app_streamable_http_round_trip(mg: MediaGuru) -> None:
     init = {
         "jsonrpc": "2.0",

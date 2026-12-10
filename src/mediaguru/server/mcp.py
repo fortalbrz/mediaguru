@@ -2,7 +2,8 @@
 
 Tools: ``publish_post``, ``delete_post``, ``status``, ``history``, ``preview_post``, ``draft_post``.
 Streamable HTTP at ``/mcp`` (stateless, JSON responses) plus the ``/x/auth`` and ``/linkedin/auth`` OAuth
-redirect routes. Tools never raise for expected problems: they return ``{"ok": False, "error": ...}``.
+redirect routes. ``/docs`` (Swagger UI), ``/redoc`` and ``/openapi.json`` describe the endpoint and each tool's
+arguments. Tools never raise for expected problems: they return ``{"ok": False, "error": ...}``.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ def create_mcp(mg: MediaGuru | None = None, settings: Settings | None = None) ->
     mcp = FastMCP("mediaguru", instructions="Publish to X and LinkedIn. Authorize first at /x/auth and /linkedin/auth.")
     _add_tools(mcp, mg, settings.media_dir)
     _add_custom_routes(mcp, mg, settings)
+    _add_docs_routes(mcp, secured=bool(settings.env.get(routes.API_KEY_ENV)))
     return mcp
 
 
@@ -63,7 +65,7 @@ def create_mcp_app(mg: MediaGuru | None = None, settings: Settings | None = None
             Middleware(
                 routes.ApiKeyMiddleware,
                 key=key,
-                open_paths=frozenset({"/health", *routes.auth_paths(settings)}),
+                open_paths=frozenset({"/health", *routes.DOCS_PATHS, *routes.auth_paths(settings)}),
                 auth_paths=routes.auth_paths(settings),
             )
         )
@@ -223,3 +225,101 @@ def _add_custom_routes(mcp: FastMCP, mg: MediaGuru, settings: Settings) -> None:
     @mcp.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> Response:  # ruff: ignore[unused-async]
         return JSONResponse({"ok": True, "version": __version__})
+
+
+def _example_arguments(schema: dict[str, Any]) -> dict[str, Any]:
+    """Sample ``arguments`` for a tool: the required properties plus any non-null defaults."""
+    props: dict[str, Any] = schema.get("properties", {})
+    placeholder = {"string": "string", "integer": 1, "number": 1, "boolean": False, "array": [], "object": {}}
+    sample: dict[str, Any] = {}
+    for name, prop in props.items():
+        if prop.get("default") is not None:
+            sample[name] = prop["default"]
+        elif name in schema.get("required", ()):
+            sample[name] = placeholder.get(prop.get("type", "string"), "string")
+    return sample
+
+
+def openapi_document(tools: list[Any], *, secured: bool = False) -> dict[str, Any]:
+    """OpenAPI description of the MCP endpoint: one JSON-RPC ``POST /mcp`` with a ``tools/call`` example per tool.
+
+    Args:
+        tools: The registered FastMCP tools (``name``, ``description``, ``parameters``).
+        secured: Declare the bearer scheme (``MEDIAGURU_API_KEY`` is set).
+
+    Returns:
+        The OpenAPI 3.1 document.
+    """
+
+    def rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+
+    examples: dict[str, Any] = {
+        "tools/list": {"summary": "List the tools", "value": rpc("tools/list", {})},
+    }
+    schemas: dict[str, Any] = {}
+    lines = []
+    for tool in tools:
+        schemas[f"{tool.name}_arguments"] = tool.parameters
+        first = (tool.description or "").split("\n\n")[0].strip()
+        lines.append(f"- `{tool.name}`: {first}")
+        examples[tool.name] = {
+            "summary": f"tools/call {tool.name}",
+            "description": first,
+            "value": rpc("tools/call", {"name": tool.name, "arguments": _example_arguments(tool.parameters)}),
+        }
+    spec: dict[str, Any] = {
+        "openapi": "3.1.0",
+        "info": {
+            "title": "mediaguru MCP",
+            "version": __version__,
+            "description": "Model Context Protocol server (streamable HTTP, stateless, JSON responses). "
+            "Pick a request example below; the argument schema of each tool is under *Schemas*.\n\n" + "\n".join(lines),
+        },
+        "paths": {
+            MCP_PATH: {
+                "post": {
+                    "summary": "MCP JSON-RPC endpoint",
+                    "parameters": [
+                        {
+                            "name": "Accept",
+                            "in": "header",
+                            "required": True,
+                            "schema": {"type": "string", "default": "application/json, text/event-stream"},
+                        }
+                    ],
+                    "requestBody": {
+                        "required": True,
+                        "content": {"application/json": {"schema": {"type": "object"}, "examples": examples}},
+                    },
+                    "responses": {"200": {"description": "JSON-RPC response"}},
+                }
+            },
+            "/health": {"get": {"summary": "Liveness", "responses": {"200": {"description": "ok"}}}},
+            "/{platform}/auth": {
+                "get": {
+                    "summary": "OAuth start/redirect for x or linkedin",
+                    "parameters": [{"name": "platform", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "HTML or redirect"}},
+                }
+            },
+        },
+        "components": {"schemas": schemas},
+    }
+    return routes.secure_openapi(spec, open_paths=frozenset({"/health"})) if secured else spec
+
+
+def _add_docs_routes(mcp: FastMCP, secured: bool = False) -> None:
+    """Register ``/docs`` (Swagger UI), ``/redoc`` and ``/openapi.json`` describing the MCP tools."""
+
+    @mcp.custom_route("/openapi.json", methods=["GET"])
+    async def spec(_: Request) -> Response:
+        return JSONResponse(openapi_document(list(await mcp.list_tools(run_middleware=False)), secured=secured))
+
+    @mcp.custom_route("/docs", methods=["GET"])
+    async def docs(_: Request) -> Response:  # ruff: ignore[unused-async]
+        return HTMLResponse(routes.swagger_html("mediaguru MCP"))
+
+    @mcp.custom_route("/redoc", methods=["GET"])
+    async def redoc(_: Request) -> Response:  # ruff: ignore[unused-async]
+        return HTMLResponse(routes.redoc_html("mediaguru MCP"))

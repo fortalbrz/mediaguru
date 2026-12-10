@@ -1,7 +1,7 @@
 # Media Guru
 
 
-![media guru](docs/img/logo.jpeg)
+![media guru logo](docs/img/logo.jpeg)
 
 Publish to **X** and **LinkedIn** from one small Python package: text, Markdown-style formatting, images and video,
 sent to both platforms **concurrently**. Use it as a library, a CLI, a local REST API or an MCP server for AI agents.
@@ -469,11 +469,15 @@ scheduler writes and publishes its posts by itself, at the hours you configured.
 
 ## REST API
 
+![API](docs/img/api_ux.png)
+
 ```bash
 mediaguru serve api            # http://127.0.0.1:8083   (no OpenAPI/Swagger pages are served)
 ```
 
 ### Web chat
+
+![web chat](docs/img/web_ux.png)
 
 `mediaguru serve app [--show]` serves the `mediaguru chat` use case as a web page (waitress). The same
 commands work: free text drafts the posts (one card per platform and language, with the length against the
@@ -498,6 +502,8 @@ curl -X POST http://127.0.0.1:8083/publish -F "text=Hello" -F "platforms=x,linke
 Served by `waitress` (WSGI) through `a2wsgi`. The server can post to your real accounts: it binds loopback by default,
 and a non-loopback `--host` refuses to start without `MEDIAGURU_API_KEY` (then send `Authorization: Bearer <key>`).
 
+![web chat](docs/img/web_post.png)
+
 Server protections (API and MCP):
 
 * **API key on OAuth start**: when `MEDIAGURU_API_KEY` is set, starting authorization (`GET /x/auth`, `/linkedin/auth`
@@ -509,6 +515,8 @@ Server protections (API and MCP):
   (a cookie set at start), so a forged link cannot attach someone else's account.
 
 ## MCP server
+
+![MCP](docs/img/mcp_ux.png)
 
 ```bash
 mediaguru serve mcp            # streamable HTTP at http://127.0.0.1:8083/mcp

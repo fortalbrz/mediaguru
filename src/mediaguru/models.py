@@ -50,10 +50,10 @@ class Media:
         """
         p = Path(path).expanduser()
         if not p.is_file():
-            raise ValidationError(f"media file not found: {p}")
+            raise ValidationError(f"media file not found: {p}")  # noqa: TRY003
         mime = mimetypes.guess_type(p.name)[0] or ""
         if mime not in IMAGE_TYPES | VIDEO_TYPES:
-            raise ValidationError(f"unsupported media type {mime or 'unknown'!r} for {p.name}")
+            raise ValidationError(f"unsupported media type {mime or 'unknown'!r} for {p.name}")  # noqa: TRY003
         return cls(path=p, mime=mime, alt=alt)
 
     @property

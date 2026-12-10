@@ -12,6 +12,11 @@ import pytest
 from mediaguru import MediaGuru, Settings
 from mediaguru.tokens import Token, TokenStore
 
+ISOLATED_PREFIXES = (
+    *("X_", "LINKEDIN_", "MEDIAGURU_"),
+    *("LLMROUTER_", "CLAUDE_", "ANTHROPIC_", "GEMINI_", "GOOGLE_", "AGY_", "CODEX_", "OLLAMA_", "LLAMACPP_"),
+    *("OPENAI_", "DIFFUSERS_", "AI_GATEWAY_"),
+)
 ENV = {
     "X_CLIENT_ID": "x-id",
     "X_CLIENT_SECRET": "x-secret",
@@ -62,5 +67,6 @@ def _isolated_environment(request: pytest.FixtureRequest, tmp_path: Path, monkey
     if request.node.get_closest_marker("live"):
         return
     monkeypatch.chdir(tmp_path)
-    for name in [n for n in os.environ if n.startswith(("X_", "LINKEDIN_", "MEDIAGURU_"))]:  # whatever .env loaded
+    # whatever ./.env loaded; pyllmrouter also loads ./.env into os.environ when it is first imported
+    for name in [n for n in os.environ if n.startswith(ISOLATED_PREFIXES)]:
         monkeypatch.delenv(name)

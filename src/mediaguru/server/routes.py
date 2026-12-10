@@ -252,6 +252,7 @@ async def publish(
     visibility: str | None = None,
     dry_run: bool = False,
     markdown: bool = True,
+    generate_image: str | None = None,
 ) -> dict[str, object]:
     """Publish (or dry-run) a post.
 
@@ -267,10 +268,24 @@ async def publish(
         visibility: ``PUBLIC`` or ``CONNECTIONS``.
         dry_run: Validate only.
         markdown: Convert Markdown per platform (``False`` sends ``text`` unchanged).
+        generate_image: Prompt for an image to generate with ``pyllmrouter`` and attach (not with ``media``; a dry
+            run does not generate).
 
     Returns:
-        ``Report.to_dict()``.
-    """
+        ``Report.to_dict()``, plus ``"generated_image": {"path", "provider", "model"}`` when one was generated.
+
+    Raises:
+        ValidationError: Both ``media`` and ``generate_image`` were given, or a group fails validation.
+        ConfigError: Image generation is not available (nothing is published).
+    """  # ruff: ignore[docstring-extraneous-exception]
+    if generate_image and media:
+        raise ValidationError("give either a media file or generate_image, not both")
+    generated = None
+    if generate_image and not dry_run:
+        from mediaguru import images
+
+        generated = await images.agenerate_image(mg.settings, generate_image)
+        media, alt = [generated.path], alt or images.alt_for(generated.prompt)
     names = parse_platforms(platforms) or mg.settings.platforms
     groups = _group_by_text(names, text, markdown=markdown)
     kwargs: dict[str, Any] = {
@@ -284,7 +299,10 @@ async def publish(
     for txt, group in groups.items():
         report = await mg.apost(txt, to=group, dry_run=dry_run, **kwargs)
         results.update({r.platform: r for r in report.results})
-    return Report(tuple(results[n] for n in names if n in results)).to_dict()
+    out = Report(tuple(results[n] for n in names if n in results)).to_dict()
+    if generated:
+        out["generated_image"] = {"path": str(generated.path), "provider": generated.provider, "model": generated.model}
+    return out
 
 
 def _group_by_text(names: Sequence[str], text: str, *, markdown: bool) -> dict[str, list[str]]:
@@ -371,7 +389,8 @@ async def draft(mg: MediaGuru, instruction: object) -> dict[str, object]:
         instruction: What to write about.
 
     Returns:
-        ``{"ok": True, "posts": [{"platform", "language", "text", "length", "limit", "ok", "problems"}, ...]}``.
+        ``{"ok": True, "posts": [{"platform", "language", "text", "length", "limit", "ok", "problems"}, ...]}``,
+        plus ``"image_prompt"`` when ``[llm] image`` is on and the model wrote one.
 
     Raises:
         ValidationError: Not a non-empty string, a malformed model reply, or a post over its limit.
@@ -381,8 +400,12 @@ async def draft(mg: MediaGuru, instruction: object) -> dict[str, object]:
 
     if not isinstance(instruction, str):
         raise ValidationError("'instruction' must be a string")
-    drafts = ensure_valid(await DraftSession(mg.settings).adraft(instruction))
-    return {"ok": True, "posts": [d.to_dict() for d in drafts]}
+    session = DraftSession(mg.settings)
+    drafts = ensure_valid(await session.adraft(instruction))
+    out: dict[str, object] = {"ok": True, "posts": [d.to_dict() for d in drafts]}
+    if session.image_prompt:
+        out["image_prompt"] = session.image_prompt
+    return out
 
 
 # ---------------------------------------------------------------------- guards

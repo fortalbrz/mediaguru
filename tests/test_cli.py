@@ -461,9 +461,11 @@ class FakeSession:
     instructions: list[str] = []
     result: list[Draft] = []
     raise_exc: Exception | None = None
+    image_prompt: str | None = None
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.image_prompt = FakeSession.image_prompt
 
     async def adraft(self, instruction: str) -> list[Draft]:
         FakeSession.instructions.append(instruction)
@@ -477,6 +479,7 @@ def fake_session(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeSession.instructions = []
     FakeSession.result = _drafts()
     FakeSession.raise_exc = None
+    FakeSession.image_prompt = None
     monkeypatch.setattr(cli, "DraftSession", FakeSession)
 
 
@@ -570,3 +573,180 @@ def test_select_helper() -> None:
     assert [x.text for x in cli._select(d, ["x"])] == ["x pt", "x en"]
     assert [x.text for x in cli._select(d, ["PT-br", "linkedin"])] == ["li pt"]
     assert cli._select(d, ["fr-FR"]) == []
+
+
+# -- images ----------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def gen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
+    """Stub image generation (prompts recorded); ``boom`` fails like an unavailable provider."""
+    from mediaguru import images
+
+    prompts: list[str] = []
+
+    async def fake(settings: Settings, prompt: str, *, directory: Path | None = None) -> images.GeneratedFile:  # ruff: ignore[unused-async]
+        prompts.append(prompt)
+        if prompt == "boom":
+            raise ConfigError("image generation failed: no provider")
+        path = tmp_path / "generated.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return images.GeneratedFile(path, "gemini", "m1", prompt)
+
+    monkeypatch.setattr(images, "agenerate_image", fake)
+    return prompts
+
+
+def posts_with_media() -> list[tuple[Any, dict[str, Any]]]:
+    return [(c[1][1], c[2]) for c in FakeMG.calls if c[0] == "post"]
+
+
+def test_post_generate_image_attaches_it(gen: list[str], tmp_path: Path) -> None:
+    res = run("post", "hi", "--generate-image", "a lighthouse", "--to", "x")
+    assert res.exit_code == 0, res.output
+    assert gen == ["a lighthouse"]
+    media, kw = posts_with_media()[-1]
+    assert media == [tmp_path / "generated.png"]
+    assert kw["alt"] == "a lighthouse"
+
+
+def test_post_generate_image_keeps_explicit_alt(gen: list[str]) -> None:
+    run("post", "hi", "-g", "a lighthouse", "--alt", "mine", "--to", "x")
+    assert posts_with_media()[-1][1]["alt"] == "mine"
+
+
+def test_post_generate_and_media_are_exclusive(gen: list[str], tmp_path: Path) -> None:
+    pic = tmp_path / "a.png"
+    pic.write_bytes(b"x")
+    res = run("post", "hi", "-m", str(pic), "-g", "p")
+    assert res.exit_code == 2
+    assert "either" in res.output
+    assert gen == []
+    assert FakeMG.calls == []
+
+
+def test_post_generation_failure_sends_nothing(gen: list[str]) -> None:
+    res = run("post", "hi", "-g", "boom")
+    assert res.exit_code == 2
+    assert "image generation failed" in res.output
+    assert FakeMG.calls == []
+
+
+def test_post_dry_run_does_not_generate(gen: list[str]) -> None:
+    assert run("post", "hi", "-g", "p", "--dry-run").exit_code == 0
+    assert gen == []
+
+
+def test_chat_image_generate_then_post_attaches_to_every_post(gen: list[str], tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image gen a red lighthouse\n/post\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert gen == ["a red lighthouse"]
+    assert len(chat_posts()) == 4
+    assert all(m == [tmp_path / "generated.png"] for m, _ in posts_with_media())
+    assert all(kw["alt"] == "a red lighthouse" for _, kw in posts_with_media())
+
+
+def test_chat_image_gen_without_prompt_uses_the_last_instruction(gen: list[str]) -> None:
+    runner.invoke(cli.app, ["chat"], input="market risk\n/image gen\n/quit\n")
+    assert "market risk" in gen[0]
+
+
+def test_chat_image_gen_prefers_the_llm_image_prompt(gen: list[str]) -> None:
+    FakeSession.image_prompt = "llm written prompt"
+    runner.invoke(cli.app, ["chat"], input="market risk\n/image gen\n/quit\n")
+    assert gen == ["llm written prompt"]
+
+
+def test_chat_image_path_and_off(tmp_path: Path) -> None:
+    pic = tmp_path / "my pic.png"
+    pic.write_bytes(b"\x89PNG")
+    res = runner.invoke(
+        cli.app, ["chat", "-y"], input=f"risk\n/image {pic}\n/image\n/post x pt-BR\n/image off\n/post x en-US\n/quit\n"
+    )
+    assert res.exit_code == 0, res.output
+    first, second = posts_with_media()
+    assert first[0] == [pic]
+    assert second[0] is None
+    assert "my pic.png" in res.output
+
+
+def test_chat_image_path_must_exist() -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image nope.png\n/post x pt-BR\n/quit\n")
+    assert "not a file" in res.output
+    assert posts_with_media()[0][0] is None
+
+
+def test_chat_image_generation_failure_keeps_the_loop(gen: list[str]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image gen boom\n/post x pt-BR\n/quit\n")
+    assert res.exit_code == 0
+    assert "image generation failed" in res.output
+    assert posts_with_media()[0][0] is None
+
+
+def test_chat_auto_generates_when_image_is_enabled(gen: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeSession.image_prompt = "auto prompt"
+    monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=True))
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post x pt-BR\n/quit\n")
+    assert gen == ["auto prompt"]
+    assert posts_with_media()[0][0] is not None
+    assert "generated image" in res.output
+
+
+def test_chat_auto_generation_failure_is_only_a_warning(gen: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    FakeSession.image_prompt = "boom"
+    monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=True))
+    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post x pt-BR\n/quit\n")
+    assert res.exit_code == 0
+    assert "image generation failed" in res.output
+    assert posts_with_media()[0][0] is None
+
+
+# -- version / status ------------------------------------------------------------------------------------------
+
+LLM_INFO = {
+    "pyllmrouter": "0.4.5",
+    "provider": "ollama (auto)",
+    "model": "qwen3:8b",
+    "image_provider": "gemini",
+    "image_model": "gemini-2.5-flash-image",
+}
+
+
+@pytest.fixture(autouse=True)
+def fake_llm_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``status`` must not probe real providers in unit tests."""
+    monkeypatch.setattr(cli, "llm_info", lambda _settings: dict(LLM_INFO))
+
+
+@pytest.mark.parametrize("flag", ["--version", "-V"])
+def test_version_flag_prints_the_pyproject_version(flag: str) -> None:
+    import tomllib
+
+    expected = tomllib.loads(Path(cli.__file__).parents[2].joinpath("pyproject.toml").read_text(encoding="utf-8"))
+    res = run(flag)
+    assert res.exit_code == 0
+    assert res.output.strip() == f"mediaguru {expected['project']['version']}"
+    assert FakeMG.calls == []
+
+
+def test_status_shows_versions_and_llm_selection() -> None:
+    res = run("status")
+    assert res.exit_code == 0
+    for needle in ("mediaguru", "pyllmrouter", "0.4.5", "ollama (auto)", "qwen3:8b", "gemini-2.5-flash-image"):
+        assert needle in res.output
+    assert "image provider" in res.output
+    assert "image model" in res.output
+
+
+def test_status_json_has_versions_and_llm() -> None:
+    data = json.loads(run("--json", "status").output)
+    assert data["x"]["authorized"] is True  # platforms stay at the top level
+    assert data["mediaguru"] == cli.__version__
+    assert data["llm"] == LLM_INFO
+
+
+def test_status_without_pyllmrouter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "llm_info", lambda _settings: {"pyllmrouter": None})
+    res = run("status")
+    assert res.exit_code == 0
+    assert "not installed" in res.output

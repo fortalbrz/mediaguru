@@ -46,6 +46,8 @@ positional parameters (use keyword-only `*`).
 
 LLM drafting tests inject a fake chat (`DraftSession(settings, chat_factory=...)` or monkeypatch `mediaguru.drafting.default_chat`); no test calls a real LLM.
 
+Tests clear every `pyllmrouter`/credential variable per test (`ISOLATED_PREFIXES` in `conftest.py`): importing `pyllmrouter` loads `./.env` into `os.environ`, which would otherwise leak into later tests.
+
 TDD: failing test first; every bug fix gets a regression test. Run a single module with `--no-cov` while iterating
 (the 90 % gate only makes sense on the full suite).
 
@@ -66,7 +68,7 @@ MEDIAGURU_LIVE_VIDEO=/path/to/small.mp4 uv run pytest -m live --no-cov -s tests/
 
 LLM drafting has its own live file, `tests/live/test_live_llm.py`: it only calls the LLM that `pyllmrouter` finds
 (or `[llm] provider`/`LLMROUTER_PROVIDER`), publishes nothing, needs no X/LinkedIn credentials and skips without
-`mediaguru[llm]` or a usable provider. It spends a few short completions per run.
+`mediaguru[llm]` or a usable provider. It spends a few short completions per run, plus one real image generation (skips without a usable image backend: `pyllmrouter providers --images`). The values in `./.env` (e.g. `LLMROUTER_PROVIDER`, `LLMROUTER_IMAGE_PROVIDER`) steer which backends the live run uses.
 
 ```bash
 uv run pytest -m live --no-cov -s tests/live/test_live_llm.py

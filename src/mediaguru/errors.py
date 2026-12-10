@@ -3,7 +3,7 @@
 Two tiers (AGENTS.md section 3): configuration and authorization problems detected *before* work starts
 raise one of these. Everything that goes wrong *while publishing* is caught at the platform boundary and
 returned as ``PostResult(ok=False, error=...)``; ``PlatformError`` is the internal carrier for that.
-"""
+"""  # noqa: E501
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ class ValidationError(MediaGuruError):
 
 
 class PlatformError(MediaGuruError):
-    """A remote API call failed. Caught inside ``MediaGuru`` and turned into a failed ``PostResult``."""
+    """A remote API call failed. Caught inside ``MediaGuru`` and turned into a failed ``PostResult``."""  # noqa: E501
 
     def __init__(self, message: str, *, status: int | None = None, retryable: bool = False) -> None:
         """Create the error.

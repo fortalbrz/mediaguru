@@ -11,7 +11,6 @@ import secrets
 import socket
 import threading
 import webbrowser
-from collections.abc import Callable
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
@@ -22,6 +21,8 @@ import httpx
 from mediaguru.errors import AuthError, ConfigError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mediaguru.client import MediaGuru
     from mediaguru.tokens import Token
 
@@ -29,7 +30,8 @@ logger = logging.getLogger(__name__)
 
 _PAGE = (
     "<!doctype html><html><head><meta charset='utf-8'><title>mediaguru</title></head>"
-    "<body style='font-family:sans-serif;max-width:32rem;margin:4rem auto'><h2>{title}</h2><p>{body}</p></body></html>"
+    "<body style='font-family:sans-serif;max-width:32rem;margin:4rem auto'>"
+    "<h2>{title}</h2><p>{body}</p></body></html>"
 )
 _POLL = 0.05  # seconds; how quickly server.shutdown() returns
 _MAX_ERROR_LEN = 80
@@ -63,7 +65,7 @@ def _page(title: str, body: str) -> bytes:
 def _make_handler(
     path: str, state: str, deliver: Callable[[tuple[str, str] | AuthError], None]
 ) -> type[BaseHTTPRequestHandler]:
-    """Build the request handler: GET ``path`` only; hands the outcome to ``deliver`` (any thread)."""
+    """Build the request handler: GET ``path`` only; hands the outcome to ``deliver`` (any thread)."""  # noqa: E501
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -80,12 +82,12 @@ def _make_handler(
                 self._send(400, "Bad request", "Missing or invalid state.")
             elif "error" in q:
                 deliver(AuthError(f"authorization denied: {q['error'][:_MAX_ERROR_LEN]}"))
-                self._send(400, "Authorization failed", "Access was not granted. Return to the terminal.")
+                self._send(400, "Authorization failed", "Access was not granted. Return to the terminal.")  # noqa: E501
             elif not q.get("code"):
                 self._send(400, "Bad request", "Missing code.")
             else:
                 deliver((q["code"], q["state"]))
-                self._send(200, "Authorization received", "You can close this window and return to the terminal.")
+                self._send(200, "Authorization received", "You can close this window and return to the terminal.")  # noqa: E501
 
         def _send(self, status: int, title: str, body: str) -> None:
             data = _page(title, body)
@@ -96,7 +98,7 @@ def _make_handler(
             self.end_headers()
             self.wfile.write(data)
 
-        def log_message(self, format: str, *args: object) -> None:  # ruff: ignore[builtin-argument-shadowing]
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             """Silence the stdlib request log (the query string holds the code)."""
 
     return Handler
@@ -108,26 +110,26 @@ class _ExclusiveServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
     def server_bind(self) -> None:
-        """Bind with exclusive use on Windows (SO_REUSEADDR there lets another process hijack the port)."""
+        """Bind with exclusive use on Windows (SO_REUSEADDR there lets another process hijack the port)."""  # noqa: E501
         exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
         if exclusive is not None:
             self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
         super().server_bind()
 
 
-def _bind(mg: MediaGuru, platform: str, handler: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:
+def _bind(mg: MediaGuru, platform: str, handler: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:  # noqa: E501
     """Bind the loopback server to the host/port of the redirect URI."""
     uri = urlsplit(mg.settings.redirect_uri(platform))
     try:
         host, port = uri.hostname, uri.port or 80
     except ValueError as exc:
-        raise ConfigError(f"invalid port in the redirect URI: {exc}") from exc
+        raise ConfigError(f"invalid port in the redirect URI: {exc}") from exc  # noqa: TRY003
     if uri.scheme != "http" or not host:
-        raise ConfigError(f"the local callback server needs an http redirect URI, got {uri.scheme or 'none'}://")
+        raise ConfigError(f"the local callback server needs an http redirect URI, got {uri.scheme or 'none'}://")  # noqa: TRY003
     try:
         server = _ExclusiveServer((host, port), handler)
     except (OSError, OverflowError) as exc:
-        raise ConfigError(f"cannot listen on {host}:{port} for the OAuth callback: {exc}") from exc
+        raise ConfigError(f"cannot listen on {host}:{port} for the OAuth callback: {exc}") from exc  # noqa: TRY003
     server.daemon_threads = True
     return server
 
@@ -137,21 +139,22 @@ async def run_local_auth(
     platform: str,
     *,
     open_browser: bool = True,
-    timeout: float = 300.0,  # ruff: ignore[async-function-with-timeout] - public API; enforced with asyncio.wait_for below
+    timeout: float = 300.0,  #  public API; enforced with asyncio.wait_for below  # noqa: ASYNC109
     on_url: Callable[[str], None] | None = None,
 ) -> Token:
     """Authorize ``platform`` without any server of your own: loopback callback + browser.
 
-    When ``<PLATFORM>_AUTHORIZED_REDIRECT_URL`` is set the redirect is served by the FastAPI server instead (see
-    :func:`run_server_auth`). Otherwise this starts a one-shot HTTP server on the host/port of
-    ``mg.settings.redirect_uri(platform)``, prints/opens the
-    authorization URL from ``mg.begin_auth(platform)``, waits for ``/<platform>/auth?code=&state=`` (or an
-    ``error`` parameter), answers with a small HTML page and completes via ``mg.acomplete_auth``.
+    When ``<PLATFORM>_AUTHORIZED_REDIRECT_URL`` is set the redirect is served by the FastAPI server
+    instead (see :func:`run_server_auth`). Otherwise this starts a one-shot HTTP server on the
+    host/port of ``mg.settings.redirect_uri(platform)``, prints/opens the authorization URL
+    from ``mg.begin_auth(platform)``, waits for ``/<platform>/auth?code=&state=`` (or an ``error``
+    parameter), answers with a small HTML page and completes via ``mg.acomplete_auth``.
 
     Args:
         mg: Client whose settings and token store are used.
         platform: ``"x"`` or ``"linkedin"``.
-        open_browser: Open the default browser (otherwise only the URL is reported via ``on_url`` and the log).
+        open_browser: Open the default browser (otherwise only the URL is reported via
+            ``on_url`` and the log).
         timeout: Seconds to wait for the redirect.
         on_url: Called with the authorization URL (the CLI prints it so it can be pasted manually).
 
@@ -161,7 +164,7 @@ async def run_local_auth(
     Raises:
         ConfigError: Credentials missing or the redirect URI cannot be bound.
         AuthError: Timeout, user denied access, state mismatch or the code was rejected.
-    """  # ruff: ignore[docstring-extraneous-exception] - ConfigError comes from begin_auth/_bind
+    """
     if mg.settings.redirect_override(platform):
         return await run_server_auth(mg, platform, open_browser=open_browser, timeout=timeout, on_url=on_url)
     req = mg.begin_auth(platform)
@@ -180,14 +183,15 @@ async def run_local_auth(
 
     path = urlsplit(mg.settings.redirect_uri(platform)).path
     server = _bind(mg, platform, _make_handler(path, req.state, deliver))
-    thread = threading.Thread(target=server.serve_forever, args=(_POLL,), name="mediaguru-oauth", daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(_POLL,), 
+        name="mediaguru-oauth", daemon=True)
     thread.start()
     try:
         await _announce(req.url, platform, open_browser=open_browser, on_url=on_url)
         try:
             result = await asyncio.wait_for(outcome, timeout)
         except TimeoutError as exc:
-            raise AuthError(f"timed out after {timeout:g}s waiting for the {platform} authorization") from exc
+            raise AuthError(f"timed out after {timeout:g}s waiting for the {platform} authorization") from exc  # noqa: E501, TRY003
         if isinstance(result, AuthError):
             raise result
         return await mg.acomplete_auth(platform, *result)
@@ -210,7 +214,7 @@ def _is_our_server(origin: str) -> bool:
     except (httpx.HTTPError, ValueError):
         return False
     return (
-        resp.status_code == httpx.codes.OK and isinstance(body, dict) and body.get("ok") is True and "version" in body
+        resp.status_code == httpx.codes.OK and isinstance(body, dict) and body.get("ok") is True and "version" in body  # noqa: E501
     )
 
 
@@ -222,13 +226,13 @@ def _start_api_server(mg: MediaGuru, host: str, port: int) -> Callable[[], None]
 
     Raises:
         ConfigError: The ``api`` extra is missing, or the port is taken by something else.
-    """
-    from mediaguru.server.serve import make_server
+    """  # noqa: E501
+    from mediaguru.server.serve import make_server  # noqa: PLC0415
 
     try:
         server, close = make_server("api", replace(mg.settings, host=host, port=port), mg=mg, port=port)
     except OSError as exc:
-        raise ConfigError(f"cannot listen on {host}:{port} for the OAuth redirect: {exc}") from exc
+        raise ConfigError(f"cannot listen on {host}:{port} for the OAuth redirect: {exc}") from exc  # noqa: TRY003
     threading.Thread(target=server.run, name="mediaguru-oauth-api", daemon=True).start()
     return close
 
@@ -238,7 +242,7 @@ async def run_server_auth(
     platform: str,
     *,
     open_browser: bool = True,
-    timeout: float = 300.0,  # ruff: ignore[async-function-with-timeout] - public API; enforced by the poll deadline
+    timeout: float = 300.0,  # public API; enforced by the poll deadline  # noqa: ASYNC109
     on_url: Callable[[str], None] | None = None,
 ) -> Token:
     """Authorize ``platform`` through the FastAPI server at ``<PLATFORM>_AUTHORIZED_REDIRECT_URL``.
@@ -263,14 +267,14 @@ async def run_server_auth(
         ConfigError: Credentials missing, the redirect URL is not a local http URL, the ``api`` extra is not
             installed, or the port is taken by another program.
         AuthError: Timeout before the token appeared.
-    """  # ruff: ignore[docstring-extraneous-exception] - AuthError comes from _wait_for_token
+    """  #  AuthError comes from _wait_for_token  # noqa: E501
     mg.settings.credentials(platform)  # fail fast: the server route would only answer an HTML error page
     uri = urlsplit(mg.settings.redirect_uri(platform))
     host = (uri.hostname or "").lower()
     origin = f"{uri.scheme}://{uri.netloc}"
     if host not in LOOPBACK or uri.scheme != "http":
-        raise ConfigError(
-            f"{origin} is not a local http URL: open {mg.settings.redirect_uri(platform)} on the server that hosts it"
+        raise ConfigError(  # noqa: TRY003
+            f"{origin} is not a local http URL: open {mg.settings.redirect_uri(platform)} on the server that hosts it"  # noqa: E501
         )
     before = mg.store.stored(platform)
     close: Callable[[], None] | None = None
@@ -281,7 +285,7 @@ async def run_server_auth(
         start = f"{origin}{uri.path}"
         key = mg.settings.env.get("MEDIAGURU_API_KEY")
         await _announce(
-            f"{start}?key={key}" if key else start,  # the key goes to the browser only, never to the log or callback
+            f"{start}?key={key}" if key else start,  # the key goes to the browser only, never to the log or callback  # noqa: E501
             platform,
             open_browser=open_browser,
             on_url=on_url,
@@ -299,7 +303,7 @@ async def _wait_ready(origin: str) -> None:
     deadline = loop.time() + _SERVER_READY
     while not await asyncio.to_thread(_is_our_server, origin):
         if loop.time() > deadline:
-            raise ConfigError(f"no mediaguru server answers {origin}/health (is the port used by another program?)")
+            raise ConfigError(f"no mediaguru server answers {origin}/health (is the port used by another program?)")  # noqa: E501, TRY003
         await asyncio.sleep(0.1)
 
 
@@ -309,11 +313,12 @@ async def _wait_for_token(mg: MediaGuru, platform: str, before: Token | None, li
         async with asyncio.timeout(limit):
             while True:
                 current = mg.store.stored(platform)
-                if current is not None and (before is None or current.access_token != before.access_token):
+                if current is not None and (before is None
+                    or current.access_token != before.access_token):
                     return current
                 await asyncio.sleep(_POLL_TOKEN)
     except TimeoutError as exc:
-        raise AuthError(f"timed out after {limit:g}s waiting for the {platform} authorization") from exc
+        raise AuthError(f"timed out after {limit:g}s waiting for the {platform} authorization") from exc  # noqa: E501, TRY003
 
 
 async def _announce(

@@ -177,6 +177,7 @@ def test_llm_defaults() -> None:
     assert (s.llm_provider, s.llm_model, s.linkedin_prompt, s.x_prompt) == (None, None, None, None)
     assert s.x_tier == "free"
     assert s.create_image is False
+    assert (s.image_provider, s.image_model) == (None, None)
     assert s.x_limit == 280
 
 
@@ -192,6 +193,8 @@ linkedin_prompt = "Be formal."
 x_prompt = "Be witty."
 x_tier = "premium"
 image = true
+image_provider = "gemini"
+image_model = "gemini-2.5-flash-image"
 """,
     )
     s = Settings.load(cfg, env={})
@@ -201,6 +204,7 @@ image = true
     assert s.x_tier == "premium"
     assert s.x_limit == 25000
     assert s.create_image is True
+    assert (s.image_provider, s.image_model) == ("gemini", "gemini-2.5-flash-image")
 
 
 @pytest.mark.parametrize("tag", ["pt_BR", "portuguese", "PT-br", "e", "en-USA"])
@@ -220,3 +224,10 @@ def test_image_must_be_boolean(tmp_path: Path) -> None:
     cfg = write(tmp_path / "c.toml", '[llm]\nimage = "yes"\n')
     with pytest.raises(ConfigError, match="image"):
         Settings.load(cfg, env={})
+
+
+def test_read_dotenv_empty_value_with_comment_is_empty(tmp_path: Path) -> None:
+    """Regression: ``VAR=   # comment`` (a documented-but-unset variable) must not become the comment text."""
+    f = tmp_path / ".env"
+    f.write_text('A=   # unset on purpose\nB = x # c\nC="#kept"\nD=a#b\n', encoding="utf-8")
+    assert read_dotenv(f) == {"A": "", "B": "x", "C": "#kept", "D": "a#b"}

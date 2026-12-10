@@ -35,6 +35,43 @@ X_LIMITS = {"free": 280, "premium": 25000}  # weighted characters per X account 
 _LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")  # BCP-47 subset: "pt", "pt-BR"
 
 
+EXAMPLE_TOML = """\
+# NO secrets here: X_CLIENT_ID/_SECRET and LINKEDIN_CLIENT_ID/_SECRET are environment variables.
+data_dir = "~/.mediaguru"          # tokens.json, queue.json, history.jsonl
+platforms = ["x", "linkedin"]      # default targets of `mediaguru post`
+
+[server]
+host = "127.0.0.1"
+port = 8083
+public_url = "http://127.0.0.1:8083"   # redirect URIs become <public_url>/x/auth and <public_url>/linkedin/auth
+# media_dir = "~/media"                # MCP image_path must live inside this directory (unset: no confinement)
+
+[http]
+timeout = 30
+max_retries = 2
+
+[x]
+scopes = ["tweet.read", "tweet.write", "users.read", "media", "offline.access"]
+
+[linkedin]
+version = "202611"                 # Linkedin-Version header (YYYYMM)
+scopes = ["openid", "profile", "w_member_social"]
+
+[llm]                              # `mediaguru chat`, POST /draft, MCP draft_post (pip install "mediaguru[llm]")
+# provider = "claude-agent-login"  # pyllmrouter provider; unset: auto-detect
+# model = ""                       # unset: the provider's default
+languages = ["pt-BR", "en-US"]     # one post per language and platform; the first is the primary language
+# linkedin_prompt = "..."          # style instructions (the 3000-character limit is always enforced)
+# x_prompt = "..."                 # style instructions
+x_tier = "free"                    # "free" (280 characters) or "premium" (25000)
+image = false                      # true: the LLM also writes an image prompt; `mediaguru chat` generates it
+# image_provider = "gemini"        # pyllmrouter image provider: gemini, openai, antigravity, claude, codex, diffusers
+# image_model = ""                 # unset: the provider's default
+# Unset provider/model/image_* keys are left to pyllmrouter's own variables (LLMROUTER_PROVIDER, CLAUDE_MODEL,
+# GEMINI_MODEL, LLMROUTER_IMAGE_PROVIDER, GEMINI_IMAGE_MODEL, OPENAI_IMAGE_MODEL ...), see .env.example.
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class Credentials:
     """OAuth application credentials of one platform. ``repr`` hides the secret."""
@@ -67,7 +104,9 @@ class Settings:
         linkedin_prompt: Style prompt for LinkedIn drafts (None: built-in default).
         x_prompt: Style prompt for X drafts (None: built-in default).
         x_tier: ``"free"`` (280) or ``"premium"`` (25000) X characters.
-        create_image: Reserved: whether drafting should also create an image (not used yet).
+        create_image: Whether drafting also asks for an image prompt (chat then generates the picture).
+        image_provider: ``pyllmrouter`` image provider (None: its own environment/auto-detection).
+        image_model: Model of that image provider (None: its default / ``*_IMAGE_MODEL``).
         env: Environment used for secrets and token overrides (injectable in tests).
     """
 
@@ -89,6 +128,8 @@ class Settings:
     x_prompt: str | None = None
     x_tier: str = "free"
     create_image: bool = False
+    image_provider: str | None = None
+    image_model: str | None = None
     env: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False, compare=False)
 
     @property
@@ -204,11 +245,30 @@ def read_dotenv(path: str | Path = ".env") -> dict[str, str]:
         value = value.strip()
         if value[:1] in {'"', "'"} and value[-1:] == value[:1] and len(value) > 1:
             value = value[1:-1]
+        elif value.startswith("#"):  # empty value followed by a comment
+            value = ""
         elif " #" in value:
             value = value.split(" #", 1)[0].rstrip()
         if key.strip():
             out[key.strip()] = value
     return out
+
+
+def find_config(path: str | Path | None = None, env: Mapping[str, str] | None = None) -> Path | None:
+    """The config file :meth:`Settings.load` would read.
+
+    Args:
+        path: Explicit file (must exist).
+        env: Environment (default ``os.environ`` plus ``./.env``).
+
+    Returns:
+        The file, or None when none exists (defaults apply).
+
+    Raises:
+        ConfigError: ``path`` was given but does not exist.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    env = {**read_dotenv(), **os.environ} if env is None else env
+    return _find_file(path, env, Path(env.get("MEDIAGURU_HOME", DEFAULT_DATA_DIR)).expanduser())
 
 
 def _find_file(path: str | Path | None, env: Mapping[str, str], data_dir: Path) -> Path | None:
@@ -266,5 +326,7 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
         x_prompt=str(llm["x_prompt"]) if llm.get("x_prompt") else None,
         x_tier=x_tier,
         create_image=image,
+        image_provider=str(llm["image_provider"]) if llm.get("image_provider") else None,
+        image_model=str(llm["image_model"]) if llm.get("image_model") else None,
         env=env,
     )

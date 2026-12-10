@@ -211,3 +211,55 @@ async def test_draft_post_error_is_a_dict(mg: MediaGuru, llm: list[str]) -> None
     out = await call(mg, "draft_post", {"instruction": "  "})
     assert out["ok"] is False
     assert "instruction" in out["error"]
+
+
+async def test_draft_post_returns_image_prompt(
+    settings: Settings, authorized: TokenStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reply = "===LINKEDIN===\nli\n===X===\nx\n===IMAGE===\na lighthouse\n"
+    monkeypatch.setattr("mediaguru.drafting.default_chat", lambda _s: FakeChat(reply))
+    mg = make_fake_mg(dataclasses.replace(settings, create_image=True), authorized)
+    out = await call(mg, "draft_post", {"instruction": "x"})
+    assert out["image_prompt"] == "a lighthouse"
+
+
+@pytest.fixture
+def gen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
+    from mediaguru import images
+    from mediaguru.errors import ConfigError
+
+    prompts: list[str] = []
+
+    async def fake(settings: Settings, prompt: str, *, directory: Path | None = None) -> images.GeneratedFile:  # ruff: ignore[unused-async]
+        prompts.append(prompt)
+        if prompt == "boom":
+            raise ConfigError("image generation failed: no provider")
+        path = tmp_path / "generated.png"
+        path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return images.GeneratedFile(path, "gemini", "m1", prompt)
+
+    monkeypatch.setattr(images, "agenerate_image", fake)
+    return prompts
+
+
+async def test_publish_post_with_generated_image(mg: MediaGuru, gen: list[str]) -> None:
+    out = await call(mg, "publish_post", {"text": "hi", "platforms": ["x"], "generate_image": "a lighthouse"})
+    assert out["ok"] is True
+    assert gen == ["a lighthouse"]
+    post = mg.platform("x").published[0]  # type: ignore[attr-defined]
+    assert post.media[0].alt == "a lighthouse"
+    assert out["generated_image"]["model"] == "m1"
+
+
+async def test_publish_post_generate_and_path_are_exclusive(mg: MediaGuru, png: Path, gen: list[str]) -> None:
+    out = await call(mg, "publish_post", {"text": "hi", "image_path": str(png), "generate_image": "p"})
+    assert out["ok"] is False
+    assert "either" in out["error"]
+    assert gen == []
+
+
+async def test_publish_post_generation_failure_is_a_dict(mg: MediaGuru, gen: list[str]) -> None:
+    out = await call(mg, "publish_post", {"text": "hi", "generate_image": "boom"})
+    assert out["ok"] is False
+    assert "image generation failed" in out["error"]
+    assert fake_published(mg) == 0

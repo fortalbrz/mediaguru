@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
+from mediaguru._version import __version__
 from mediaguru.client import MediaGuru
 from mediaguru.config import Settings
 from mediaguru.errors import AuthError, ConfigError, MediaGuruError, PlatformError, ValidationError
 from mediaguru.models import Media, Post, PostResult, Report, Visibility
-
-__version__ = "0.1.1"
 
 __all__ = [
     "AuthError",

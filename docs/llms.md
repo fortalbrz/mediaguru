@@ -21,6 +21,8 @@ report = await mg.apost(Post(text="Hi"), dry_run=True)  # async; Report.ok / .an
 mg.delete("x", "1234567890"); mg.status()
 
 from mediaguru.drafting import draft          # needs mediaguru[llm]; drafts only, never publishes
+from mediaguru.images import generate_image   # needs mediaguru[llm]; saves a file: .path/.provider/.model
+picture = generate_image(mg.settings, "a lighthouse at dawn, flat illustration")
 posts = draft(mg.settings, "create a post about market risk management")   # list[Draft]: platform, language, text, length, limit
 ```
 
@@ -36,7 +38,9 @@ remote failures come back as `PostResult(ok=False, error=...)`.
 | retry / error redaction | `http.py` |
 | OAuth callback server, PKCE helpers | `oauth.py` |
 | Markdown → text conversion, thread splitting | `markup.py` |
+| `init` / `doctor` / `--version` / `status` extras | `wizard.py` + `files.py` (init), `diagnose.py` (doctor, `llm_info`), `_version.py` |
 | scheduling | `scheduler.py` |
+| image generation (`--generate-image`, `/image`, `generate_image`) | `images.py` |
 | LLM drafting (prompts, languages, limits, `chat` backend) | `drafting.py` (`[llm]` keys in `config.py`) |
 | CLI commands | `cli.py` |
 | REST / MCP endpoints, serving | `server/` |

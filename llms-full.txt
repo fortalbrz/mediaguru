@@ -1,0 +1,192 @@
+# mediaguru - full reference for LLMs and agents
+
+<summary>
+mediaguru = one small async-first Python package that publishes text, images and video to X (Twitter) and LinkedIn
+concurrently. Surfaces: SDK, CLI (`mediaguru`), local REST API (FastAPI) and MCP server (FastMCP), both served by waitress.
+Optional (extra `llm`): LLM drafting of one post per platform and language, and post-image generation, through `pyllmrouter`.
+Operating model: publishing is a non-stop batch. A failing platform never aborts the others: problems found BEFORE any
+I/O (configuration, missing authorization, invalid post) raise; everything that fails DURING publishing is logged and
+returned as a sentinel `PostResult(ok=False, error=...)`.
+Repository: https://github.com/fortalbrz/mediaguru   License: MIT   Python: >=3.12
+</summary>
+
+<install>
+pip install "mediaguru[all] @ git+https://github.com/fortalbrz/mediaguru.git"
+core dependencies: httpx, typer, rich
+extras: api (fastapi, a2wsgi, waitress, python-multipart), mcp (fastmcp, a2wsgi, waitress),
+        llm (pyllmrouter>=0.4.5: drafting, image generation), all (api + mcp + llm)
+core imports never require fastapi / fastmcp / waitress / pyllmrouter (they are imported lazily).
+From a clone: `uv sync --all-extras`. Packages are managed with uv only (never bare pip in this repo).
+</install>
+
+<public_api>
+from mediaguru import MediaGuru, Post, Media, PostResult, Report, Settings, Visibility
+from mediaguru import MediaGuruError, ConfigError, AuthError, ValidationError, PlatformError, __version__
+
+mg = MediaGuru()                      # Settings.load(): mediaguru.toml + environment; MediaGuru(settings, store=..., http=...)
+report = mg.post("Hello", media="chart.png", alt="Q3 chart", to=["x", "linkedin"], visibility="PUBLIC", dry_run=False)
+report = await mg.apost(Post(text="Hi"), dry_run=True)       # async, platforms published concurrently
+mg.thread(text) / await mg.athread(text)                      # split a long text into an X thread (exact weighted counting)
+mg.delete("x", "1234567890") / await mg.adelete(...) -> PostResult
+mg.status() / await mg.astatus() -> {platform: {credentials, authorized, account, error}}
+mg.build_post(text, media, alt=..., visibility=..., reply_to=...) -> Post
+mg.begin_auth(platform) -> AuthRequest ; mg.complete_auth(platform, code, state) -> Token ; mg.platform(name) -> Platform
+
+Post(text, media=(), visibility=Visibility.PUBLIC, reply_to=None)      frozen dataclass
+Media(path, mime, alt=None)  Media.from_path(path, alt=None)           images / GIF / video; raises ValidationError
+PostResult(platform, ok, id, url, error, dry_run) .to_dict()           never raises: `ok` tells the story
+Report(results) .ok (all succeeded) .any_ok  report["x"] -> PostResult  .to_dict() -> {"ok", "results": [...]}
+Visibility: PUBLIC | CONNECTIONS (LinkedIn only; X posts are always public)
+Settings: immutable; Settings.load(path=None, env=None); fields host, port, public_url, timeout, data_dir, platforms,
+  x_scopes, linkedin_scopes, linkedin_version, max_retries, media_dir, languages, llm_provider, llm_model, linkedin_prompt,
+  x_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
+Constants in mediaguru.config: PLATFORMS=("x","linkedin"), LINKEDIN_LIMIT=3000, X_LIMITS={"free":280,"premium":25000}
+
+Drafting and images (need mediaguru[llm]; never publish):
+from mediaguru.drafting import DraftSession, Draft, draft, ensure_valid, build_system, parse_reply, default_chat
+posts = draft(settings, "create a post about market risk management")      # list[Draft]
+Draft(platform, language, text, length, limit, problems=()) .ok .to_dict()
+session = DraftSession(settings, chat_factory=None); drafts = await session.adraft(instruction)   # keeps the chat; session.image_prompt
+from mediaguru.images import agenerate_image, generate_image, alt_for, GeneratedFile
+file = generate_image(settings, "a lighthouse at dawn")                      # GeneratedFile(path, provider, model, prompt)
+from mediaguru.diagnose import diagnose, llm_info, probe_llm, Finding, Fix   # what `mediaguru doctor` / `status` use
+</public_api>
+
+<errors>
+MediaGuruError
+  ConfigError      missing/invalid configuration or credentials, LLM/image provider unavailable (raised before any I/O)
+  AuthError        no authorization stored for a platform (run `mediaguru auth <platform>`)
+  ValidationError  invalid post/arguments (limits, media rules, bad instruction or model reply)
+  PlatformError    a remote call failed (surfaced as PostResult.error; never contains tokens, secrets or headers)
+Two tiers: raise before network I/O; return a sentinel once I/O has started. MediaGuru is the only layer converting
+exceptions into PostResult. CLI exit codes: 0 success, 1 at least one publish/delete failed or doctor found errors,
+2 bad arguments / invalid post / missing credentials or authorization / bad configuration (one red line, no traceback).
+</errors>
+
+<limits>
+X: 280 weighted characters (`[llm] x_tier = "premium"` raises the validation limit to 25000; the 25000 figure is
+   UNVERIFIED in docs/api-reference.md). Weighting (twitter-text): Latin 1, emoji 2 (ZWJ adds nothing), CJK 2, URL 23,
+   after NFC normalization. Media: up to 4 images (5 MB each) or 1 GIF (15 MB) or 1 video; alt text <= 1000.
+LinkedIn: 3000 characters commentary (UNVERIFIED soft limit; the server error is surfaced anyway); 1..20 images or 1 video
+   (500 MB, conservative); alt text <= 4086; Linkedin-Version header (YYYYMM, `[linkedin] version`).
+Drafting always enforces these (LinkedIn 3000 and the X tier limit) and re-checks every draft with Platform.validate.
+HTTP: httpx only; 429/5xx/network errors retried with backoff (`[http] max_retries`), creating calls are not retried
+after the request may have been processed; error bodies are truncated and redacted.
+</limits>
+
+<cli>
+mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root options go BEFORE the command
+  auth <x|linkedin> [--no-browser]         authorize an account (browser; loopback callback server)
+  post TEXT [--file F] [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
+            [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT]   (media and generate-image are exclusive)
+  thread TEXT                              split a long text into an X thread
+  preview TEXT                             formatted text, weighted length and problems per platform, no network
+  chat [--yes|-y]                          LLM chat that drafts posts and publishes on request:
+        /post [x|linkedin] [lang ...]  publish (confirmation unless --yes)   /dry  validate only
+        /image PATH | gen [prompt] | off   attach a file or a generated image   /help   /quit
+  status                                   authorization + account per platform, mediaguru/pyllmrouter versions,
+                                           LLM provider/model and image provider/model
+  delete <x|linkedin> POST_ID
+  history [-n 20]
+  schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]
+  schedule list [--status S] | schedule cancel ID | schedule run [--once] [--interval 30]
+  serve api|mcp [--host 127.0.0.1] [--port 8083]        non-loopback host refuses to start without MEDIAGURU_API_KEY
+  config show | config init [--path mediaguru.toml]      (init never overwrites)
+  init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the
+                                           review), [llm] options; backups *.bak-<timestamp>; asks before saving
+  doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
+                                           server host/API key, .env git-ignore, pyllmrouter providers; exit 1 on errors
+`--json` machine-readable output. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
+</cli>
+
+<rest_api>
+mediaguru serve api -> http://127.0.0.1:8083 (no OpenAPI/Swagger pages)
+GET /x/auth, GET /linkedin/auth          start OAuth (no code) / finish it (the registered redirect URI)
+POST /publish                            multipart: text, platforms=x,linkedin, alt, visibility, dry_run, markdown (default true),
+                                         image, video, generate_image (prompt; exclusive with image/video; dry_run does not generate)
+POST /draft                              JSON {"instruction": "..."} -> {"ok": true, "posts": [Draft...], "image_prompt"?}; publishes nothing
+GET /status, GET /history, GET /health   DELETE /{platform}/posts/{id}
+Protections: MEDIAGURU_API_KEY (Authorization: Bearer; also ?key= to start OAuth) mandatory off loopback; Host/Origin allowlist
+(403); OAuth callback bound to the initiating browser by a cookie; responses never contain tokens or client secrets.
+Errors: ConfigError 400, ValidationError 422, AuthError 409.
+</rest_api>
+
+<mcp_server>
+mediaguru serve mcp -> streamable HTTP at http://127.0.0.1:8083/mcp (stateless, JSON responses; waitress cannot stream)
+Tools (never raise for expected problems: they return {"ok": false, "error": ...}):
+  publish_post(text, platforms=None, image_path=None, alt=None, dry_run=False, markdown=True, generate_image=None)
+  delete_post(platform, post_id)   status()   history(limit=20)   preview_post(text, platforms=None)
+  draft_post(instruction)          LLM drafts per platform and language; publishes nothing
+`[server] media_dir` confines image_path (and receives generated images). Same API key and Host/Origin rules as the REST API.
+</mcp_server>
+
+<configuration>
+Lookup: --config, $MEDIAGURU_CONFIG, ./mediaguru.toml, <MEDIAGURU_HOME>/config.toml (default ~/.mediaguru). Missing file = defaults.
+data_dir, platforms = ["x","linkedin"]
+[server] host port public_url media_dir          redirect URIs = <public_url>/x/auth and <public_url>/linkedin/auth
+[http] timeout max_retries
+[x] scopes   [linkedin] version scopes
+[llm]  languages (e.g. ["pt-BR","en-US"]; BCP-47 xx or xx-YY; first = primary, others localized as a native would write)
+       provider model                  pyllmrouter chat provider/model (unset: pyllmrouter's own variables, else auto-detect)
+       image (bool)                    the LLM also writes an ===IMAGE=== prompt and `mediaguru chat` generates the picture
+       image_provider image_model      gemini | openai | antigravity | claude | codex | diffusers (unset: pyllmrouter's variables, else first usable)
+       linkedin_prompt x_prompt        style instructions (limits are appended by code and cannot be removed)
+       x_tier                          "free" (280) | "premium" (25000)
+A value set in mediaguru.toml is passed as an explicit argument to pyllmrouter and wins over its environment variables.
+Templates: mediaguru.example.toml, .env.example.
+</configuration>
+
+<environment>
+Secrets only from the environment (or ./.env; real variables win). Never logged or returned.
+X_CLIENT_ID X_CLIENT_SECRET LINKEDIN_CLIENT_ID LINKEDIN_CLIENT_SECRET            OAuth application credentials (required)
+MEDIAGURU_CONFIG MEDIAGURU_HOME MEDIAGURU_API_KEY                                config file, data dir, bearer key for the servers
+X_ACCESS_TOKEN X_REFRESH_TOKEN LINKEDIN_ACCESS_TOKEN LINKEDIN_REFRESH_TOKEN LINKEDIN_PERSON_URN   CI token seeds (stored tokens: <data_dir>/tokens.json)
+X_AUTHORIZED_REDIRECT_URL LINKEDIN_AUTHORIZED_REDIRECT_URL                       redirect URL registered in the developer console
+MEDIAGURU_LIVE_VIDEO                                                             live tests only (path to a small .mp4)
+pyllmrouter variables (read by pyllmrouter itself; importing it also loads ./.env without overriding set variables;
+./.env cannot set *_CLI_PATH, *_SERVER, *_HOST or CODEX_HOME: use ~/.llmrouter/.env):
+LLMROUTER_PROVIDER LLMROUTER_EMBEDDING_PROVIDER LLMROUTER_HOME LLMROUTER_CONFIG LLMROUTER_ENV_FILE LLMROUTER_LOAD_ENV
+LLMROUTER_SWITCH_ON_QUOTA LLMROUTER_WEB_SEARCH CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CLI_PATH CLAUDE_AGENT_MODEL CLAUDE_MODEL
+ANTHROPIC_API_KEY CLAUDE_TOKEN ANTHROPIC_MODEL GEMINI_API_KEY GOOGLE_API_KEY GEMINI_MODEL GEMINI_EMBED_MODEL AGY_CLI_PATH
+AGY_CLI_TIMEOUT AGY_CLI_MODEL AGY_CLI_MODE CODEX_CLI_PATH CODEX_MODEL CODEX_HOME CODEX_TIMEOUT OLLAMA_SERVER OLLAMA_HOST
+OLLAMA_EMBED_MODEL LLAMACPP_SERVER LLAMACPP_MODEL LLAMACPP_API_KEY LLAMACPP_CLI_PATH LLAMACPP_EMBED_SERVER LLAMACPP_EMBED_MODEL
+LLMROUTER_IMAGE_PROVIDER LLMROUTER_IMAGE_LOCAL GEMINI_IMAGE_MODEL OPENAI_API_KEY AI_GATEWAY_API_KEY LLMROUTER_IMAGE_TIMEOUT
+LLMROUTER_IMAGE_CLAUDE_STRATEGY OPENAI_IMAGE_MODEL DIFFUSERS_IMAGE_MODEL
+Full explanation of each: pyllmrouter's README / llms-full.txt.
+</environment>
+
+<flows>
+Authorize: begin_auth -> state (+ PKCE verifier for X) -> browser -> redirect to <public_url>/<platform>/auth -> complete_auth stores the token.
+  `mediaguru auth` runs a one-shot loopback callback server (or reuses `serve api` when X/LINKEDIN_AUTHORIZED_REDIRECT_URL forces a path).
+Publish: validate every post (no network) -> fresh token (one refresh + retry on 401) -> concurrent platform publish -> history entry.
+  `post`/`/publish` group platforms that end up with the same text, preflight-validate every group, then send.
+Drafting: DraftSession.adraft(instruction) -> one LLM call returns ===LINKEDIN[:lang]=== / ===X[:lang]=== blocks (+ ===IMAGE===
+  when `[llm] image`) -> parse_reply -> Platform.validate each draft -> over-limit drafts get ONE shorten request -> still too
+  long: flagged in Draft.problems (never truncated); ensure_valid() raises ValidationError listing them (REST/MCP);
+  chat refuses to publish flagged drafts. Languages x platforms = number of posts (2 languages = 4 posts), each published by its own
+  MediaGuru.post(text, to=[platform]); a failure never stops the others.
+Images: path OR prompt, never both. Generation happens before the platform preflight; failure raises ConfigError and nothing is
+  published. Files are saved in [server] media_dir or <data_dir>/images; alt text defaults to the prompt (<= 300 characters).
+Scheduling: JSON-file queue; a due job is claimed as `running` first and is never re-posted automatically after a crash.
+Setup: `mediaguru init` writes mediaguru.toml (comments of the old file are not kept; backup made) and merges .env keeping
+  comments and other variables. `mediaguru doctor --fix` repairs an unreadable config and adds .env to .gitignore.
+</flows>
+
+<invariants>
+Platforms are stateless and pure (client, token, post passed in); no module-level mutable state.
+Core imports never need fastapi, fastmcp, waitress or pyllmrouter.
+Secrets only from env; tokens only in tokens.json; error text never contains tokens, secrets or request headers.
+Default tests are offline (httpx.MockTransport, fake chats); live tests are @pytest.mark.live and opt-in.
+notes/ is private: never read, list, grep or reference it.
+Redirect URI = <public_url>/<platform>/auth unless X/LINKEDIN_AUTHORIZED_REDIRECT_URL is set.
+</invariants>
+
+<development>
+Quality gates (CI order): uv run ruff format . ; uv run ruff check . --fix ; uv run pyrefly check ; uv run pytest -x   (coverage >= 90 %).
+Conventions are owned by ruff.toml and pyproject.toml. Branches feat/ fix/ chore/, conventional commits, never commit to main.
+Tests clear every pyllmrouter/credential variable per test (importing pyllmrouter loads ./.env into os.environ).
+Live tests: uv run pytest -m live --no-cov -s tests/live   (real accounts; unique URL-free text; always cleaned up).
+Docs to keep in sync: README.md, docs/llms.md, docs/architecture.md, docs/development.md, docs/api-reference.md, llms.txt, llms-full.txt
+(tests/test_docs.py checks them against the code).
+Knowledge graph: graphify query "<question>" over graphify-out/ (build with `graphify update src`, never at the repo root).
+</development>

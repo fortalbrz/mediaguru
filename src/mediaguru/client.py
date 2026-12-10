@@ -52,7 +52,7 @@ class MediaGuru:
         >>> mg = MediaGuru()  # doctest: +SKIP
         >>> mg.post("Hello world", media="chart.png").ok  # doctest: +SKIP
         True
-    """
+    """  # noqa: E501
 
     def __init__(
         self,
@@ -372,13 +372,13 @@ class MediaGuru:
         """
         token = self.store.get(p.name)
         if token is None:
-            raise AuthError(f"{p.name} is not authorized; run `mediaguru auth {p.name}`")
+            raise AuthError(f"{p.name} is not authorized; run `mediaguru auth {p.name}`")  # noqa: TRY003
         if not token.expired() and stale is None:
             return token
         if not token.refresh_token:
-            raise AuthError(f"{p.title} token expired and cannot be refreshed; run `mediaguru auth {p.name}`")
+            raise AuthError(f"{p.title} token expired and cannot be refreshed; run `mediaguru auth {p.name}`")  # noqa: TRY003
         lock = _refresh_lock(p.name)
-        while not lock.acquire(blocking=False):  # ruff: ignore[async-busy-wait] - cross-thread lock; polling is cancel-safe
+        while not lock.acquire(blocking=False):  # noqa: ASYNC110
             await asyncio.sleep(_REFRESH_POLL)
         try:
             current = self.store.get(p.name) or token  # another task/thread may have refreshed already
@@ -390,12 +390,12 @@ class MediaGuru:
         finally:
             lock.release()
 
-    async def _authed(self, http: httpx.AsyncClient, p: Platform, op: Callable[[Token], Awaitable[T]]) -> T:
+    async def _authed(self, http: httpx.AsyncClient, p: Platform, op: Callable[[Token], Awaitable[T]]) -> T:  # noqa: E501
         """Run ``op(token)``; on HTTP 401 with a refresh token available, refresh once and retry once.
 
         This covers access tokens whose age is unknown (for example ``X_ACCESS_TOKEN`` from the environment, valid
         2 hours): a 401 means "expired", not "failed".
-        """
+        """  # noqa: E501
         token = await self._fresh_token(http, p)
         try:
             return await op(token)
@@ -436,11 +436,11 @@ class _ClientScope:
             await self._own.aclose()
 
 
-def _run(coro: Coroutine[Any, Any, T]) -> T:
+def _run[T](coro: Coroutine[Any, Any, T]) -> T:
     """Run a coroutine to completion from synchronous code."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
     coro.close()
-    raise RuntimeError("a loop is already running; use the async method (apost, adelete, ...) instead")
+    raise RuntimeError("a loop is already running; use the async method (apost, adelete, ...) instead")  # noqa: TRY003

@@ -6,7 +6,7 @@ model for every post in one reply delimited by markers (``===LINKEDIN:pt-BR===``
 platform limit and asks the model once to shorten the ones that are too long. Text is never truncated here:
 posts that still do not fit are returned flagged (``Draft.problems``) and :func:`ensure_valid` turns that into an
 error for callers that cannot show them.
-"""
+"""  # noqa: E501
 
 from __future__ import annotations
 
@@ -23,15 +23,15 @@ from mediaguru.models import Post
 
 logger = logging.getLogger(__name__)
 
-_MARKER = re.compile(r"^===(LINKEDIN|X)(?::([A-Za-z]{2,3}(?:-[A-Za-z]{2})?))?===[ \t]*$", re.MULTILINE)
+_MARKER = re.compile(r"^===(LINKEDIN|X|IMAGE)(?::([A-Za-z]{2,3}(?:-[A-Za-z]{2})?))?===[ \t]*$", re.MULTILINE)
 
 DEFAULT_LINKEDIN_PROMPT = (
-    "LinkedIn: a professional, insightful post for a business audience: a strong first line (hook), short "
-    "paragraphs, concrete takeaways, a closing question or call to action and a few relevant hashtags. "
+    "LinkedIn: a professional, insightful post for a business audience: a strong first line (hook), short "  # noqa: E501
+    "paragraphs, concrete takeaways, a closing question or call to action and a few relevant hashtags. "  # noqa: E501
     "Use plenty of emoji as visual bullets and accents."
 )
 DEFAULT_X_PROMPT = (
-    "X: an informal, punchy, conversational post: direct, a bit playful, one clear idea, optional hashtags. "
+    "X: an informal, punchy, conversational post: direct, a bit playful, one clear idea, optional hashtags. "  # noqa: E501
     "Use plenty of emoji."
 )
 
@@ -97,29 +97,29 @@ def default_chat(settings: Settings) -> ChatLike:
         ConfigError: ``pyllmrouter`` is not installed or no provider is usable.
     """
     try:
-        from pyllmrouter import LLMError, create_chat
+        from pyllmrouter import LLMError, create_chat  # noqa: PLC0415
     except ImportError as exc:
-        raise ConfigError('drafting needs pyllmrouter: pip install "mediaguru[llm]"') from exc
+        raise ConfigError('drafting needs pyllmrouter: pip install "mediaguru[llm]"') from exc  # noqa: TRY003
     try:
         return create_chat(settings.llm_provider, settings.llm_model)
     except LLMError as exc:
-        raise ConfigError(f"LLM provider unavailable: {exc}") from exc
+        raise ConfigError(f"LLM provider unavailable: {exc}") from exc  # noqa: TRY003
 
 
-class _NeverRaised(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class _NeverRaised(Exception):  # noqa: N818
     """Stands in for ``pyllmrouter.LLMError`` when that package is not installed (nothing to catch)."""
 
 
 async def _say(chat: ChatLike, prompt: str) -> str:
     """One chat turn; any ``pyllmrouter`` failure (provider unusable, timeout...) becomes ``ConfigError``."""
     try:
-        from pyllmrouter import LLMError
+        from pyllmrouter import LLMError  # noqa: PLC0415
     except ImportError:
-        LLMError = _NeverRaised  # ruff: ignore[non-lowercase-variable-in-function]
+        LLMError = _NeverRaised  # noqa: N806
     try:
         return await chat.achat(prompt)
     except LLMError as exc:
-        raise ConfigError(f"LLM request failed: {exc}") from exc
+        raise ConfigError(f"LLM request failed: {exc}") from exc  # noqa: TRY003
 
 
 def _limits(settings: Settings) -> dict[str, int]:
@@ -156,11 +156,11 @@ def build_system(settings: Settings) -> str:
         "linkedin": settings.linkedin_prompt or DEFAULT_LINKEDIN_PROMPT,
         "x": settings.x_prompt or DEFAULT_X_PROMPT,
     }
-    parts = ["You write social media posts from the user's instructions. Plain text only (no Markdown)."]
+    parts = ["You write social media posts from the user's instructions. Plain text only (no Markdown)."]  # noqa: E501
     parts += [styles[p] for p in _platforms(settings)]
     parts.append(
         "HARD LIMITS, never exceeded: "
-        + "; ".join(f"{'LinkedIn' if p == 'linkedin' else 'X'} {limits[p]} characters" for p in _platforms(settings))
+        + "; ".join(f"{'LinkedIn' if p == 'linkedin' else 'X'} {limits[p]} characters" for p in _platforms(settings))  # noqa: E501
         + ". On X an emoji counts as 2 characters and any URL as 23. Count before answering."
     )
     if settings.languages:
@@ -168,17 +168,55 @@ def build_system(settings: Settings) -> str:
         parts.append(
             f"Languages: write the original post in {primary}. "
             + (
-                f"Then localize it (do not translate word for word) for: {', '.join(others)}. Write each version as "
-                "a native of that country would write it from scratch: natural, colloquial, with local idioms, "
-                "examples, and number/date/currency formats; keep the facts, the message and the emoji style. "
+                f"Then localize it (do not translate word for word) for: {', '.join(others)}. Write each version as "  # noqa: E501
+                "a native of that country would write it from scratch: natural, colloquial, with local idioms, "  # noqa: E501
+                "examples, and number/date/currency formats; keep the facts, the message and the emoji style. "  # noqa: E501
                 if others
                 else ""
             )
             + "Each language gets its own post on every platform, within that platform's limit."
         )
     layout = "\n".join(f"{_marker(p, lang)}\n<post text>" for p, lang in _slots(settings))
+    if settings.create_image:
+        layout += (
+            "\n===IMAGE===\n<one English prompt for an image generator: a concrete, eye-catching visual that fits "
+            "the posts; no text, letters or logos in the image>"
+        )
     parts.append(f"Reply with exactly these blocks and nothing else:\n{layout}")
     return "\n\n".join(parts)
+
+
+def _blocks(reply: str) -> dict[tuple[str, str | None], str]:
+    """Every marker block of a reply, keyed by ``(platform or "image", language)``.
+
+    Raises:
+        ValidationError: The same marker appears twice.
+    """
+    found: dict[tuple[str, str | None], str] = {}
+    matches = list(_MARKER.finditer(reply))
+    for i, m in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(reply)
+        language = m.group(2)
+        if language:  # tolerate "pt-br" from the model
+            head, _, tail = language.partition("-")
+            language = f"{head.lower()}-{tail.upper()}" if tail else head.lower()
+        key = (m.group(1).lower(), language)
+        if key in found:
+            raise ValidationError(f"model reply has {m.group(0)} twice")
+        found[key] = reply[m.end() : end].strip()
+    return found
+
+
+def parse_image_prompt(reply: str) -> str | None:
+    """The ``===IMAGE===`` block of a reply.
+
+    Args:
+        reply: Raw model text.
+
+    Returns:
+        The image prompt, or None when the block is missing or empty.
+    """
+    return _blocks(reply).get(("image", None)) or None
 
 
 def parse_reply(reply: str, platforms: Sequence[str], languages: Sequence[str]) -> list[tuple[str, str | None, str]]:
@@ -195,27 +233,16 @@ def parse_reply(reply: str, platforms: Sequence[str], languages: Sequence[str]) 
     Raises:
         ValidationError: A marker is missing, repeated or has an empty post.
     """
-    found: dict[tuple[str, str | None], str] = {}
-    matches = list(_MARKER.finditer(reply))
-    for i, m in enumerate(matches):
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(reply)
-        language = m.group(2)
-        if language:  # tolerate "pt-br" from the model
-            head, _, tail = language.partition("-")
-            language = f"{head.lower()}-{tail.upper()}" if tail else head.lower()
-        key = (m.group(1).lower(), language)
-        if key in found:
-            raise ValidationError(f"model reply has {m.group(0)} twice")
-        found[key] = reply[m.end() : end].strip()
+    found = _blocks(reply)
     out: list[tuple[str, str | None, str]] = []
     for lang in languages or (None,):
         for platform in platforms:
             text = found.get((platform, lang))
             label = f"{platform.upper()}{f' ({lang})' if lang else ''}"
             if text is None:
-                raise ValidationError(f"model reply is missing the {label} post")
+                raise ValidationError(f"model reply is missing the {label} post")  # noqa: TRY003
             if not text:
-                raise ValidationError(f"model reply has an empty {label} post")
+                raise ValidationError(f"model reply has an empty {label} post")  # noqa: TRY003
             out.append((platform, lang, text))
     return out
 
@@ -232,7 +259,8 @@ def ensure_valid(drafts: list[Draft]) -> list[Draft]:
     Raises:
         ValidationError: Lists every problem with its platform and language.
     """
-    problems = [f"{d.platform}{f'/{d.language}' if d.language else ''}: {p}" for d in drafts for p in d.problems]
+    problems = [f"{d.platform}{f'/{d.language}' if d.language else ''}: {p}"
+        for d in drafts for p in d.problems]
     if problems:
         raise ValidationError("; ".join(problems))
     return drafts
@@ -241,7 +269,8 @@ def ensure_valid(drafts: list[Draft]) -> list[Draft]:
 class DraftSession:
     """A drafting conversation: one LLM chat, any number of turns."""
 
-    def __init__(self, settings: Settings, chat_factory: Callable[[Settings], ChatLike] | None = None) -> None:
+    def __init__(self, settings: Settings, 
+            chat_factory: Callable[[Settings], ChatLike] | None = None) -> None:
         """Bind the session to its settings; the chat is created on the first turn.
 
         Args:
@@ -251,6 +280,7 @@ class DraftSession:
         self.settings = settings
         self._factory = chat_factory
         self._chat: ChatLike | None = None
+        self.image_prompt: str | None = None  # from the last reply when ``create_image`` is on
 
     def _ask(self) -> ChatLike:
         """The chat, created (with its system prompt) on first use."""
@@ -262,12 +292,13 @@ class DraftSession:
     def _reminder(self) -> str:
         """Per-turn format reminder (models drift in long chats)."""
         blocks = ", ".join(_marker(p, lang) for p, lang in _slots(self.settings))
-        return f"Reply with exactly these blocks: {blocks}."
+        extra = ", ===IMAGE===" if self.settings.create_image else ""
+        return f"Reply with exactly these blocks: {blocks}{extra}."
 
     def _draft(self, parsed: list[tuple[str, str | None, str]]) -> list[Draft]:
         """Measure and validate parsed posts."""
-        from mediaguru.platforms import build
-        from mediaguru.platforms.x import x_weighted_length
+        from mediaguru.platforms import build  # noqa: PLC0415
+        from mediaguru.platforms.x import x_weighted_length  # noqa: PLC0415
 
         limits = _limits(self.settings)
         drafts = []
@@ -289,13 +320,14 @@ class DraftSession:
         Raises:
             ValidationError: Empty instruction or a model reply that does not follow the format.
             ConfigError: The LLM could not be set up.
-        """  # ruff: ignore[docstring-extraneous-exception]
+        """
         if not instruction.strip():
-            raise ValidationError("instruction must not be empty")
+            raise ValidationError("instruction must not be empty")  # noqa: TRY003
         chat = self._ask()
         languages, platforms = self.settings.languages, _platforms(self.settings)
         reply = await _say(chat, f"{instruction.strip()}\n\n{self._reminder()}")
         drafts = self._draft(parse_reply(reply, platforms, languages))
+        self.image_prompt = parse_image_prompt(reply)
         too_long = [d for d in drafts if not d.ok]
         if too_long:
             logger.info("%d draft(s) over the limit; asking the model to shorten", len(too_long))
@@ -307,7 +339,9 @@ class DraftSession:
                 f"emoji style, and send ALL posts again. {self._reminder()}"
             )
             try:
-                drafts = self._draft(parse_reply(await _say(chat, retry), platforms, languages))
+                again = await _say(chat, retry)
+                drafts = self._draft(parse_reply(again, platforms, languages))
+                self.image_prompt = parse_image_prompt(again) or self.image_prompt
             except (ValidationError, ConfigError):
                 logger.warning("shortened reply was unusable; keeping the first drafts (flagged)")
         return drafts

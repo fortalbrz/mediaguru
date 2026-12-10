@@ -145,6 +145,7 @@ def _add_routes(app: FastAPI, mg: MediaGuru, settings: Settings) -> None:
                     visibility=_field(form, "visibility"),
                     dry_run=(_field(form, "dry_run") or "").lower() in TRUE,
                     markdown=(_field(form, "markdown") or "true").lower() in TRUE,
+                    generate_image=_field(form, "generate_image"),
                 )
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)

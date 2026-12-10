@@ -1,10 +1,11 @@
 """Scheduled posts: a JSON queue in ``<data_dir>/queue.json`` drained by :meth:`Scheduler.run_once`.
 
-A job is claimed (``pending`` -> ``running``, persisted) **before** it is posted, so no other worker or process
-picks it up. A failing job is marked ``failed`` (with the error in ``result``) and never stops the others
-(non-stop batch). A job that reached only some platforms is also ``failed`` and is **not** retried
-automatically, so nothing is posted twice; its per-platform ``result`` shows what went out. A ``running`` job
-older than the stale timeout (the process died mid-post) is marked ``failed`` and is never re-posted.
+A job is claimed (``pending`` -> ``running``, persisted) **before** it is posted, so no other worker
+or process picks it up. A failing job is marked ``failed`` (with the error in ``result``) and never
+stops the others (non-stop batch). A job that reached only some platforms is also ``failed`` and is
+**not** retried automatically, so nothing is posted twice; its per-platform ``result`` shows what 
+went out. A ``running`` job older than the stale timeout (the process died mid-post) is marked 
+``failed`` and is never re-posted.
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Generator
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +28,8 @@ from mediaguru.config import PLATFORMS
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from mediaguru.client import MediaGuru
 
 logger = logging.getLogger(__name__)
@@ -100,7 +102,7 @@ class Job:
                 started_at=None if data.get("started_at") is None else float(data["started_at"]),
             )
         except (KeyError, TypeError, ValueError) as exc:
-            raise ConfigError(f"malformed job in {QUEUE_FILE}: {exc!r}") from exc
+            raise ConfigError(f"malformed job in {QUEUE_FILE}: {exc!r}") from exc  # noqa: TRY003
 
 
 class Scheduler:
@@ -117,13 +119,15 @@ class Scheduler:
 
         Args:
             mg: Client used to publish due jobs.
-            stale_after: Seconds after which a ``running`` job counts as interrupted (marked ``failed``).
+            stale_after: Seconds after which a ``running`` job counts as
+                interrupted (marked ``failed``).
         """
         self.mg = mg
         self.stale_after = stale_after
         self.path = Path(mg.settings.data_dir) / QUEUE_FILE
         self._lock = threading.Lock()
-        self._unsaved: dict[str, Job] = {}  # finished here but the final write failed; never re-posted
+        # finished here but the final write failed; never re-posted
+        self._unsaved: dict[str, Job] = {}
 
     # ------------------------------------------------------------------ public API
 
@@ -154,9 +158,9 @@ class Scheduler:
         targets = tuple(platforms or self.mg.settings.platforms)
         bad = [p for p in targets if p not in PLATFORMS]
         if bad:
-            raise ValidationError(f"unknown platform(s): {bad}; expected one of {PLATFORMS}")
+            raise ValidationError(f"unknown platform(s): {bad}; expected one of {PLATFORMS}")  # noqa: TRY003
         if not text.strip() and not media:
-            raise ValidationError("nothing to schedule: text and media are both empty")
+            raise ValidationError("nothing to schedule: text and media are both empty")  # noqa: TRY003
         when = at.timestamp() if isinstance(at, datetime) else float(at)
         job = Job(uuid.uuid4().hex[:12], when, text, tuple(str(m) for m in media), alt, targets)
         with self._locked():
@@ -232,7 +236,7 @@ class Scheduler:
     async def _run_job(self, job: Job) -> Job:
         """Publish one job and persist its outcome; never raises."""
         try:
-            report = await self.mg.apost(job.text, list(job.media) or None, to=job.platforms, alt=job.alt)
+            report = await self.mg.apost(job.text, list(job.media) or None, to=job.platforms, alt=job.alt)  # noqa: E501
             status, result = ("done" if report.ok else "failed"), report.to_dict()
         except MediaGuruError as exc:
             status, result = "failed", {"error": str(exc)}
@@ -301,7 +305,7 @@ class Scheduler:
                     except OSError:
                         logger.debug("cannot inspect the queue lock", exc_info=True)
                     if time.monotonic() > deadline:
-                        raise ConfigError(f"timed out waiting for the queue lock {lock}") from None
+                        raise ConfigError(f"timed out waiting for the queue lock {lock}") from None  # noqa: TRY003
                     time.sleep(0.01)
             try:
                 yield
@@ -310,7 +314,7 @@ class Scheduler:
                     lock.unlink()
 
     def _update(self, job_id: str, only_from: str | None, **changes: Any) -> Job | None:
-        """Change one job under the lock held by the caller; ``None`` when absent or in another state."""
+        """Change one job under the lock held by the caller; ``None`` when absent or in another state."""  # noqa: E501
         jobs = self._load()
         for i, job in enumerate(jobs):
             if job.id == job_id and (only_from is None or job.status == only_from):
@@ -326,9 +330,9 @@ class Scheduler:
         except FileNotFoundError:
             return []
         except (OSError, json.JSONDecodeError) as exc:
-            raise ConfigError(f"cannot read {self.path}: {exc}") from exc
+            raise ConfigError(f"cannot read {self.path}: {exc}") from exc  # noqa: TRY003
         if not isinstance(raw, list):
-            raise ConfigError(f"{self.path} must contain a JSON list")
+            raise ConfigError(f"{self.path} must contain a JSON list")  # noqa: TRY003
         return [Job.from_dict(item) for item in raw]
 
     def _save(self, jobs: list[Job]) -> None:

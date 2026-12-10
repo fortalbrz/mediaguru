@@ -26,6 +26,9 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 > Platform rules change. [docs/api-reference.md](docs/api-reference.md) records what was verified against the official
 > docs (and what was **not**). X is pay-per-use: check current prices before automating.
 
+> Machine-readable docs for LLMs and agents: [`llms.txt`](llms.txt) (index), [`llms-full.txt`](llms-full.txt)
+> (complete reference), [`docs/llms.md`](docs/llms.md) and [`AGENTS.md`](AGENTS.md).
+
 ## Contents
 
 - [Install](#install) 
@@ -53,6 +56,8 @@ pip install "mediaguru[all]"
 From a clone: `uv sync` (includes both extras and the dev tools).
 
 ## Set up the platforms
+
+![CLI config show](docs/img/cli_status.png)
 
 Both platforms use OAuth 2.0. You create one developer app per platform, then export its credentials:
 
@@ -117,6 +122,8 @@ Every API call sends `Linkedin-Version: 202611` (configurable: LinkedIn sunsets 
 </details>
 
 ## Configuration
+
+![CLI config show](docs/img/cli_config_show.png)
 
 General settings live in an optional TOML file, searched in this order: `--config` (root option, see [CLI](#cli)),
 `$MEDIAGURU_CONFIG`, `./mediaguru.toml`, `$MEDIAGURU_HOME/config.toml` (default `~/.mediaguru/config.toml`).
@@ -204,15 +211,19 @@ running event loop).
 
 ## CLI
 
+![CLI ux](docs/img/cli_ux.png)
+
 ```text
-mediaguru [--json] [--config FILE] [-v] COMMAND ...     # root options go BEFORE the command
+mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...   # root options go BEFORE the command
+mediaguru init [--env-file F] [--dry-run]   # guided setup: platforms, credentials (.env), LLM options (mediaguru.toml)
+mediaguru doctor [--fix] [--env-file F]     # diagnose config, credentials, authorization, servers, LLM; --fix repairs
 mediaguru auth <x|linkedin> [--no-browser]
 mediaguru post TEXT [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
-                    [--file PATH] [--markdown|--plain] [--dry-run]
+                    [--file PATH] [--markdown|--plain] [--dry-run] [--generate-image PROMPT]
 mediaguru thread TEXT            # split a long text into an X thread
 mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X posts and publishes them on request
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
-mediaguru status                 # authorization state and account per platform
+mediaguru status                 # authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID
 mediaguru history [-n 20]
 mediaguru schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]
@@ -220,6 +231,14 @@ mediaguru schedule list | cancel ID | run [--once] [--interval 30]
 mediaguru serve api|mcp [--host 127.0.0.1] [--port 8083]
 mediaguru config show | init
 ```
+
+**`mediaguru init`** asks for the platforms, the OAuth credentials (secrets are typed hidden and stored in `.env`, never
+shown) and the `[llm]` options, shows a review (secrets masked) and writes only after you confirm. Existing files are
+backed up (`*.bak-<timestamp>`) and `.env` keeps its comments and other variables; comments of `mediaguru.toml` are not
+kept. **`mediaguru doctor`** checks the config file, data dir, credentials (names only), authorization, redirect URIs,
+the server host/API key, whether `.env` is git-ignored and, with `pyllmrouter` installed, whether the chosen chat and
+image providers are usable. It exits 1 on errors; `--fix` repairs what it can (unreadable config, `.gitignore`).
+`mediaguru --version` prints the version from `pyproject.toml`.
 
 `--json` and `--config` are **root options**: write `mediaguru --json post "Hi" --plain` or
 `mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). Markdown is converted by default;
@@ -245,7 +264,7 @@ you > /post            # asks "Publish 4 posts (2 LinkedIn, 2 X)? [y/N]"
 
 The LLM writes a professional LinkedIn post and an informal X post, both with plenty of emoji. Chat commands:
 `/post [x|linkedin] [lang ...]` publishes (all drafts, or only those matching the filters, e.g. `/post x pt-BR`) after
-a confirmation (`--yes` skips it), `/dry` only validates, `/help`, `/quit`. Every post is published by itself to its
+a confirmation (`--yes` skips it), `/dry` only validates, `/image ...` (see [Images](#images)), `/help`, `/quit`. Every post is published by itself to its
 own platform, a failure never stops the others, and **nothing is ever published without `/post`**.
 
 Settings in the `[llm]` section of `mediaguru.toml`:
@@ -256,15 +275,41 @@ Settings in the `[llm]` section of `mediaguru.toml`:
 | `linkedin_prompt` | style instructions for LinkedIn | built-in professional prompt |
 | `x_prompt` | style instructions for X | built-in informal prompt |
 | `x_tier` | `"free"` (280 characters) or `"premium"` (25000) | `"free"` |
-| `image` | create a post image (stored for a future version, not used yet) | `false` |
-| `provider`, `model` | `pyllmrouter` provider and model | auto-detect |
+| `image` | `true`: the LLM also writes an image prompt for the posts and `mediaguru chat` generates the picture with it (see [Images](#images)) | `false` |
+| `provider`, `model` | `pyllmrouter` chat provider and model | unset: pyllmrouter's own variables, else auto-detect |
+| `image_provider`, `image_model` | `pyllmrouter` image provider (`gemini`, `openai`, `antigravity`, `claude`, `codex`, `diffusers`) and model | unset: pyllmrouter's own variables, else the first usable backend |
+
+**Provider and model variables.** Anything you leave unset in `[llm]` is decided by `pyllmrouter` from its own
+environment variables, the same ones for chat and images: `LLMROUTER_PROVIDER`, the per-provider model variable
+(`CLAUDE_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CODEX_MODEL`, `OLLAMA_MODEL` ...), `LLMROUTER_IMAGE_PROVIDER`,
+`GEMINI_IMAGE_MODEL`, `OPENAI_IMAGE_MODEL`, `DIFFUSERS_IMAGE_MODEL` and the API keys. Put them in the environment or in
+`./.env` (pyllmrouter loads it by itself; see [.env.example](.env.example)). A value set in `[llm]` is passed as an
+explicit argument and therefore wins over the environment. Executable paths and servers (`*_CLI_PATH`, `*_SERVER`,
+`*_HOST`, `CODEX_HOME`) are ignored in `./.env` by pyllmrouter; set them in `~/.llmrouter/.env`.
 
 The limits are always enforced: LinkedIn 3000 characters, X by tier (emoji count as 2 on X). They are appended to the
 prompt by code, so a custom prompt cannot remove them. A post that is too long is sent back to the LLM once to be
 shortened; if it is still too long it is flagged and cannot be published (text is never cut).
 With two languages you get four posts, so one account receives several posts in a row.
 
-The same drafting is available as `POST /draft` (REST) and `draft_post` (MCP); they only return the drafts.
+### Images
+
+A post can carry one image, **either** a file you point to **or** one generated with `pyllmrouter` (the same image
+goes to every post of the batch):
+
+| Where | Use a file | Generate |
+|---|---|---|
+| `mediaguru post` | `--media PATH` | `--generate-image "a red lighthouse at dawn"` (`-g`; alt text defaults to the prompt; `--dry-run` does not generate) |
+| `mediaguru chat` | `/image PATH` | `/image gen [prompt]` (no prompt: the image prompt the LLM wrote, else one built from your last message); `/image` shows it, `/image off` removes it. With `[llm] image = true` the picture is generated automatically after every draft |
+| `POST /publish` | multipart `image` / `video` | form field `generate_image` (prompt) |
+| MCP `publish_post` | `image_path` | `generate_image` (prompt) |
+
+Giving both a file and a prompt is an error. Generation runs before anything is sent, so a failure publishes nothing.
+Generated files are saved in `[server] media_dir` (when set) or `<data_dir>/images`. Needs `pip install "mediaguru[llm]"`
+and at least one usable image backend (`pyllmrouter providers --images` lists them; Gemini or OpenAI keys, Antigravity,
+Claude Code, Codex or local diffusers).
+
+The same drafting is available as `POST /draft` (REST) and `draft_post` (MCP); they only return the drafts (plus `image_prompt` when `[llm] image` is on).
 
 ## REST API
 
@@ -275,7 +320,7 @@ mediaguru serve api            # http://127.0.0.1:8083   (no OpenAPI/Swagger pag
 | Route | |
 |---|---|
 | `GET /x/auth`, `GET /linkedin/auth` | start OAuth (no `code`) / finish it (OAuth redirect URI) |
-| `POST /publish` | multipart: `text`, `platforms=x,linkedin`, `alt`, `visibility`, `dry_run`, `markdown` (default true), `image`, `video` |
+| `POST /publish` | multipart: `text`, `platforms=x,linkedin`, `alt`, `visibility`, `dry_run`, `markdown` (default true), `image`, `video`, `generate_image` (prompt of an image to generate; not with `image`/`video`) |
 | `POST /draft` | JSON `{"instruction": "create a post about market risk management"}`: LLM drafts per platform and language, nothing is published (needs `mediaguru[llm]`) |
 | `GET /status`, `GET /history`, `GET /health` | |
 | `DELETE /{platform}/posts/{id}` | |
@@ -304,7 +349,7 @@ mediaguru serve mcp            # streamable HTTP at http://127.0.0.1:8083/mcp
 ```
 
 Tools: `publish_post`, `delete_post`, `status`, `history`, `preview_post`, `draft_post` (LLM drafts, publishes nothing). `publish_post` converts Markdown by
-default (`markdown=true`). Its `image_path` may be confined to a directory with `[server] media_dir` in the config
+default (`markdown=true`). `generate_image` (a prompt) attaches a generated image instead of `image_path`. Its `image_path` may be confined to a directory with `[server] media_dir` in the config
 (unset: no confinement). The same API key and Host/Origin rules as the REST API apply. The OAuth pages
 (`/x/auth`, `/linkedin/auth`) are served on the same port. Stateless HTTP with JSON responses (no SSE) because
 `waitress` does not stream. Example Claude Desktop / client entry: `{"url": "http://127.0.0.1:8083/mcp"}`.
@@ -329,6 +374,7 @@ tests need `MEDIAGURU_LIVE_AUTH=1`. They **publish publicly and X bills per post
 | [docs/architecture.md](docs/architecture.md) | design, modules, flows, decisions |
 | [docs/development.md](docs/development.md) | setup, conventions, testing, live-test rules |
 | [docs/api-reference.md](docs/api-reference.md) | verified X / LinkedIn API facts |
+| [llms.txt](llms.txt), [llms-full.txt](llms-full.txt) | machine-readable index and full reference for LLMs |
 | [docs/llms.md](docs/llms.md), [AGENTS.md](AGENTS.md) | map and rules for AI agents |
 
 

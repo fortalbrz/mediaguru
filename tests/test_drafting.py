@@ -259,3 +259,46 @@ async def test_llm_failure_during_a_turn_becomes_config_error(monkeypatch: pytes
 
     with pytest.raises(ConfigError, match="Codex CLI is not authenticated"):
         await session(Broken()).adraft("risk")
+
+
+# -- image prompt ----------------------------------------------------------------------------------------------
+
+
+def with_image(text: str = "a lighthouse at dawn, watercolor, no text") -> str:
+    return reply("li", "x") + f"===IMAGE===\n{text}\n"
+
+
+def test_image_block_is_requested_only_when_enabled() -> None:
+    assert "===IMAGE===" not in build_system(Settings(env={}))
+    on = Settings(env={}, create_image=True)
+    assert "===IMAGE===" in build_system(on)
+    assert "no text" in build_system(on).lower()
+
+
+def test_parse_image_prompt_and_posts_unaffected() -> None:
+    raw = with_image()
+    assert drafting.parse_image_prompt(raw) == "a lighthouse at dawn, watercolor, no text"
+    assert parse_reply(raw, ["linkedin", "x"], []) == [("linkedin", None, "li"), ("x", None, "x")]  # no leak
+
+
+def test_parse_image_prompt_absent_or_empty() -> None:
+    assert drafting.parse_image_prompt(reply()) is None
+    assert drafting.parse_image_prompt(reply() + "===IMAGE===\n\n") is None
+
+
+async def test_session_exposes_image_prompt_each_turn() -> None:
+    chat = FakeChat(with_image("first"), reply("a", "b"))
+    s = session(chat, create_image=True)
+    assert s.image_prompt is None
+    await s.adraft("risk")
+    assert s.image_prompt == "first"
+    assert "===IMAGE===" in chat.prompts[0]
+    await s.adraft("shorter")
+    assert s.image_prompt is None  # a reply without the block clears it
+
+
+async def test_image_prompt_survives_the_shorten_retry() -> None:
+    chat = FakeChat(reply("ok", "a" * 300) + "===IMAGE===\nold\n", with_image("new"))
+    s = session(chat, create_image=True)
+    await s.adraft("risk")
+    assert s.image_prompt == "new"

@@ -44,6 +44,10 @@ exposed four ways: the Python SDK, a CLI, an optional REST API and an optional M
 | `oauth.py` | PKCE/state helpers and the one-shot loopback callback server used by `mediaguru auth`. |
 | `markup.py` | Markdown-ish → platform text (Unicode bold/italic, LinkedIn reserved-character escaping), `split_thread()`. |
 | `drafting.py` | LLM drafting: `DraftSession` (one chat), prompts with the always-on limits, marker parser, one shorten-retry, `Draft`. `pyllmrouter` imported lazily (extra `llm`). |
+| `images.py` | `agenerate_image(settings, prompt)`: `pyllmrouter` image generation (lazy import) saved under `media_dir` or `<data_dir>/images`; `alt_for()`. Used by `post --generate-image`, chat `/image`, REST/MCP publish. |
+| `diagnose.py` | `mediaguru doctor`: `diagnose()` returns `Finding`s (optional `Fix`), `probe_llm()` / `llm_info()` ask pyllmrouter what is usable / selected. |
+| `wizard.py`, `files.py` | `mediaguru init`: config document helpers, `.env` merge, TOML dump, backups, masking, git-ignore check. |
+| `_version.py` | `__version__` from `pyproject.toml` (checkout) or package metadata. |
 | `scheduler.py` | JSON-file queue of future posts; `due()`, `run_once()`, `run_forever()`. |
 | `cli.py` / `__main__.py` | Typer app (`mediaguru`). |
 | `server/` | `routes.py` (shared auth + publish handlers), `api.py` (FastAPI), `mcp.py` (FastMCP), `serve.py` (waitress + a2wsgi). |
@@ -96,6 +100,10 @@ Drafting never publishes: the CLI publishes only on `/post` (one `MediaGuru.post
 Localization: the primary language (first of `languages`) is written first, the others are written natively for the
 target culture, not translated literally.
 
+Images: the post carries either a file or a generated image, never both. Generation happens before the platform
+preflight (an unavailable generator raises, nothing is sent); with `[llm] image = true` the model also returns an
+`===IMAGE===` prompt (`DraftSession.image_prompt`) that chat turns into a picture.
+
 ### Scheduling
 
 `scheduler.py` stores `{id, at, text, media paths, platforms}` in `<data_dir>/queue.json`. `mediaguru schedule run`
@@ -135,7 +143,7 @@ Escape exactly once, at the end of formatting (`format_text` does).
 ## 5. Configuration
 
 `mediaguru.toml` (see [mediaguru.example.toml](../mediaguru.example.toml)): `data_dir`, `platforms`,
-`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/linkedin_prompt/x_prompt/x_tier/image`.
+`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/image_provider/image_model/linkedin_prompt/x_prompt/x_tier/image` (unset provider/model keys fall back to pyllmrouter's own environment variables).
 Environment: the four client variables, optional `MEDIAGURU_CONFIG`, `MEDIAGURU_HOME`, `MEDIAGURU_API_KEY`,
 and `*_ACCESS_TOKEN` / `*_REFRESH_TOKEN` seeds for CI. A 401 with a refresh token available triggers one refresh and one retry (`MediaGuru._authed`). See `.env.example`.
 

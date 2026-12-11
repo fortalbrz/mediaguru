@@ -386,6 +386,112 @@ async def test_scheduler_shows_saved_and_validated_posts(mg: MediaGuru, monkeypa
     assert len(started) == 2
 
 
+def fixed_scheduler(monkeypatch: pytest.MonkeyPatch, *posts: str, hang: asyncio.Event | None = None) -> None:
+    """The real ``SchedulerPost`` with a fixed clock, ``posts`` at 07:00, 08:00... and a fake ``/write`` runner.
+
+    With ``hang``, the second post sets it and then never finishes (so ``/stop`` can cancel it mid-run).
+    """
+    from datetime import datetime, time  # noqa: PLC0415
+
+    from mediaguru.config import ScheduleEntry  # noqa: PLC0415
+    from mediaguru.drafting import Draft  # noqa: PLC0415
+    from mediaguru.pipelines import scheduler as sched  # noqa: PLC0415
+
+    calls: list[bool] = []
+
+    async def write(thread: bool) -> sched.Prepared:  # noqa: FBT001
+        calls.append(thread)
+        if hang is not None and len(calls) == 2:  # noqa: PLR2004
+            hang.set()
+            await asyncio.Event().wait()
+        return sched.Prepared("risk", [Draft("x", None, "hello world", 11, 280)])
+
+    real = sched.SchedulerPost
+    entries = tuple(ScheduleEntry(time(7 + i, 0), p) for i, p in enumerate(posts))
+
+    class Fixed(real):  # type: ignore[valid-type, misc]
+        def __init__(self, mg: MediaGuru, **kw: Any) -> None:
+            clock = datetime(2030, 1, 1, 6, 0)  # noqa: DTZ001
+            super().__init__(mg, schedule=entries, runners={"/write": write}, now=lambda: clock, **kw)
+
+    monkeypatch.setattr(sched, "SchedulerPost", Fixed)
+
+
+async def finish(s: webchat.Session) -> None:
+    """Wait for the background scheduler of ``s``."""
+    for task in list(s.background):
+        await task
+
+
+async def test_scheduler_then_dry_validates_and_saves_nothing(mg: MediaGuru, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mediaguru.scheduled_posts import ScheduledStore  # noqa: PLC0415
+
+    fixed_scheduler(monkeypatch, "/write risk")
+    chat = webchat.Chat(mg)
+    s = chat.session(SID)
+    await chat.handle(s, "/scheduler 1")
+    await chat.handle(s, "/dry")
+    await finish(s)
+    assert ScheduledStore(mg.settings.data_dir).pending() == []
+    texts = " ".join(m["text"] for m in s.messages)
+    assert "validating 2030-01-01 07:00" in texts
+    assert "drafting 2030" not in texts
+    assert "scheduler finished: 1/1 posts OK (dry run, nothing saved)" in texts
+
+
+async def test_scheduler_then_post_saves_for_run_scheduler(mg: MediaGuru, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mediaguru.scheduled_posts import ScheduledStore  # noqa: PLC0415
+
+    fixed_scheduler(monkeypatch, "/write risk")
+    chat = webchat.Chat(mg)
+    s = chat.session(SID)
+    await chat.handle(s, "/scheduler 1")
+    assert s.pending is not None
+    assert s.pending.label == "Draft and save these 1 posts for run_scheduler to publish"
+    await chat.handle(s, "/post")
+    await finish(s)
+    (saved,) = ScheduledStore(mg.settings.data_dir).pending()
+    assert (saved.subject, saved.when.hour) == ("risk", 7)
+    texts = " ".join(m["text"] for m in s.messages)
+    assert "drafting and saving the posts for `run_scheduler`" in texts
+    assert "scheduler finished: 1 posts saved; start `run_scheduler` to publish them" in texts
+
+
+async def test_stop_says_the_saved_posts_are_still_published(mg: MediaGuru, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mediaguru.scheduled_posts import ScheduledStore  # noqa: PLC0415
+
+    hang = asyncio.Event()
+    fixed_scheduler(monkeypatch, "/write risk", "/write more", hang=hang)
+    chat = webchat.Chat(mg)
+    s = chat.session(SID)
+    await chat.handle(s, "/scheduler 1")
+    await chat.handle(s, "/post")
+    await hang.wait()  # the first post is saved, the second is being drafted
+    tasks = list(s.background)
+    await chat.handle(s, "/stop")
+    for task in tasks:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert len(ScheduledStore(mg.settings.data_dir).pending()) == 1
+    texts = " ".join(m["text"] for m in s.messages)
+    assert "the 1 posts already saved stay saved and `run_scheduler` will still publish them" in texts
+
+
+async def test_stop_during_a_dry_run_says_nothing_was_saved(mg: MediaGuru, monkeypatch: pytest.MonkeyPatch) -> None:
+    hang = asyncio.Event()
+    fixed_scheduler(monkeypatch, "/write risk", "/write more", hang=hang)
+    chat = webchat.Chat(mg)
+    s = chat.session(SID)
+    await chat.handle(s, "/scheduler dry 1")
+    await hang.wait()
+    tasks = list(s.background)
+    await chat.handle(s, "/stop")
+    for task in tasks:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert "scheduler stopped (dry run, nothing saved)" in " ".join(m["text"] for m in s.messages)
+
+
 def test_stop_command_clears_pending(client: TestClient) -> None:
     assert send(client, "/stop")[1]["text"] == "stopped"
 

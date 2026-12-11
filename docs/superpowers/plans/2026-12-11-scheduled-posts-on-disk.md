@@ -33,7 +33,7 @@
 - Create `src/mediaguru/pipelines/scheduled_runner.py`: `run_due`, `run_forever` (publishing side).
 - Modify `src/mediaguru/pipelines/scheduler.py`: `SchedulerPost` saves instead of waiting.
 - Modify `src/mediaguru/cli.py`: two commands, `_scheduler_command`, `/schedule`, `_confirm_or_schedule`, `_confirmer`.
-- Modify docs: `docs/llms.md`, `llms.txt`, `README.md`, `config.example.toml` (scheduler comment).
+- Modify docs (all of them): `README.md`, `AGENTS.md` (only if it describes the scheduler), `docs/llms.md`, `docs/architecture.md`, `docs/development.md`, `docs/api-reference.md` (only if they mention scheduling), `llms.txt`, `llms-full.txt`, `config.example.toml`.
 - Tests: `tests/test_scheduled_posts.py`, `tests/pipelines/test_scheduled_runner.py`, rewrite `tests/pipelines/test_scheduler.py`, update `tests/test_cli.py`, `tests/test_cli_scheduler_input.py`, `tests/test_chat_e2e.py`.
 
 ---
@@ -200,11 +200,13 @@
 ### Task 6: Docs and full gate
 
 **Files:**
-- Modify: `docs/llms.md` (the scheduler rows of "Where to change what", the Invariants line about the scheduler), `llms.txt`, `README.md`, `config.example.toml` (the `scheduler` comment), and `tests/test_docs.py` only if it demands it
+- Modify: every doc that describes scheduling or the CLI: `README.md` (commands, scheduler section, the `schedule` vs `scheduler` explanation), `docs/llms.md`, `docs/architecture.md`, `docs/development.md`, `llms.txt`, `llms-full.txt`, `config.example.toml` (the `scheduler` comment), and `AGENTS.md` / `docs/api-reference.md` only where they mention the scheduler.
+- Test: `tests/test_docs.py` (drift checks between `llms.txt`, `llms-full.txt`, the code and the templates; read it first and extend it so both new commands are checked).
 
-- [ ] **Step 1:** In `docs/llms.md` add a row for `scheduled_posts.py` + `pipelines/scheduled_runner.py` (`scheduled_list`, `run_scheduler`), reword the daily-scheduler row (saves; `run_scheduler` publishes) and the invariant (`the scheduler drafts and saves; run_scheduler publishes, unattended`). Mirror the change in `llms.txt` and `README.md`; in `config.example.toml` say the scheduler hours are saved, not waited for.
-- [ ] **Step 2:** Run `uv run ruff format . && uv run ruff check . --fix && uv run pyrefly check && uv run pytest -x`. Expected: all green, coverage at or above 90.
-- [ ] **Step 3: Commit** `git add -A && git commit -m "docs: scheduled posts on disk"`
+- [ ] **Step 1:** Find every mention: `grep -rniE "scheduler|/schedule|schedule\b" README.md AGENTS.md docs/*.md llms.txt llms-full.txt config.example.toml`. In each, say that scheduling only saves to `<data_dir>/scheduled/` (all text versions, subject, image), that `scheduled_list` lists the saved posts and `run_scheduler` (`--once`) publishes the due ones every 10 minutes, and that nothing waits any more. `docs/llms.md`: add a row for `scheduled_posts.py` + `pipelines/scheduled_runner.py`, reword the daily-scheduler row and the Invariants line (`the scheduler drafts and saves; run_scheduler publishes, unattended`). `llms-full.txt` gets the full command reference (options, exit codes, on-disk layout).
+- [ ] **Step 2:** Extend `tests/test_docs.py`: `scheduled_list` and `run_scheduler` appear in `llms.txt`, `llms-full.txt` and `README.md`; the commands are registered in the CLI.
+- [ ] **Step 3:** Run `uv run ruff format . && uv run ruff check . --fix && uv run pyrefly check && uv run pytest -x`. Expected: all green, coverage at or above 90.
+- [ ] **Step 4: Commit** `git add -A && git commit -m "docs: scheduled posts on disk"`
 
 ---
 

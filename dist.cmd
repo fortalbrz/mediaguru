@@ -22,8 +22,7 @@ for %%f in ("%~dp0dist\mediaguru-*.whl") do uv pip install --force-reinstall --n
 
 echo - install on system
 for %%f in ("%~dp0dist\mediaguru-*.whl") do uv pip install --system --extra-index-url "%TORCH_INDEX%" --index-strategy unsafe-best-match "%%f[all]"
-
-for %%f in ("%~dp0dist\mediaguru-*.whl") do uv pip install --system --no-deps --force-reinstall "%%f[all]"
+REM for %%f in ("%~dp0dist\mediaguru-*.whl") do uv pip install --system --no-deps --force-reinstall "%%f[all]"
 
 echo - config
 set "MG_HOME=%MEDIAGURU_HOME%"

@@ -109,6 +109,31 @@ async def test_prepare_picks_then_drafts(tmp_path: Path) -> None:
     assert mg.posts == []
 
 
+async def test_trend_searches_the_web_then_drafts_about_the_finding(tmp_path: Path) -> None:
+    research, writer = FakeChat("Rate cuts\n- the Fed cut 25bp"), FakeChat(REPLY)
+    svc, _ = make(tmp_path, research, writer, topics=("market risk",))
+    run = await svc.prepare(trend=True)
+    assert run.trend == "Rate cuts\n- the Fed cut 25bp"
+    assert "market risk" in research.prompts[0]
+    assert "Rate cuts" in writer.prompts[0]
+    assert "the Fed cut 25bp" in writer.prompts[0]
+    assert getattr(svc.mg, "posts") == []  # noqa: B009
+
+
+async def test_trend_sets_web_search_on_the_research_chat_only(tmp_path: Path) -> None:
+    research, writer = FakeChat("subject"), FakeChat(REPLY)
+    svc, _ = make(tmp_path, research, writer)
+    await svc.prepare(trend=True)
+    assert research.web_search is True  # type: ignore[attr-defined]
+    assert not hasattr(writer, "web_search")
+
+
+async def test_without_trend_there_is_no_search(tmp_path: Path) -> None:
+    chat = FakeChat(REPLY)
+    svc, _ = make(tmp_path, chat)
+    assert (await svc.prepare()).trend is None
+
+
 # -- publish ----------------------------------------------------------------------------------------------------
 
 

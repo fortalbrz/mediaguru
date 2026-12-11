@@ -137,7 +137,11 @@ platform afterwards only yields `PostResult(ok=False)`.
 
 ### Common topic pipeline (`/common_topic`)
 
-`pipelines/common_topic.py`: `CommonTopicPost(mg)` with `pick -> draft -> publish` (`prepare` = pick + draft, `arun` = all).
+`pipelines/common_topic.py`: `CommonTopicPost(mg)` with `pick -> [trending] -> draft -> publish` (`prepare` = pick + optional
+trending + draft, `arun` = all). With `trend=True` (`/common_topic trend`), `trending(topic)` opens a separate chat with
+pyllmrouter's `web_search` switched on (native search on the Claude, Gemini and Anthropic backends, injected DuckDuckGo
+results elsewhere), asks for the most trending subject and its key facts, and `draft` then writes from that research with the
+normal chat (no search). The finding is kept in `CommonTopicRun.trend` and shown before the posts. Not available from the scheduler.
 `pick` is `random.Random().choice` over `[llm] common_topics` (a `;`-separated string parsed into `Settings.common_topics`;
 the RNG is injectable for tests). Drafting reuses `DraftSession` and `ensure_valid`. Publishing is shared with the arXiv
 pipeline: `pipelines/publishing.publish_drafts` dry-run validates every draft first (tier-1 errors raise before anything is

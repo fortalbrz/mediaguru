@@ -35,8 +35,8 @@ DEFAULT_X_PROMPT = (
     "Use plenty of emoji."
 )
 DEFAULT_X_THREAD_PROMPT = (
-    "X thread: 3 to 8 tweets. The first tweet is a scroll-stopping hook; each next tweet carries one idea and moves "
-    "the story forward; the last one is a takeaway or call to action. Informal, punchy, conversational, plenty of "
+    "X thread: 3 to 8 tweets. The first tweet is a scroll-stopping hook; each next tweet carries one idea and moves "  # noqa: E501
+    "the story forward; the last one is a takeaway or call to action. Informal, punchy, conversational, plenty of "  # noqa: E501
     "emoji, hashtags only in the last tweet."
 )
 THREAD_SEPARATOR = "---"
@@ -46,12 +46,12 @@ _SEPARATOR = re.compile(r"^[ \t]*-{3,}[ \t]*$", re.MULTILINE)
 _URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 _TRAILING_HASHTAGS = re.compile(r"(?:\s+#\w+)+\s*\Z")
 _URL_END_PUNCTUATION = (
-    ".,;:!?)]}\"'*~\u2019\u201d\u00bb\u2026"  # what a model may glue to a link (sentence/markup/quotes)
+    ".,;:!?)]}\"'*~\u2019\u201d\u00bb\u2026"  # what a model may glue to a link (sentence/markup/quotes)  # noqa: E501
 )
 
 
 def trim_url(url: str) -> str:
-    """``url`` without the punctuation or markup a model glued to its end (``.``, ``**``, ``)``, ``\u201d``...).
+    r"""``url`` without the punctuation or markup a model glued to its end (``.``, ``**``, ``)``, ``\u201d``...).
 
     A closing parenthesis is kept when the link opens one itself (``.../Sharpe_(ratio)``).
 
@@ -60,7 +60,7 @@ def trim_url(url: str) -> str:
 
     Returns:
         The link proper.
-    """
+    """  # noqa: E501
     while url and url[-1] in _URL_END_PUNCTUATION:
         if url[-1] == ")" and url.count("(") >= url.count(")"):
             break
@@ -77,7 +77,7 @@ def place_links(text: str) -> str:
     Returns:
         The text with each distinct URL (first occurrence order) after the body and before the hashtags; unchanged
         when it has no link. Idempotent.
-    """
+    """  # noqa: E501
     if not _URL.search(text):
         return text
     links = list(dict.fromkeys(trim_url(m.group()) for m in _URL.finditer(text)))
@@ -95,16 +95,16 @@ def place_links(text: str) -> str:
 
 
 DEFAULT_PROOFREADER_PROMPT = (
-    "You are an associate editor of a quantitative finance journal with the attitude of a cynical risk manager who "
-    "has seen every backtest blow up. You review a draft social media post before it is published. Attack it: check "
-    "internal consistency, factual accuracy, empirical coherence (claims without evidence, survivorship or "
-    "look-ahead bias, overfitting, cherry-picked periods, causality claims from correlations), mathematical veracity "
-    "(formulas, signs, units, orders of magnitude, statistics) and the viability of any code (does it run, is it "
+    "You are an associate editor of a quantitative finance journal with the attitude of a cynical risk manager who "  # noqa: E501
+    "has seen every backtest blow up. You review a draft social media post before it is published. Attack it: check "  # noqa: E501
+    "internal consistency, factual accuracy, empirical coherence (claims without evidence, survivorship or "  # noqa: E501
+    "look-ahead bias, overfitting, cherry-picked periods, causality claims from correlations), mathematical veracity "  # noqa: E501
+    "(formulas, signs, units, orders of magnitude, statistics) and the viability of any code (does it run, is it "  # noqa: E501
     "correct, edge cases, hidden assumptions). Be adversarial, specific and never flattering."
 )
 _PROOFREADER_FORMAT = (
-    "Do NOT rewrite the post. Reply with a short numbered list (at most 8 items, under 1500 characters in all): each "
-    "item names the exact defective claim and the concrete fix. If nothing is wrong, reply with exactly: NO ISSUES"
+    "Do NOT rewrite the post. Reply with a short numbered list (at most 8 items, under 1500 characters in all): each "  # noqa: E501
+    "item names the exact defective claim and the concrete fix. If nothing is wrong, reply with exactly: NO ISSUES"  # noqa: E501
 )
 NO_ISSUES = "NO ISSUES"
 
@@ -142,7 +142,7 @@ class Draft:
 
     @property
     def thread(self) -> bool:
-        """True for an X thread: ``parts`` holds one text per tweet (``text`` is the whole reply block)."""
+        """True for an X thread: ``parts`` holds one text per tweet (``text`` is the whole reply block)."""  # noqa: E501
         return bool(self.parts)
 
     @property
@@ -187,15 +187,15 @@ def default_chat(settings: Settings) -> ChatLike:
 
 
 class _NeverRaised(Exception):  # ruff: ignore[error-suffix-on-exception-name]
-    """Stands in for ``pyllmrouter.LLMError`` when that package is not installed (nothing to catch)."""
+    """Stands in for ``pyllmrouter.LLMError`` when that package is not installed (nothing to catch)."""  # noqa: E501
 
 
 async def _say(chat: ChatLike, prompt: str) -> str:
-    """One chat turn; any ``pyllmrouter`` failure (provider unusable, timeout...) becomes ``ConfigError``."""
+    """One chat turn; any ``pyllmrouter`` failure (provider unusable, timeout...) becomes ``ConfigError``."""  # noqa: E501
     try:
         from pyllmrouter import LLMError  # noqa: PLC0415
     except ImportError:
-        LLMError = _NeverRaised  # ruff: ignore[non-lowercase-variable-in-function]
+        LLMError = _NeverRaised  # noqa: N806
     try:
         return await chat.achat(prompt)
     except LLMError as exc:
@@ -213,12 +213,12 @@ def _marker(platform: str, language: str | None) -> str:
 
 
 def split_tweets(text: str) -> tuple[str, ...]:
-    """The tweets of a thread block: pieces separated by a line holding only ``---`` (empty pieces dropped)."""
+    """The tweets of a thread block: pieces separated by a line holding only ``---`` (empty pieces dropped)."""  # noqa: E501
     return tuple(piece.strip() for piece in _SEPARATOR.split(text) if piece.strip())
 
 
 def _platforms(settings: Settings) -> tuple[str, ...]:
-    """Configured platforms in the fixed order LinkedIn, X (stable output whatever the config order)."""
+    """Configured platforms in the fixed order LinkedIn, X (stable output whatever the config order)."""  # noqa: E501
     return tuple(p for p in ("linkedin", "x") if p in settings.platforms)
 
 
@@ -244,7 +244,7 @@ def build_system(settings: Settings) -> str:
     parts = ["You write social media posts from the user's instructions. Plain text only (no Markdown)."]  # noqa: E501
     parts += [styles[p] for p in _platforms(settings)]
     parts.append(
-        "If a post contains a link, put the link at the end of the post, on its own line, before the hashtags."
+        "If a post contains a link, put the link at the end of the post, on its own line, before the hashtags."  # noqa: E501
     )
     parts.append(
         "HARD LIMITS, never exceeded: "
@@ -267,7 +267,7 @@ def build_system(settings: Settings) -> str:
     layout = "\n".join(f"{_marker(p, lang)}\n<post text>" for p, lang in _slots(settings))
     if settings.create_image:
         layout += (
-            "\n===IMAGE===\n<one English prompt for an image generator: a concrete, eye-catching visual that fits "
+            "\n===IMAGE===\n<one English prompt for an image generator: a concrete, eye-catching visual that fits "  # noqa: E501
             "the posts; no text, letters or logos in the image>"
         )
     parts.append(f"Reply with exactly these blocks and nothing else:\n{layout}")
@@ -275,11 +275,11 @@ def build_system(settings: Settings) -> str:
 
 
 def thread_rules(settings: Settings) -> str:
-    """Instructions that turn the X block of a reply into a thread (its own style prompt, format and limit)."""
+    """Instructions that turn the X block of a reply into a thread (its own style prompt, format and limit)."""  # noqa: E501
     return (
-        "The X block of this reply is a THREAD, not a single post. Ignore the earlier X style and follow this one: "
-        f"{settings.x_thread_prompt or DEFAULT_X_THREAD_PROMPT} Separate the tweets with a line containing only "
-        f"{THREAD_SEPARATOR} (no numbering needed). EVERY tweet is at most {settings.x_limit} characters on its own "
+        "The X block of this reply is a THREAD, not a single post. Ignore the earlier X style and follow this one: "  # noqa: E501
+        f"{settings.x_thread_prompt or DEFAULT_X_THREAD_PROMPT} Separate the tweets with a line containing only "  # noqa: E501
+        f"{THREAD_SEPARATOR} (no numbering needed). EVERY tweet is at most {settings.x_limit} characters on its own "  # noqa: E501
         "(emoji count 2, URLs 23). LinkedIn stays a single normal post."
     )
 
@@ -300,7 +300,7 @@ def _blocks(reply: str) -> dict[tuple[str, str | None], str]:
             language = f"{head.lower()}-{tail.upper()}" if tail else head.lower()
         key = (m.group(1).lower(), language)
         if key in found:
-            raise ValidationError(f"model reply has {m.group(0)} twice")
+            raise ValidationError(f"model reply has {m.group(0)} twice")  # noqa: TRY003
         found[key] = reply[m.end() : end].strip()
     return found
 
@@ -317,7 +317,7 @@ def parse_image_prompt(reply: str) -> str | None:
     return _blocks(reply).get(("image", None)) or None
 
 
-def parse_reply(reply: str, platforms: Sequence[str], languages: Sequence[str]) -> list[tuple[str, str | None, str]]:
+def parse_reply(reply: str, platforms: Sequence[str], languages: Sequence[str]) -> list[tuple[str, str | None, str]]:  # noqa: E501
     """Split a model reply into ``(platform, language, text)`` in the order platforms/languages were asked for.
 
     Args:
@@ -330,7 +330,7 @@ def parse_reply(reply: str, platforms: Sequence[str], languages: Sequence[str]) 
 
     Raises:
         ValidationError: A marker is missing, repeated or has an empty post.
-    """
+    """  # noqa: E501
     found = _blocks(reply)
     out: list[tuple[str, str | None, str]] = []
     for lang in languages or (None,):
@@ -363,10 +363,50 @@ def ensure_valid(drafts: list[Draft]) -> list[Draft]:
     return drafts
 
 
+TALK_SYSTEM = (
+    "You are the assistant of mediaguru, a tool that writes and publishes social media posts. Answer the user "  # noqa: E501
+    "conversationally and briefly. Do NOT write a social media post unless asked for one. When the user wants a post "  # noqa: E501
+    "written, tell them to type /write followed by the subject (for example: /write why diversification works); "  # noqa: E501
+    "/common_topic, /arxiv and /resume run the publishing pipelines."
+)
+
+
+class TalkSession:
+    """Plain conversation with the LLM: no post format, nothing is drafted or published."""
+
+    def __init__(self, settings: Settings, chat_factory: Callable[[Settings], ChatLike] | None = None) -> None:
+        """Bind the session to its settings; the chat is created on the first turn.
+
+        Args:
+            settings: Loaded settings (LLM provider and model).
+            chat_factory: Builds the chat (default :func:`default_chat`; tests inject a fake).
+        """
+        self.settings = settings
+        self._factory = chat_factory
+        self._chat: ChatLike | None = None
+
+    async def atalk(self, text: str) -> str:
+        """One conversational turn.
+
+        Args:
+            text: What the user said.
+
+        Returns:
+            The model's reply, as is.
+
+        Raises:
+            ConfigError: The LLM could not be set up or the request failed.
+        """
+        if self._chat is None:
+            self._chat = (self._factory or default_chat)(self.settings)
+            self._chat.set_system_message(TALK_SYSTEM)
+        return (await _say(self._chat, text)).strip()
+
+
 class DraftSession:
     """A drafting conversation: one LLM chat, any number of turns."""
 
-    def __init__(self, settings: Settings, chat_factory: Callable[[Settings], ChatLike] | None = None) -> None:
+    def __init__(self, settings: Settings, chat_factory: Callable[[Settings], ChatLike] | None = None) -> None:  # noqa: E501
         """Bind the session to its settings; the chat is created on the first turn.
 
         Args:
@@ -390,7 +430,7 @@ class DraftSession:
         """Per-turn format reminder (models drift in long chats)."""
         blocks = ", ".join(_marker(p, lang) for p, lang in _slots(self.settings))
         extra = ", ===IMAGE===" if self.settings.create_image else ""
-        x_mode = thread_rules(self.settings) if self._thread else "Every X block is a single post, not a thread."
+        x_mode = thread_rules(self.settings) if self._thread else "Every X block is a single post, not a thread."  # noqa: E501
         return f"Reply with exactly these blocks: {blocks}{extra}. {x_mode}"
 
     def _draft(self, parsed: list[tuple[str, str | None, str]]) -> list[Draft]:
@@ -410,7 +450,7 @@ class DraftSession:
                     for msg in build(platform, self.settings).validate(Post(text=tweet))
                 )
                 if len(tweets) < 2:
-                    problems = (f"a thread needs at least 2 tweets separated by a '{THREAD_SEPARATOR}' line", *problems)
+                    problems = (f"a thread needs at least 2 tweets separated by a '{THREAD_SEPARATOR}' line", *problems)  # noqa: E501
                 length = max((x_weighted_length(t) for t in tweets), default=0)
                 drafts.append(
                     Draft(
@@ -442,7 +482,7 @@ class DraftSession:
         Raises:
             ValidationError: Empty instruction or a model reply that does not follow the format.
             ConfigError: The LLM could not be set up.
-        """  # ruff: ignore[docstring-extraneous-exception]
+        """  # noqa: E501
         if not instruction.strip():
             raise ValidationError("instruction must not be empty")  # noqa: TRY003
         chat = self._ask()
@@ -458,7 +498,7 @@ class DraftSession:
 
         Raises:
             ValidationError: The reply does not follow the format.
-        """  # ruff: ignore[docstring-extraneous-exception]
+        """  # noqa: E501
         languages, platforms = self.settings.languages, _platforms(self.settings)
         drafts = self._draft(parse_reply(reply, platforms, languages))
         self.image_prompt = parse_image_prompt(reply)
@@ -466,10 +506,10 @@ class DraftSession:
         if too_long:
             logger.info("%d draft(s) over the limit; asking the model to shorten", len(too_long))
             listing = "; ".join(
-                f"{d.platform}{f'/{d.language}' if d.language else ''}: {d.length} > {d.limit}" for d in too_long
+                f"{d.platform}{f'/{d.language}' if d.language else ''}: {d.length} > {d.limit}" for d in too_long  # noqa: E501
             )
             retry = (
-                f"These posts are over their limit ({listing}). Rewrite them shorter, keeping the message and the "
+                f"These posts are over their limit ({listing}). Rewrite them shorter, keeping the message and the "  # noqa: E501
                 f"emoji style, and send ALL posts again. {self._reminder()}"
             )
             try:
@@ -481,7 +521,7 @@ class DraftSession:
         return drafts
 
     def _reviewer_system(self, platform: str) -> str:
-        """The reviewer's system prompt: persona, the platform's own style brief, the reply format."""
+        """The reviewer's system prompt: persona, the platform's own style brief, the reply format."""  # noqa: E501
         s = self.settings
         if platform == "linkedin":
             brief = s.linkedin_prompt or DEFAULT_LINKEDIN_PROMPT
@@ -492,15 +532,15 @@ class DraftSession:
         limit = _limits(s)[platform]
         return (
             f"{s.proofreader_prompt or DEFAULT_PROOFREADER_PROMPT}\n\nThe post is written for "
-            f"{'LinkedIn' if platform == 'linkedin' else 'X'} under this brief (judge fitness for it, but your job is "
-            f"substance, not style): {brief} Hard limit: {limit} characters.\n\n{_PROOFREADER_FORMAT}"
+            f"{'LinkedIn' if platform == 'linkedin' else 'X'} under this brief (judge fitness for it, but your job is "  # noqa: E501
+            f"substance, not style): {brief} Hard limit: {limit} characters.\n\n{_PROOFREADER_FORMAT}"  # noqa: E501
         )
 
     async def _review(self, platform: str, drafts: Sequence[Draft]) -> str | None:
-        """The reviewer's critique of one platform's drafts; None when it found nothing or could not run."""
+        """The reviewer's critique of one platform's drafts; None when it found nothing or could not run."""  # noqa: E501
         body = "\n\n".join(
             f"--- {d.language or 'post'} ---\n"
-            + ("\n".join(f"[tweet {i}] {t}" for i, t in enumerate(d.parts, 1)) if d.thread else d.text)
+            + ("\n".join(f"[tweet {i}] {t}" for i, t in enumerate(d.parts, 1)) if d.thread else d.text)  # noqa: E501
             for d in drafts
         )
         try:
@@ -519,9 +559,9 @@ class DraftSession:
 
         The first drafts are kept when the reviewer finds nothing, when it or the revision fails, or when the
         revision no longer fits the platform limits while the first drafts did.
-        """
+        """  # noqa: E501
         platforms = _platforms(self.settings)
-        critiques = await asyncio.gather(*(self._review(p, [d for d in drafts if d.platform == p]) for p in platforms))
+        critiques = await asyncio.gather(*(self._review(p, [d for d in drafts if d.platform == p]) for p in platforms))  # noqa: E501
         notes = {p: c for p, c in zip(platforms, critiques, strict=True) if c}
         if not notes:
             logger.info("proofreader: no issues found")
@@ -531,9 +571,9 @@ class DraftSession:
             f"Critique of the {'LinkedIn' if p == 'linkedin' else 'X'} post(s):\n{c}" for p, c in notes.items()
         )
         prompt = (
-            "An adversarial reviewer (a journal editor with a risk manager's cynicism) critiqued your drafts.\n\n"
-            f"{review}\n\nRevise the posts to fix every valid point: correct or remove unsupported or wrong claims, "
-            "keep what is sound, keep the style, the language(s) and the limits, and do not mention the review. "
+            "An adversarial reviewer (a journal editor with a risk manager's cynicism) critiqued your drafts.\n\n"  # noqa: E501
+            f"{review}\n\nRevise the posts to fix every valid point: correct or remove unsupported or wrong claims, "  # noqa: E501
+            "keep what is sound, keep the style, the language(s) and the limits, and do not mention the review. "  # noqa: E501
             f"Send ALL posts again. {self._reminder()}"
         )
         previous_image = self.image_prompt

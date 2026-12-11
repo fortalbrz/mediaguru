@@ -63,8 +63,6 @@ status: ## Credentials / authorization / account per platform
 graph: ## Build the graphify knowledge graph of src/ (use the /graphify src skill for the full flow)
 	graphify update src
 
-graph-update: graph ## Alias of graph
-
 # ---- packaging ----
 build: ## Build sdist and wheel
 	$(UV) build

@@ -227,13 +227,13 @@ mediaguru thread TEXT            # split a long text into an X thread
 mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X posts and publishes them on request
 mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # post what the `scheduler` setting (or the JSON FILE, instead of it) lists, at its hours, for DAYS days (1-31)
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
-mediaguru status                 # authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
+mediaguru status                 # colour-coded authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID
 mediaguru history [-n 20]
 mediaguru schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]   # the queue of one-off posts
 mediaguru schedule list | cancel ID | run [--once] [--interval 30]
 mediaguru serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]
-mediaguru config show | init
+mediaguru config show | init      # show also lists the mediaguru / pyllmrouter versions and the LLM and image provider/model
 ```
 
 **`mediaguru init`** asks for the platforms, the OAuth credentials (secrets are typed hidden and stored in `.env`, never
@@ -262,23 +262,28 @@ have, such as a Claude/Gemini/Codex login, an API key, Ollama or llama.cpp).
 
 ```text
 $ mediaguru chat
-you > create a post about market risk management
+you > hi
+Hello! How can I help?                  # free text is only a conversation: nothing is drafted or published
+you > /write create a post about market risk management
 [one panel per post: platform | language | length/limit]
-you > make the X ones shorter and funnier
+you > /write make the X ones shorter and funnier
 you > /post            # asks "Publish 4 posts (2 LinkedIn, 2 X)? [y/N]"
 ```
 
-The LLM writes a professional LinkedIn post and an informal X post, both with plenty of emoji. Chat commands:
+The chat starts with the mediaguru and pyllmrouter versions and the LLM and image provider/model in use. Free text is
+**only a conversation**: nothing is drafted and no pipeline starts unless you type its command. `/write SUBJECT` writes a
+professional LinkedIn post and an informal X post, both with plenty of emoji; `/write` again revises them. Chat commands:
 
 | Command | What it does |
 |---|---|
+| `/write SUBJECT` | write the posts about SUBJECT (one per platform and language); `/write make it shorter` revises them |
 | `/post [x\|linkedin] [lang ...]` | publish the drafts (all, or only those matching the filters, e.g. `/post x pt-BR`) after a confirmation (`--yes` skips it) |
 | `/dry [x\|linkedin] [lang ...]` | validate against the platforms, send nothing |
 | `/thread [on\|off]` | draft the X post as a thread (`x_thread_prompt`) instead of one post (`x_prompt`); without argument it toggles |
 | `/image PATH \| gen [prompt] \| off` | attach a file or a generated image (see [Images](#images)) |
 | `/arxiv [dry] [LINK]` | [arXiv paper](#arxiv-paper-of-the-day-arxiv): the paper you link, or one it finds |
 | `/resume [dry] URI` | [summarize any link](#link-summary-resume) and post it with the original link |
-| `/common_topic [dry]` | [post about a random topic](#random-topic-post-common_topic) of `common_topics` |
+| `/common_topic [dry] [trend]` | [post about a random topic](#random-topic-post-common_topic) of `common_topics`; with `trend`, about what is trending on it now (web search) |
 | `/scheduler [dry] DAYS` | [post on a daily schedule](#scheduled-posts-scheduler-mediaguru-scheduler) for DAYS days; waits and posts unattended |
 | `/help`, `/quit` (`/exit`) | show this list; leave the chat |
 
@@ -379,7 +384,7 @@ common_topics = "market risk;portfolio construction;trading psychology"
 ```
 
 Inside `mediaguru chat`, `/common_topic` picks one at random, drafts one post per platform and language about it (honouring
-`/thread`), shows them and asks before publishing (`--yes` skips it); `/common_topic dry` only validates. It is a chat
+`/thread`), shows them and asks before publishing (`--yes` skips it); `/common_topic dry` only validates. `/common_topic trend` (combinable: `/common_topic dry trend`) first asks the LLM to web-search the most trending subject on the picked topic (shown before the posts) and writes about that; it needs a provider with web search (the Claude, Gemini and Anthropic backends search natively, the others get DuckDuckGo results), and scheduled entries do not use it. It is a chat
 command only (there is no `mediaguru common-topic`), though `/common_topic` can be a [scheduler](#scheduled-posts-scheduler-mediaguru-scheduler) entry. It does not remember what it posted, so a topic can repeat. `common_topics` may also be a TOML list of strings.
 
 ### Link summary (`/resume`)
@@ -480,8 +485,8 @@ mediaguru serve api            # http://127.0.0.1:8083   (no OpenAPI/Swagger pag
 ![web chat](docs/img/web_ux.png)
 
 `mediaguru serve app [--show]` serves the `mediaguru chat` use case as a web page (waitress). The same
-commands work: free text drafts the posts (one card per platform and language, with the length against the
-limit); `/dry`, `/post`, `/arxiv`, `/resume`, `/common_topic`, `/scheduler DAYS`, `/thread` and `/image`.
+commands work: free text is a plain conversation and `/write SUBJECT` drafts the posts (one card per platform and language, with the length against the
+limit); `/dry`, `/post`, `/arxiv`, `/resume`, `/common_topic [dry] [trend]`, `/scheduler DAYS`, `/thread` and `/image`.
 LLM text is rendered as HTML (markdown, tables) with raw HTML escaped, generated images are shown inline, and
 `--show` opens the browser at the server URL. Real publishing is always two steps: a pipeline prepares the
 posts, then `/post` (or the **Publish** button) sends them. Off loopback `MEDIAGURU_API_KEY` is required; open

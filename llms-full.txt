@@ -95,9 +95,10 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
             [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT]   (media and generate-image are exclusive)
   thread TEXT                              split a long text into an X thread
   preview TEXT                             formatted text, weighted length and problems per platform, no network
-  chat [--yes|-y]                          LLM chat that drafts posts and publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler):
+  chat [--yes|-y]                          LLM chat: free text is plain conversation (NEVER drafts or starts a pipeline); /write SUBJECT drafts posts; publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler):
+        /write SUBJECT                     draft (or revise) the posts about SUBJECT (DraftSession)
         /post [x|linkedin] [lang ...]  publish (confirmation unless --yes)   /dry  validate only
-        /common_topic [dry]                post about a random [llm] common_topics topic (CommonTopicPost, below)
+        /common_topic [dry] [trend]        post about a random [llm] common_topics topic (CommonTopicPost, below)
         /arxiv [dry] [LINK]                run the ArxivResumePost pipeline (below); `dry` validates only; LINK = an arXiv pdf/abs link to process
         /resume [dry] URI                  run the LinkResumePost pipeline (below); URI is required (http(s) page, PDF, Drive file or X post)
         /scheduler [dry] DAYS              run the SchedulerPost pipeline (<scheduler_pipeline>): post what the `scheduler` setting lists for the next DAYS days; waits, UNATTENDED
@@ -114,7 +115,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
   schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]     (the queue of one-off future posts)
   schedule list [--status S] | schedule cancel ID | schedule run [--once] [--interval 30]
   serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
-  config show | config init [--path config.toml]         (init never overwrites)
+  config show (also: mediaguru/pyllmrouter versions, LLM and image provider/model) | config init [--path config.toml]         (init never overwrites)
   init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the
                                            review), [llm] options; backups *.bak-<timestamp>; asks before saving
   doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
@@ -273,8 +274,8 @@ Errors: ConfigError (LLM/PDF reader unavailable, download failed), ValidationErr
 </link_resume_pipeline>
 
 <common_topic_pipeline>
-Class mediaguru.pipelines.common_topic.CommonTopicPost(mg, chat_factory=None, rng=None). Started by `/common_topic` in
-`mediaguru chat` and by a "/common_topic" entry of the scheduler (<scheduler_pipeline>; no CLI command of its own, no REST route or MCP tool); the chat's `/thread` mode is honoured. pick() chooses uniformly at
+Class mediaguru.pipelines.common_topic.CommonTopicPost(mg, chat_factory=None, rng=None). Started by `/common_topic [dry] [trend]` in
+`mediaguru chat` (trend: trending() web-searches the most trending subject on the topic first, run.trend; not used by the scheduler) and by a "/common_topic" entry of the scheduler (<scheduler_pipeline>; no CLI command of its own, no REST route or MCP tool); the chat's `/thread` mode is honoured. pick() chooses uniformly at
 random from [llm] common_topics (ConfigError naming the setting when empty) -> draft(topic, thread) one post per platform and
 language through DraftSession (LinkedIn <= 3000, X within the tier) -> publish() after confirmation (`dry` validates only).
 prepare() = pick + draft; arun(dry_run, thread, confirm) = prepare + publish. Nothing is remembered between runs: the same

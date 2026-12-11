@@ -373,6 +373,18 @@ def test_config_show_has_no_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "super-secret-value" not in json.dumps(data)
 
 
+def test_config_show_has_versions_and_llm_choice() -> None:
+    import pyllmrouter  # noqa: PLC0415
+
+    data = json.loads(run("--json", "config", "show").output)
+    assert data["mediaguru"] == cli.__version__
+    assert data["pyllmrouter"] == pyllmrouter.__version__
+    assert {"llm_provider", "llm_model", "image_provider", "image_model"} <= data.keys()
+    text = run("config", "show").output
+    for key in ("mediaguru", "pyllmrouter", "llm_provider", "llm_model", "image_provider", "image_model"):
+        assert key in text
+
+
 def test_config_init_defaults_to_config_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     assert run("config", "init").exit_code == 0
@@ -499,7 +511,7 @@ def chat_posts() -> list[tuple[str, str]]:
 
 
 def test_chat_shows_drafts_with_counts() -> None:
-    res = runner.invoke(cli.app, ["chat"], input="create a post\n/quit\n")
+    res = runner.invoke(cli.app, ["chat"], input="/write create a post\n/quit\n")
     assert res.exit_code == 0
     assert FakeSession.instructions == ["create a post"]
     for needle in ("li pt", "x en", "pt-BR", "5/3000", "4/280"):
@@ -507,7 +519,7 @@ def test_chat_shows_drafts_with_counts() -> None:
 
 
 def test_chat_post_publishes_every_draft_per_platform() -> None:
-    res = runner.invoke(cli.app, ["chat"], input="risk\n/post\ny\n/quit\n")
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/post\ny\n/quit\n")
     assert res.exit_code == 0
     assert "4 posts" in res.output
     assert chat_posts() == [("li pt", "linkedin"), ("x pt", "x"), ("li en", "linkedin"), ("x en", "x")]
@@ -515,23 +527,23 @@ def test_chat_post_publishes_every_draft_per_platform() -> None:
 
 
 def test_chat_post_declined_sends_nothing() -> None:
-    res = runner.invoke(cli.app, ["chat"], input="risk\n/post\nn\n/quit\n")
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/post\nn\n/quit\n")
     assert res.exit_code == 0
     assert chat_posts() == []
 
 
 def test_chat_yes_flag_skips_confirmation() -> None:
-    runner.invoke(cli.app, ["chat", "--yes"], input="risk\n/post\n/quit\n")
+    runner.invoke(cli.app, ["chat", "--yes"], input="/write risk\n/post\n/quit\n")
     assert len(chat_posts()) == 4
 
 
 def test_chat_post_filters() -> None:
-    runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post x pt-BR\n/post LinkedIn en-us\n/quit\n")
+    runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/post x pt-BR\n/post LinkedIn en-us\n/quit\n")
     assert chat_posts() == [("x pt", "x"), ("li en", "linkedin")]
 
 
 def test_chat_post_filter_matching_nothing_sends_nothing() -> None:
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post es-ES\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/post es-ES\n/quit\n")
     assert res.exit_code == 0
     assert chat_posts() == []
     assert "no draft matches" in res.output
@@ -544,7 +556,7 @@ def test_chat_post_before_any_draft() -> None:
 
 
 def test_chat_dry_validates_only() -> None:
-    res = runner.invoke(cli.app, ["chat"], input="risk\n/dry\n/quit\n")
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/dry\n/quit\n")
     assert res.exit_code == 0
     assert len(chat_posts()) == 4
     assert all(c[2]["dry_run"] is True for c in FakeMG.calls)
@@ -552,14 +564,14 @@ def test_chat_dry_validates_only() -> None:
 
 def test_chat_refuses_flagged_drafts() -> None:
     FakeSession.result = _drafts(bad=True)
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/post\n/quit\n")
     assert chat_posts() == []
     assert "too long" in res.output
 
 
 def test_chat_one_failure_does_not_stop_others() -> None:
     FakeMG.fail = {"x"}
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/post\n/quit\n")
     assert len(chat_posts()) == 4
     assert res.exit_code == 1
     assert "boom" in res.output
@@ -567,7 +579,7 @@ def test_chat_one_failure_does_not_stop_others() -> None:
 
 def test_chat_error_in_a_turn_keeps_the_loop() -> None:
     FakeSession.raise_exc = ValidationError("model reply is missing the X post")
-    res = runner.invoke(cli.app, ["chat"], input="risk\n/help\n/nope\n/quit\n")
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/help\n/nope\n/quit\n")
     assert res.exit_code == 0
     assert "missing the X post" in res.output
     assert "/post [x|linkedin] [lang ...]" in res.output
@@ -649,7 +661,7 @@ def test_post_dry_run_does_not_generate(gen: list[str]) -> None:
 
 
 def test_chat_image_generate_then_post_attaches_to_every_post(gen: list[str], tmp_path: Path) -> None:
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image gen a red lighthouse\n/post\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/image gen a red lighthouse\n/post\n/quit\n")
     assert res.exit_code == 0, res.output
     assert gen == ["a red lighthouse"]
     assert len(chat_posts()) == 4
@@ -658,13 +670,13 @@ def test_chat_image_generate_then_post_attaches_to_every_post(gen: list[str], tm
 
 
 def test_chat_image_gen_without_prompt_uses_the_last_instruction(gen: list[str]) -> None:
-    runner.invoke(cli.app, ["chat"], input="market risk\n/image gen\n/quit\n")
+    runner.invoke(cli.app, ["chat"], input="/write market risk\n/image gen\n/quit\n")
     assert "market risk" in gen[0]
 
 
 def test_chat_image_gen_prefers_the_llm_image_prompt(gen: list[str]) -> None:
     FakeSession.image_prompt = "llm written prompt"
-    runner.invoke(cli.app, ["chat"], input="market risk\n/image gen\n/quit\n")
+    runner.invoke(cli.app, ["chat"], input="/write market risk\n/image gen\n/quit\n")
     assert gen == ["llm written prompt"]
 
 
@@ -672,7 +684,9 @@ def test_chat_image_path_and_off(tmp_path: Path) -> None:
     pic = tmp_path / "my pic.png"
     pic.write_bytes(b"\x89PNG")
     res = runner.invoke(
-        cli.app, ["chat", "-y"], input=f"risk\n/image {pic}\n/image\n/post x pt-BR\n/image off\n/post x en-US\n/quit\n"
+        cli.app,
+        ["chat", "-y"],
+        input=f"/write risk\n/image {pic}\n/image\n/post x pt-BR\n/image off\n/post x en-US\n/quit\n",
     )
     assert res.exit_code == 0, res.output
     first, second = posts_with_media()
@@ -682,13 +696,13 @@ def test_chat_image_path_and_off(tmp_path: Path) -> None:
 
 
 def test_chat_image_path_must_exist() -> None:
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image nope.png\n/post x pt-BR\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/image nope.png\n/post x pt-BR\n/quit\n")
     assert "not a file" in res.output
     assert posts_with_media()[0][0] is None
 
 
 def test_chat_image_generation_failure_keeps_the_loop(gen: list[str]) -> None:
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/image gen boom\n/post x pt-BR\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/image gen boom\n/post x pt-BR\n/quit\n")
     assert res.exit_code == 0
     assert "image generation failed" in res.output
     assert posts_with_media()[0][0] is None
@@ -697,7 +711,7 @@ def test_chat_image_generation_failure_keeps_the_loop(gen: list[str]) -> None:
 def test_chat_auto_generates_when_image_is_enabled(gen: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
     FakeSession.image_prompt = "auto prompt"
     monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=True))
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post x pt-BR\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/post x pt-BR\n/quit\n")
     assert gen == ["auto prompt"]
     assert posts_with_media()[0][0] is not None
     assert "generated image" in res.output
@@ -706,7 +720,7 @@ def test_chat_auto_generates_when_image_is_enabled(gen: list[str], monkeypatch: 
 def test_chat_auto_generation_failure_is_only_a_warning(gen: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
     FakeSession.image_prompt = "boom"
     monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=True))
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/post x pt-BR\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/post x pt-BR\n/quit\n")
     assert res.exit_code == 0
     assert "image generation failed" in res.output
     assert posts_with_media()[0][0] is None
@@ -780,7 +794,9 @@ def test_chat_thread_toggle_is_passed_to_the_session(monkeypatch: pytest.MonkeyP
         return FakeSession.result
 
     monkeypatch.setattr(FakeSession, "adraft", adraft)
-    res = runner.invoke(cli.app, ["chat"], input="a\n/thread\nb\n/thread off\nc\n/thread on\nd\n/quit\n")
+    res = runner.invoke(
+        cli.app, ["chat"], input="/write a\n/thread\n/write b\n/thread off\n/write c\n/thread on\n/write d\n/quit\n"
+    )
     assert res.exit_code == 0, res.output
     assert seen == [False, True, False, True]
     assert "a thread" in res.output
@@ -802,7 +818,7 @@ def test_chat_shows_and_publishes_a_thread_as_a_reply_chain(monkeypatch: pytest.
             return [Report((PostResult("x", ok=True, url=f"u{i}"),)) for i, _ in enumerate(parts)]
 
     monkeypatch.setattr(cli, "_mg", lambda _ctx: Mg())
-    res = runner.invoke(cli.app, ["chat", "-y"], input="risk\n/thread on\n/post\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/thread on\n/post\n/quit\n")
     assert res.exit_code == 0, res.output
     assert "THREAD" in res.output
     assert sent == [("t1", "t2")]
@@ -932,8 +948,13 @@ class FakeCommonTopic:
             raise FakeCommonTopic.error
         return FakeCommonTopic.topic
 
-    async def draft(self, topic: str, *, thread: bool = False) -> list[Draft]:  # ruff: ignore[unused-async]
-        FakeCommonTopic.seen.append({"topic": topic, "thread": thread})
+    async def trending(self, topic: str) -> str:  # ruff: ignore[unused-async]
+        return f"hot take on {topic}"
+
+    async def draft(  # ruff: ignore[unused-async]
+        self, topic: str, *, thread: bool = False, trend: str | None = None
+    ) -> list[Draft]:
+        FakeCommonTopic.seen.append({"topic": topic, "thread": thread, "trend": trend})
         return _drafts()
 
     async def publish(self, run: Any, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None) -> Any:
@@ -962,12 +983,25 @@ def test_chat_common_topic_shows_topic_and_posts_then_publishes(fake_topic: type
     assert "market risk" in res.output
     assert "li pt" in res.output
     assert res.output.count("OK") == 4
-    assert fake_topic.seen == [{"topic": "market risk", "thread": False}]
+    assert fake_topic.seen == [{"topic": "market risk", "thread": False, "trend": None}]
 
 
 def test_chat_common_topic_follows_the_thread_toggle(fake_topic: type[FakeCommonTopic]) -> None:
     runner.invoke(cli.app, ["chat", "-y"], input="/thread on\n/common_topic\n/quit\n")
-    assert fake_topic.seen == [{"topic": "market risk", "thread": True}]
+    assert fake_topic.seen == [{"topic": "market risk", "thread": True, "trend": None}]
+
+
+def test_chat_common_topic_trend_searches_then_drafts_about_it(fake_topic: type[FakeCommonTopic]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/common_topic trend\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "hot take on market risk" in res.output
+    assert fake_topic.seen == [{"topic": "market risk", "thread": False, "trend": "hot take on market risk"}]
+
+
+def test_chat_common_topic_rejects_unknown_arguments(fake_topic: type[FakeCommonTopic]) -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/common_topic hot\n/quit\n")
+    assert "usage: /common_topic" in res.output
+    assert fake_topic.seen == []
 
 
 def test_chat_common_topic_confirmation_can_be_declined(fake_topic: type[FakeCommonTopic]) -> None:
@@ -1727,3 +1761,31 @@ def test_scheduler_command_without_the_setting_exits_2_with_the_real_service() -
     res = run("scheduler", "2", "--yes")
     assert res.exit_code == 2
     assert "nothing to schedule" in " ".join(res.output.split())
+
+
+def test_chat_banner_shows_versions_and_llm_choice() -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/quit\n")
+    for needle in (
+        "mediaguru",
+        "pyllmrouter 0.4.5",
+        "ollama (auto)",
+        "qwen3:8b",
+        "gemini-2.5-flash-image",
+        "/write SUBJECT",
+    ):
+        assert needle in res.output
+
+
+def test_chat_free_text_never_drafts(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake(_self: object, text: str) -> str:  # ruff: ignore[unused-async]
+        return f"echo {text}"
+
+    monkeypatch.setattr("mediaguru.cli.TalkSession.atalk", fake)
+    res = runner.invoke(cli.app, ["chat", "-y"], input="hi\n/quit\n")
+    assert "echo hi" in res.output
+    assert not FakeMG.calls
+
+
+def test_chat_write_needs_a_subject() -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/write\n/quit\n")
+    assert "usage: /write SUBJECT" in res.output

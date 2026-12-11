@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mediaguru import MediaGuru, Settings
-from mediaguru.drafting import DraftSession
+from mediaguru.drafting import DraftSession, TalkSession
 from mediaguru.server import serve as serve_mod, webchat
 from mediaguru.server.webchat import create_app, render
 from mediaguru.tokens import TokenStore
@@ -90,8 +90,20 @@ def test_unknown_command(client: TestClient) -> None:
     assert send(client, "/nope")[1]["role"] == "error"
 
 
+def test_free_text_is_plain_conversation_not_drafting(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake(_self: TalkSession, text: str) -> str:  # ruff: ignore[unused-async]
+        return f"echo {text}"
+
+    monkeypatch.setattr(TalkSession, "atalk", fake)
+    msgs = send(client, "hi")
+    assert msgs[1]["role"] == "assistant"
+    assert "echo hi" in msgs[1]["text"]
+    assert "drafts" not in msgs[1]
+    assert "usage" in send(client, "/write")[-1]["text"]
+
+
 def test_drafting_returns_cards_with_markdown_html(client: TestClient) -> None:
-    msgs = send(client, "write about risk")
+    msgs = send(client, "/write write about risk")
     drafts = msgs[1]["drafts"]
     assert {d["platform"] for d in drafts} == {"linkedin", "x"}
     li = next(d for d in drafts if d["platform"] == "linkedin")
@@ -101,12 +113,12 @@ def test_drafting_returns_cards_with_markdown_html(client: TestClient) -> None:
 
 def test_post_without_drafts_and_with_unknown_filter(client: TestClient) -> None:
     assert "nothing drafted" in send(client, "/post")[1]["text"]
-    send(client, "write")
+    send(client, "/write write")
     assert "no draft matches" in send(client, "/dry zz")[1]["text"]
 
 
 def test_dry_run_validates_and_post_publishes(client: TestClient, mg: MediaGuru) -> None:
-    send(client, "write")
+    send(client, "/write write")
     dry = send(client, "/dry")[1]
     assert dry["role"] == "assistant"
     assert "dry-run" in dry["text"]
@@ -119,7 +131,7 @@ def test_post_blocked_when_a_draft_is_invalid(client: TestClient, monkeypatch: p
     monkeypatch.setattr(
         webchat, "DraftSession", lambda s: DraftSession(s, lambda _: type("C", (ScriptChat,), {"achat": _long})())
     )
-    send(client, "write")
+    send(client, "/write write")
     r = send(client, "/post")[1]
     assert r["role"] == "error"
     assert "nothing sent" in r["text"]
@@ -219,7 +231,7 @@ async def test_common_topic_pipeline_two_step(mg: MediaGuru, monkeypatch: pytest
         def pick(self) -> str:
             return "risk"
 
-        async def draft(self, topic: str, *, thread: bool = False) -> list[Any]:  # noqa: ARG002
+        async def draft(self, topic: str, *, thread: bool = False, trend: str | None = None) -> list[Any]:  # noqa: ARG002
             return await DraftSession(mg.settings, lambda _: ScriptChat()).adraft(topic)
 
         async def publish(self, prepared: Any, *, dry_run: bool, confirm: Any) -> Any:  # noqa: ARG002
@@ -234,6 +246,8 @@ async def test_common_topic_pipeline_two_step(mg: MediaGuru, monkeypatch: pytest
     await chat.handle(s, "/common_topic dry")
     assert s.pending is None
     await chat.handle(s, "/common_topic x y")
+    assert "usage" in s.messages[-1]["text"]
+    await chat.handle(s, "/common_topic hot")
     assert "usage" in s.messages[-1]["text"]
 
 

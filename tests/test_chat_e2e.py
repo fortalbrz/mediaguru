@@ -1002,7 +1002,7 @@ def test_arxiv_declined_confirmation_sends_and_blacklists_nothing(bench: Bench) 
 
 
 def test_arxiv_declined_paper_is_offered_again(bench: Bench) -> None:
-    ok(bench.chat("/arxiv", "n", "/arxiv", "y"))
+    ok(bench.chat("/arxiv", "n", "", "/arxiv", "y"))  # "" = no time to schedule
     assert bench.llm.menus == [list(ARXIV_IDS), list(ARXIV_IDS)]
     assert bench.blacklisted() == [FIRST]
 
@@ -2221,7 +2221,7 @@ def test_write_without_a_subject_is_a_usage_error(bench: Bench) -> None:
     assert bench.llm.chats == []
 
 
-@pytest.mark.parametrize("line", ["/nope", "/", "/arxivs", "/dry-run", "/resumee " + PAGE_URL, "/schedule 1"])
+@pytest.mark.parametrize("line", ["/nope", "/", "/arxivs", "/dry-run", "/resumee " + PAGE_URL, "/schedules 1"])
 def test_unknown_commands_are_one_red_line(bench: Bench, line: str) -> None:
     res = ok(bench.chat(line, "/help"))
     assert f"unknown command {line.split(maxsplit=1)[0]} (try /help)" in errs(res)
@@ -2236,9 +2236,11 @@ def test_help_lists_every_command_again(bench: Bench) -> None:
     assert commands == [
         "/write",
         "/post",
+        "/schedule",
         "/dry",
         "/arxiv",
         "/resume",
+        "/github",
         "/scheduler",
         "/common_topic",
         "/thread",

@@ -19,6 +19,7 @@ from typing import Protocol
 
 from mediaguru.config import LINKEDIN_LIMIT, Settings
 from mediaguru.errors import ConfigError, ValidationError
+from mediaguru.images import IMAGE_RULES
 from mediaguru.models import Post
 
 logger = logging.getLogger(__name__)
@@ -266,10 +267,7 @@ def build_system(settings: Settings) -> str:
         )
     layout = "\n".join(f"{_marker(p, lang)}\n<post text>" for p, lang in _slots(settings))
     if settings.create_image:
-        layout += (
-            "\n===IMAGE===\n<one English prompt for an image generator: a concrete, eye-catching visual that fits "  # noqa: E501
-            "the posts; no text, letters or logos in the image>"
-        )
+        layout += "\n===IMAGE===\n<one English prompt for an image generator. " + IMAGE_RULES + ">"
     parts.append(f"Reply with exactly these blocks and nothing else:\n{layout}")
     return "\n\n".join(parts)
 
@@ -506,7 +504,8 @@ class DraftSession:
         if too_long:
             logger.info("%d draft(s) over the limit; asking the model to shorten", len(too_long))
             listing = "; ".join(
-                f"{d.platform}{f'/{d.language}' if d.language else ''}: {d.length} > {d.limit}" for d in too_long  # noqa: E501
+                f"{d.platform}{f'/{d.language}' if d.language else ''}: {d.length} > {d.limit}"
+                for d in too_long  # noqa: E501
             )
             retry = (
                 f"These posts are over their limit ({listing}). Rewrite them shorter, keeping the message and the "  # noqa: E501

@@ -8,6 +8,7 @@ import sys
 import types
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -554,6 +555,49 @@ def test_chat_post_before_any_draft() -> None:
     res = runner.invoke(cli.app, ["chat", "-y"], input="/post\n/quit\n")
     assert chat_posts() == []
     assert "nothing drafted" in res.output
+
+
+def test_schedule_args_today_when_still_ahead() -> None:
+    now = datetime(2026, 12, 11, 10, 0)
+    assert cli._schedule_args(["x", "pt-BR", "14:30"], now) == (["x", "pt-BR"], datetime(2026, 12, 11, 14, 30))
+
+
+@pytest.mark.parametrize("hhmm", ["10:00", "09:59"])
+def test_schedule_args_tomorrow_when_not_ahead(hhmm: str) -> None:
+    now = datetime(2026, 12, 11, 10, 0)
+    got = cli._schedule_args([hhmm], now)
+    assert got is not None
+    assert got[1].date() == datetime(2026, 12, 12).date()
+
+
+@pytest.mark.parametrize("tokens", [[], ["x"], ["24:00"], ["12:60"], ["1430"], ["x", "14:30", "pt"], ["١٤:٣٠"]])
+def test_schedule_args_invalid(tokens: list[str]) -> None:
+    assert cli._schedule_args(tokens, datetime(2026, 12, 11, 10, 0)) is None
+
+
+def test_chat_schedule_waits_then_posts(monkeypatch: pytest.MonkeyPatch) -> None:
+    waited: list[datetime] = []
+    monkeypatch.setattr(cli, "_wait_until", waited.append)
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule x pt-BR 23:59\n/quit\n")
+    assert res.exit_code == 0
+    assert len(waited) == 1
+    assert chat_posts() == [("x pt", "x")]
+
+
+def test_chat_schedule_cancelled_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupt(_: datetime) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_wait_until", interrupt)
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule 23:59\n/quit\n")
+    assert chat_posts() == []
+    assert "cancelled" in res.output
+
+
+def test_chat_schedule_bad_time_shows_usage() -> None:
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule x\n/quit\n")
+    assert "usage: /schedule" in res.output
+    assert chat_posts() == []
 
 
 def test_chat_dry_validates_only() -> None:
@@ -1366,6 +1410,8 @@ class FakeSchedulerPost:
         thread: bool = False,
         on_wait: Callable[[Any], None] | None = None,
         on_result: Callable[[Any], None] | None = None,
+        on_start: Callable[[Any], None] | None = None,
+        on_tick: Callable[[Any, Any], None] | None = None,
     ) -> Any:
         from mediaguru.pipelines.scheduler import ScheduledResult, SchedulerRun
 
@@ -1375,6 +1421,8 @@ class FakeSchedulerPost:
         for item in plan:
             if on_wait:
                 on_wait(item)
+            if on_start:
+                on_start(item)
             if FakeSchedulerPost.run_error:
                 raise FakeSchedulerPost.run_error
             outcome = FakeSchedulerPost.outcome
@@ -1493,7 +1541,7 @@ def test_chat_scheduler_shows_the_plan_and_runs_when_yes(fake_sched: type[FakeSc
     assert "waiting for 2030-01-02 07:00" in res.output
     assert "waiting for 2030-01-02 19:00" in res.output
     assert "li pt" in res.output
-    assert res.output.count("OK") == 8 + 1  # 2 runs x 4 results, plus "posts OK" in the summary
+    assert res.output.count("OK") == 8 + 2 + 1  # 2 runs x 4 results, 2 per-post summaries, "posts OK" at the end
     assert "scheduler finished: 2/2 posts OK" in res.output
 
 

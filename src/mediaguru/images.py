@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,6 +23,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+IMAGE_RULES = (
+    "Describe ONE concrete, meaningful scene that illustrates the idea of the post, never the post's words: a "
+    "recognizable subject, setting, composition, lighting and style (for example a flat editorial illustration). "
+    "When the topic is abstract (finance, risk, statistics, software, strategy...), depict relevant scenes or "
+    "metaphors instead: a trading floor or a modern business office, analysts around a screen with charts, a "
+    "whiteboard of equations, a probability distribution, geometric shapes, a stylized network, a scientist or a "
+    "mathematician at work. No text, letters, numbers, logos or watermarks in the image."
+)
 MAX_ALT = 300  # alt text taken from the prompt (X allows 1000, LinkedIn less)
 
 
@@ -77,7 +86,9 @@ async def agenerate_image(settings: Settings, prompt: str, *, directory: Path | 
     except ImportError as exc:
         raise ConfigError('image generation needs pyllmrouter: pip install "mediaguru[llm]"') from exc  # noqa: TRY003
     try:
-        image = await router_generate(prompt.strip(), settings.image_provider, settings.image_model)
+        with warnings.catch_warnings():  # the image backends emit noisy FutureWarnings the user cannot act on
+            warnings.simplefilter("ignore", FutureWarning)
+            image = await router_generate(prompt.strip(), settings.image_provider, settings.image_model)
     except LLMError as exc:
         raise ConfigError(f"image generation failed: {exc}") from exc  # noqa: TRY003
     folder = directory or settings.media_dir or settings.data_dir / "images"

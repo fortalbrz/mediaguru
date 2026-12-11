@@ -252,12 +252,21 @@ async def test_make_image_asks_for_a_picture_of_the_first_post_without_its_links
         return SimpleNamespace(path=tmp_path / "i.png", provider="p", model="m")
 
     monkeypatch.setattr("mediaguru.images.agenerate_image", fake)
+    chats: list[FakeChat] = []
+
+    def factory(_s: object) -> FakeChat:
+        chats.append(FakeChat("A trading floor with analysts watching risk charts"))
+        return chats[0]
+
+    monkeypatch.setattr("mediaguru.pipelines.publishing.default_chat", factory)
     pic = await make_image(
         Settings(env={}, data_dir=tmp_path), [Draft("x", None, "Risk is   fun https://e.com/a", 1, 280)]
     )
     assert pic.path == tmp_path / "i.png"
-    assert "Risk is fun" in seen[0]
-    assert "https://" not in seen[0]
+    assert seen == ["A trading floor with analysts watching risk charts"]  # the crafted prompt, not the post
+    assert "Risk is fun" in chats[0].prompts[0]
+    assert "https://" not in chats[0].prompts[0]
+    assert "business office" in chats[0].system  # the abstract topics are told to become scenes
     assert pic.alt == "Risk is fun"
     with pytest.raises(ValidationError):
         await make_image(Settings(env={}, data_dir=tmp_path), [])
@@ -311,3 +320,23 @@ async def test_the_post_goes_out_without_an_image_that_cannot_be_made(
     run = await svc.arun(with_image=True)
     assert run.published
     assert [p[1] for p in mg.posts] == [None, None, None, None]  # validated, then sent: no media
+
+
+async def test_make_image_falls_back_to_the_rules_prompt_when_the_llm_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+
+    async def fake(settings: object, prompt: str) -> Any:
+        await asyncio.sleep(0)
+        seen.append(prompt)
+        return SimpleNamespace(path=tmp_path / "i.png", provider="p", model="m")
+
+    def no_llm(_s: object) -> None:
+        raise ConfigError("no provider")
+
+    monkeypatch.setattr("mediaguru.images.agenerate_image", fake)
+    monkeypatch.setattr("mediaguru.pipelines.publishing.default_chat", no_llm)
+    await make_image(Settings(env={}, data_dir=tmp_path), [Draft("x", None, "Risk is fun", 1, 280)])
+    assert "Risk is fun" in seen[0]
+    assert "business office" in seen[0]

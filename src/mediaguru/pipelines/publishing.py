@@ -12,7 +12,7 @@ from typing import Any
 from mediaguru import images
 from mediaguru.client import MediaGuru
 from mediaguru.config import Settings
-from mediaguru.drafting import Draft, place_links, trim_url
+from mediaguru.drafting import Draft, default_chat, place_links, trim_url
 from mediaguru.errors import MediaGuruError, ValidationError
 from mediaguru.models import Post, PostResult
 
@@ -34,6 +34,31 @@ class PostImage:
     alt: str
 
 
+async def craft_image_prompt(settings: Settings, text: str) -> str:
+    """The image generator prompt for a post: the LLM describes a meaningful scene, never the post's words.
+
+    Args:
+        settings: Settings (the LLM of the drafting).
+        text: The post, without links.
+
+    Returns:
+        The model's prompt; when the LLM is unavailable or answers nothing, a fixed prompt that applies the same rules.
+    """
+    try:
+        chat = default_chat(settings)
+        chat.set_system_message(
+            "You write prompts for an AI image generator. Reply with the prompt only, in English, at most 80 words. "
+            + images.IMAGE_RULES
+        )
+        reply = " ".join((await chat.achat(f"The post:\n{text}")).split())
+    except Exception as exc:  # noqa: BLE001  (no LLM must never stop the image)
+        logger.warning("image prompt not crafted, using the generic one: %s", exc)
+        reply = ""
+    if reply:
+        return reply
+    return f"{images.IMAGE_RULES} The post is about: {text}"
+
+
 async def make_image(settings: Settings, drafts: Sequence[Draft]) -> PostImage:
     """Generate one image that fits the posts (``[llm] image_provider`` / ``image_model``).
 
@@ -52,10 +77,7 @@ async def make_image(settings: Settings, drafts: Sequence[Draft]) -> PostImage:
         raise ValidationError("no posts to make an image for")  # noqa: TRY003
     first = drafts[0]
     text = " ".join(_ANY_URL.sub("", first.parts[0] if first.thread else first.text).split())[:IMAGE_TEXT_CHARS]
-    prompt = (
-        "An eye-catching illustration for a social media post, a concrete visual that fits it. "
-        f"No text, letters or logos in the image. The post: {text}"
-    )
+    prompt = await craft_image_prompt(settings, text)
     got = await images.agenerate_image(settings, prompt)
     logger.info("generated image %s (%s/%s)", got.path, got.provider, got.model)
     return PostImage(got.path, images.alt_for(text))

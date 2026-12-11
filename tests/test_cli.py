@@ -19,6 +19,7 @@ from mediaguru.config import Settings
 from mediaguru.drafting import Draft
 from mediaguru.errors import AuthError, ConfigError, ValidationError
 from mediaguru.models import PostResult, Report
+from mediaguru.pipelines.publishing import PostImage
 
 runner = CliRunner()
 
@@ -854,7 +855,7 @@ class FakeArxiv:
         )
 
     async def publish(
-        self, run: object, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None
+        self, run: object, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None, image: object = None
     ) -> object:
         import dataclasses as dc
 
@@ -939,6 +940,7 @@ class FakeCommonTopic:
     error: Exception | None = None
     fail = False
     seen: ClassVar[list[dict[str, object]]] = []
+    images: ClassVar[list[object]] = []
 
     def __init__(self, mg: object) -> None:
         pass
@@ -957,9 +959,12 @@ class FakeCommonTopic:
         FakeCommonTopic.seen.append({"topic": topic, "thread": thread, "trend": trend})
         return _drafts()
 
-    async def publish(self, run: Any, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None) -> Any:
+    async def publish(
+        self, run: Any, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None, image: object = None
+    ) -> Any:
         import dataclasses as dc
 
+        FakeCommonTopic.images.append(image)
         if not dry_run and confirm is not None and not confirm(run):
             return run
         ok = not FakeCommonTopic.fail
@@ -973,6 +978,7 @@ class FakeCommonTopic:
 @pytest.fixture
 def fake_topic(monkeypatch: pytest.MonkeyPatch) -> type[FakeCommonTopic]:
     FakeCommonTopic.error, FakeCommonTopic.fail, FakeCommonTopic.seen = None, False, []
+    FakeCommonTopic.images = []
     monkeypatch.setattr("mediaguru.pipelines.common_topic.CommonTopicPost", FakeCommonTopic)
     return FakeCommonTopic
 
@@ -984,6 +990,32 @@ def test_chat_common_topic_shows_topic_and_posts_then_publishes(fake_topic: type
     assert "li pt" in res.output
     assert res.output.count("OK") == 4
     assert fake_topic.seen == [{"topic": "market risk", "thread": False, "trend": None}]
+
+
+@pytest.mark.parametrize(
+    ("image_on", "made", "attached"), [(True, True, True), (True, False, False), (False, True, False)]
+)
+def test_chat_pipelines_attach_the_image_when_it_is_on_and_go_without_it_when_it_fails(
+    fake_topic: type[FakeCommonTopic],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    image_on: bool,
+    made: bool,
+    attached: bool,
+) -> None:
+    async def fake_image(settings: object, drafts: list[Draft]) -> PostImage | None:
+        await asyncio.sleep(0)
+        return PostImage(Path("i.png"), "alt") if made else None
+
+    monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=image_on))
+    monkeypatch.setattr(cli, "try_make_image", fake_image)
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/common_topic\n/common_topic dry\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert fake_topic.images == [
+        PostImage(Path("i.png"), "alt") if attached else None,
+        None,
+    ]
+    assert res.output.count("OK") == 8  # the posts went out, image or not
 
 
 def test_chat_common_topic_follows_the_thread_toggle(fake_topic: type[FakeCommonTopic]) -> None:
@@ -1141,7 +1173,7 @@ class FakeResume:
         return LinkResumeRun(doc, "the resume", _drafts())
 
     async def publish(  # ruff: ignore[unused-async]
-        self, run: Any, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None
+        self, run: Any, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None, image: object = None
     ) -> Any:
         import dataclasses as dc
 

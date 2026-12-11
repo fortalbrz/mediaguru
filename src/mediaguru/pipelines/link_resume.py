@@ -30,7 +30,7 @@ from mediaguru.client import MediaGuru
 from mediaguru.drafting import ChatLike, Draft, DraftSession, _say, default_chat, trim_url
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.models import PostResult
-from mediaguru.pipelines.publishing import ensure_link, publish_drafts
+from mediaguru.pipelines.publishing import PostImage, ensure_link, publish_drafts, try_make_image
 from mediaguru.pipelines.web import (
     USER_AGENT,
     Page,
@@ -393,6 +393,7 @@ class LinkResumePost:
         *,
         dry_run: bool = False,
         confirm: Callable[[LinkResumeRun], bool] | None = None,
+        image: PostImage | None = None,
     ) -> LinkResumeRun:
         """Publish the drafts.
 
@@ -400,13 +401,14 @@ class LinkResumePost:
             run: The prepared run.
             dry_run: Validate against the platforms and send nothing.
             confirm: Asked once before sending; returning False publishes nothing.
+            image: Attached to every post.
 
         Returns:
             The run with ``results`` (and ``published``) filled in.
         """
         if not dry_run and confirm is not None and not confirm(run):
             return run
-        results = await publish_drafts(self.mg, run.drafts, dry_run=dry_run)
+        results = await publish_drafts(self.mg, run.drafts, dry_run=dry_run, image=image)
         accepted = not dry_run and any(r.ok for _, answers in results for r in answers)
         return LinkResumeRun(run.document, run.summary, run.drafts, accepted, results)
 
@@ -416,6 +418,7 @@ class LinkResumePost:
         *,
         dry_run: bool = False,
         thread: bool = False,
+        with_image: bool = False,
         confirm: Callable[[LinkResumeRun], bool] | None = None,
     ) -> LinkResumeRun:
         """The whole pipeline: :meth:`prepare` then :meth:`publish`.
@@ -424,9 +427,13 @@ class LinkResumePost:
             link: The link to resume.
             dry_run: Stop short of sending.
             thread: Draft the X post as a thread.
+            with_image: Attach one generated image to every post when ``[llm] image`` is on (a failure to make it
+                does not stop the post; a dry run makes none).
             confirm: Asked once before sending.
 
         Returns:
             The finished run.
         """
-        return await self.publish(await self.prepare(link, thread=thread), dry_run=dry_run, confirm=confirm)
+        run = await self.prepare(link, thread=thread)
+        image = await try_make_image(self.settings, run.drafts) if with_image and not dry_run else None
+        return await self.publish(run, dry_run=dry_run, confirm=confirm, image=image)

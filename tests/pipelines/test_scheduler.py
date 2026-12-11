@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from mediaguru.config import ScheduleEntry, Settings
+from mediaguru.config import ScheduleEntry, Settings, parse_schedule
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.models import PostResult
 from mediaguru.pipelines.scheduler import MAX_DAYS, ScheduledPost, ScheduledResult, SchedulerPost, SchedulerRun
@@ -30,6 +30,8 @@ def entries(*items: tuple[str, str]) -> tuple[ScheduleEntry, ...]:
 
 
 DEFAULT = entries(("07:00", "/common_topic"), ("16:00", "/common_topic"), ("19:00", "/arxiv"))
+
+TREND = entries(("07:00", "/common_topic"), ("16:00", "/common_topic trend"), ("19:00", "/arxiv"))
 
 
 class Clock:
@@ -122,8 +124,11 @@ def test_scheduler_set_twice_is_refused(tmp_path: Path) -> None:
         ('\'[{"hour": "24:00", "post": "/arxiv"}]\'', "HH:MM"),
         ('\'[{"hour": "7", "post": "/arxiv"}]\'', "HH:MM"),
         ('\'[{"hour": "07:60", "post": "/arxiv"}]\'', "HH:MM"),
-        ('\'[{"hour": "07:00", "post": "/post"}]\'', "must be one of"),
-        ('\'[{"hour": "07:00", "post": "/arxiv LINK"}]\'', "must be one of"),
+        ('\'[{"hour": "07:00", "post": "/post"}]\'', "must start with one of"),
+        ('\'[{"hour": "07:00", "post": "/arxiv A B"}]\'', "at most one"),
+        ('\'[{"hour": "07:00", "post": "/write"}]\'', "needs a subject"),
+        ('\'[{"hour": "07:00", "post": "/resume"}]\'', "needs one link"),
+        ('\'[{"hour": "07:00", "post": "/common_topic now"}]\'', "only"),
         ('\'[{"hour": "07:00", "post": "/arxiv"}, 3]\'', "entry 2"),
     ],
 )
@@ -385,30 +390,90 @@ async def test_cancelling_stops_the_schedule_and_keeps_what_was_reported(tmp_pat
     assert [c[0] for c in calls] == ["/common_topic"]
 
 
-async def test_the_default_runners_call_the_real_pipelines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[tuple[str, bool, bool | None]] = []
+def test_every_chat_command_is_a_valid_post() -> None:
+    posts = [
+        "/write market risk",
+        "/arxiv",
+        "/arxiv https://arxiv.org/abs/2401.00001",
+        "/resume https://e.com/a",
+        "/common_topic",
+        "/common_topic  trend",
+    ]
+    raw = json.dumps([{"hour": f"0{i}:00", "post": p} for i, p in enumerate(posts, 1)])
+    assert [e.post for e in parse_schedule(raw)] == [" ".join(p.split()) for p in posts]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("image", [False, True])
+async def test_the_default_runners_call_the_real_pipelines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, image: bool, dry_run: bool
+) -> None:
+    seen: list[tuple[Any, ...]] = []
 
     class FakeTopic:
         def __init__(self, mg: object) -> None:
             pass
 
-        async def arun(self, *, dry_run: bool, thread: bool) -> Any:
-            seen.append(("topic", dry_run, thread))
+        async def arun(self, *, dry_run: bool, thread: bool, trend: bool = False, with_image: bool = False) -> Any:
+            seen.append(("topic trend" if trend else "topic", dry_run, thread, with_image))
             return ok_run(dry_run=dry_run)
 
     class FakeArxiv:
         def __init__(self, mg: object) -> None:
             pass
 
-        async def arun(self, *, dry_run: bool) -> Any:
-            seen.append(("arxiv", dry_run, None))
+        async def arun(self, *, dry_run: bool, link: str | None = None, with_image: bool = False) -> Any:
+            seen.append(("arxiv", dry_run, link, with_image))
             return ok_run(dry_run=dry_run)
+
+    class FakeResume:
+        def __init__(self, mg: object) -> None:
+            pass
+
+        async def arun(self, link: str, *, dry_run: bool, thread: bool, with_image: bool = False) -> Any:
+            seen.append(("resume", link, dry_run, thread, with_image))
+            return ok_run(dry_run=dry_run)
+
+    class FakeSession:
+        def __init__(self, settings: object) -> None:
+            pass
+
+        async def adraft(self, subject: str, *, thread: bool) -> list[Any]:
+            seen.append(("write", subject, thread))
+            return []
+
+    async def fake_publish(mg: object, drafts: list[Any], *, dry_run: bool, image: object = None) -> list[Any]:
+        await asyncio.sleep(0)
+        seen.append(("published", image))
+        return ok_run(dry_run=dry_run).results
+
+    async def fake_image(settings: object, drafts: list[Any]) -> str:
+        await asyncio.sleep(0)
+        return "IMAGE"
 
     monkeypatch.setattr("mediaguru.pipelines.common_topic.CommonTopicPost", FakeTopic)
     monkeypatch.setattr("mediaguru.pipelines.arxiv.ArxivResumePost", FakeArxiv)
+    monkeypatch.setattr("mediaguru.pipelines.link_resume.LinkResumePost", FakeResume)
+    monkeypatch.setattr("mediaguru.drafting.DraftSession", FakeSession)
+    monkeypatch.setattr("mediaguru.pipelines.publishing.publish_drafts", fake_publish)
+    monkeypatch.setattr("mediaguru.pipelines.publishing.try_make_image", fake_image)
+    schedule = entries(
+        ("13:00", "/common_topic trend"),
+        ("14:00", "/arxiv"),
+        ("15:00", "/arxiv https://arxiv.org/abs/2401.00001"),
+        ("16:00", "/resume https://e.com/a"),
+        ("17:00", "/write market risk"),
+    )
     clock = Clock()
-    mg = StubMG(Settings(env={}, data_dir=tmp_path, scheduler=DEFAULT, common_topics=("risk",)))  # type: ignore[arg-type]
+    mg = StubMG(Settings(env={}, data_dir=tmp_path, scheduler=schedule, common_topics=("risk",), create_image=image))  # type: ignore[arg-type]
     svc = SchedulerPost(mg, now=clock.now, sleep=clock.sleep)  # type: ignore[arg-type]
-    run = await svc.arun(1, dry_run=True, thread=True)
-    assert seen == [("topic", True, True), ("arxiv", True, None)]
-    assert run.ok
+    run = await svc.arun(1, dry_run=dry_run, thread=True)
+    assert seen == [
+        ("topic trend", dry_run, True, image),
+        ("arxiv", dry_run, None, image),
+        ("arxiv", dry_run, "https://arxiv.org/abs/2401.00001", image),
+        ("resume", "https://e.com/a", dry_run, True, image),
+        ("write", "market risk", True),
+        ("published", "IMAGE" if image and not dry_run else None),  # a dry run sends nothing, so it makes no image
+    ]
+    assert [r.error for r in run.results] == [None] * 5

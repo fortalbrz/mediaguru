@@ -17,7 +17,7 @@ from mediaguru.client import MediaGuru
 from mediaguru.drafting import ChatLike, Draft, DraftSession, _say, default_chat, ensure_valid
 from mediaguru.errors import ConfigError
 from mediaguru.models import PostResult
-from mediaguru.pipelines.publishing import publish_drafts
+from mediaguru.pipelines.publishing import PostImage, publish_drafts, try_make_image
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +148,12 @@ class CommonTopicPost:
         return CommonTopicRun(topic, await self.draft(topic, thread=thread, trend=found), trend=found)
 
     async def publish(
-        self, run: CommonTopicRun, *, dry_run: bool = False, confirm: Callable[[CommonTopicRun], bool] | None = None
+        self,
+        run: CommonTopicRun,
+        *,
+        dry_run: bool = False,
+        confirm: Callable[[CommonTopicRun], bool] | None = None,
+        image: PostImage | None = None,
     ) -> CommonTopicRun:
         """Publish the drafts.
 
@@ -156,13 +161,14 @@ class CommonTopicPost:
             run: The prepared run.
             dry_run: Validate against the platforms and send nothing.
             confirm: Asked once before sending; returning False publishes nothing.
+            image: Attached to every post.
 
         Returns:
             The run with ``results`` (and ``published``) filled in.
         """
         if not dry_run and confirm is not None and not confirm(run):
             return run
-        results = await publish_drafts(self.mg, run.drafts, dry_run=dry_run)
+        results = await publish_drafts(self.mg, run.drafts, dry_run=dry_run, image=image)
         accepted = not dry_run and any(r.ok for _, answers in results for r in answers)
         return CommonTopicRun(run.topic, run.drafts, accepted, results, run.trend)
 
@@ -172,6 +178,7 @@ class CommonTopicPost:
         dry_run: bool = False,
         thread: bool = False,
         trend: bool = False,
+        with_image: bool = False,
         confirm: Callable[[CommonTopicRun], bool] | None = None,
     ) -> CommonTopicRun:
         """The whole pipeline: :meth:`prepare` then :meth:`publish`.
@@ -180,9 +187,13 @@ class CommonTopicPost:
             dry_run: Stop short of sending.
             thread: Draft the X post as a thread.
             trend: Write about the most trending subject on the topic (web search).
+            with_image: Attach one generated image to every post when ``[llm] image`` is on (a failure to make it
+                does not stop the post; a dry run makes none).
             confirm: Asked once before sending.
 
         Returns:
             The finished run.
         """
-        return await self.publish(await self.prepare(thread=thread, trend=trend), dry_run=dry_run, confirm=confirm)
+        run = await self.prepare(thread=thread, trend=trend)
+        image = await try_make_image(self.settings, run.drafts) if with_image and not dry_run else None
+        return await self.publish(run, dry_run=dry_run, confirm=confirm, image=image)

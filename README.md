@@ -339,7 +339,7 @@ goes to every post of the batch):
 | Where | Use a file | Generate |
 |---|---|---|
 | `mediaguru post` | `--media PATH` | `--generate-image "a red lighthouse at dawn"` (`-g`; alt text defaults to the prompt; `--dry-run` does not generate) |
-| `mediaguru chat` | `/image PATH` | `/image gen [prompt]` (no prompt: the image prompt the LLM wrote, else one built from your last message); `/image` shows it, `/image off` removes it. With `[llm] image = true` the picture is generated automatically after every draft |
+| `mediaguru chat` | `/image PATH` | `/image gen [prompt]` (no prompt: the image prompt the LLM wrote, else one built from your last message); `/image` shows it, `/image off` removes it. With `[llm] image = true` the picture is generated automatically after every draft, and `/arxiv`, `/resume` and `/common_topic` generate one for their posts and attach it to all of them (none on `dry`; if it cannot be made they post without it) |
 | `POST /publish` | multipart `image` / `video` | form field `generate_image` (prompt) |
 | MCP `publish_post` | `image_path` | `generate_image` (prompt) |
 
@@ -384,7 +384,7 @@ common_topics = "market risk;portfolio construction;trading psychology"
 ```
 
 Inside `mediaguru chat`, `/common_topic` picks one at random, drafts one post per platform and language about it (honouring
-`/thread`), shows them and asks before publishing (`--yes` skips it); `/common_topic dry` only validates. `/common_topic trend` (combinable: `/common_topic dry trend`) first asks the LLM to web-search the most trending subject on the picked topic (shown before the posts) and writes about that; it needs a provider with web search (the Claude, Gemini and Anthropic backends search natively, the others get DuckDuckGo results), and scheduled entries do not use it. It is a chat
+`/thread`), shows them and asks before publishing (`--yes` skips it); `/common_topic dry` only validates. `/common_topic trend` (combinable: `/common_topic dry trend`) first asks the LLM to web-search the most trending subject on the picked topic (shown before the posts) and writes about that; it needs a provider with web search (the Claude, Gemini and Anthropic backends search natively, the others get DuckDuckGo results). A scheduled entry can use it as `/common_topic trend`. It is a chat
 command only (there is no `mediaguru common-topic`), though `/common_topic` can be a [scheduler](#scheduled-posts-scheduler-mediaguru-scheduler) entry. It does not remember what it posted, so a topic can repeat. `common_topics` may also be a TOML list of strings.
 
 ### Link summary (`/resume`)
@@ -422,14 +422,16 @@ applies as to every draft.
 ### Scheduled posts (`/scheduler`, `mediaguru scheduler`)
 
 Put the daily posting plan in `config.toml` as the `scheduler` key: one **JSON string** (not a TOML array) listing, for
-each entry, the local `hour` (`"HH:MM"`) and the `post` command to run, which is `/common_topic` or `/arxiv`. It goes at the
+each entry, the local `hour` (`"HH:MM"`) and the `post` command to run, which is any of these chat commands, with its argument: `/write SUBJECT`, `/arxiv [LINK]`, `/resume LINK`, `/common_topic` or
+`/common_topic trend` (with `[llm] image = true`, each scheduled post gets one generated image attached to all its platform and language versions, the first tweet of an X thread; if the image cannot be made the post goes out without it, and `--dry-run` makes none). It goes at the
 top level, before the first `[section]` (or inside `[llm]`, not both):
 
 ```toml
 scheduler = """
 [
     {"hour": "07:00", "post": "/common_topic"},
-    {"hour": "16:00", "post": "/common_topic"},
+    {"hour": "13:00", "post": "/write market risk management"},
+    {"hour": "16:00", "post": "/common_topic trend"},
     {"hour": "19:00", "post": "/arxiv"}
 ]
 """

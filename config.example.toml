@@ -2,7 +2,7 @@
 data_dir = "~/.mediaguru"              # tokens.json, queue.json, history.jsonl, images/, arxiv/, arxiv_blacklist.json
 platforms = ["x", "linkedin"]          # default targets of `mediaguru post`
 # scheduler: what `/scheduler DAYS` (in `mediaguru chat`) and `mediaguru scheduler DAYS` post every day, unattended.
-# One JSON string (not a TOML array): a list of {"hour": "H:MM" or "HH:MM", "post": "/common_topic" or "/arxiv"} objects, hours in
+# One JSON string (not a TOML array): a list of {"hour": "H:MM" or "HH:MM", "post": a chat command: "/write SUBJECT", "/arxiv [LINK]", "/resume LINK", "/common_topic [trend]"} objects, hours in
 # local time. Put it here (before the first [section]) or inside [llm], not both. It is commented out: to use it, uncomment ALL the lines
 # below (remove the leading "# "). `mediaguru scheduler DAYS --input FILE` reads the same JSON from a file instead.
 # scheduler = """

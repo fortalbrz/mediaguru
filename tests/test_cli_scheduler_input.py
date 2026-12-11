@@ -94,7 +94,7 @@ def test_input_file_with_a_bom_is_read(tmp_path: Path, seen: list[dict[str, Any]
         ("   ", "lists no posts"),
         ('{"hour": "07:00"}', "JSON list"),
         ([{"hour": "25:00", "post": "/arxiv"}], "HH:MM"),
-        ([{"hour": "07:00", "post": "/resume https://e.com"}], "must be one of"),
+        ([{"hour": "07:00", "post": "/resume"}], "needs one link"),
         ([{"hour": "07:00"}], "entry 1"),
     ],
 )

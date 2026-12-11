@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from pathlib import Path
 from typing import Any
@@ -234,7 +235,7 @@ async def test_common_topic_pipeline_two_step(mg: MediaGuru, monkeypatch: pytest
         async def draft(self, topic: str, *, thread: bool = False, trend: str | None = None) -> list[Any]:  # noqa: ARG002
             return await DraftSession(mg.settings, lambda _: ScriptChat()).adraft(topic)
 
-        async def publish(self, prepared: Any, *, dry_run: bool, confirm: Any) -> Any:  # noqa: ARG002
+        async def publish(self, prepared: Any, *, dry_run: bool, confirm: Any, image: Any = None) -> Any:  # noqa: ARG002
             return common_topic.CommonTopicRun(prepared.topic, prepared.drafts, not dry_run, [])
 
     monkeypatch.setattr(common_topic, "CommonTopicPost", Svc)
@@ -249,6 +250,44 @@ async def test_common_topic_pipeline_two_step(mg: MediaGuru, monkeypatch: pytest
     assert "usage" in s.messages[-1]["text"]
     await chat.handle(s, "/common_topic hot")
     assert "usage" in s.messages[-1]["text"]
+
+
+@pytest.mark.parametrize(("made", "attached"), [(True, True), (False, False)])
+async def test_pipeline_posts_get_the_image_when_it_is_on_and_go_without_it_when_it_fails(
+    mg: MediaGuru, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, made: bool, attached: bool
+) -> None:
+    from mediaguru.pipelines import common_topic  # noqa: PLC0415
+    from mediaguru.pipelines.publishing import PostImage  # noqa: PLC0415
+
+    got: list[Any] = []
+    pic = PostImage(tmp_path / "i.png", "alt")
+
+    class Svc:
+        def __init__(self, _: MediaGuru) -> None: ...
+
+        def pick(self) -> str:
+            return "risk"
+
+        async def draft(self, topic: str, *, thread: bool = False, trend: str | None = None) -> list[Any]:  # noqa: ARG002
+            return await DraftSession(mg.settings, lambda _: ScriptChat()).adraft(topic)
+
+        async def publish(self, prepared: Any, *, dry_run: bool, confirm: Any, image: Any = None) -> Any:  # noqa: ARG002
+            got.append(image)
+            return common_topic.CommonTopicRun(prepared.topic, prepared.drafts, not dry_run, [])
+
+    async def fake_image(settings: object, drafts: list[Any]) -> PostImage | None:  # noqa: ARG001
+        await asyncio.sleep(0)
+        return pic if made else None
+
+    monkeypatch.setattr(common_topic, "CommonTopicPost", Svc)
+    monkeypatch.setattr(webchat, "try_make_image", fake_image)
+    monkeypatch.setattr(mg, "settings", dataclasses.replace(mg.settings, create_image=True))
+    chat = webchat.Chat(mg)
+    s = chat.session(SID)
+    await chat.handle(s, "/common_topic")
+    await chat.handle(s, "/post")
+    await chat.handle(s, "/common_topic dry")
+    assert got == [pic if attached else None, None]  # a dry run makes no image
 
 
 async def test_resume_usage_and_errors(mg: MediaGuru) -> None:

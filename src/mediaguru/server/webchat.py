@@ -36,6 +36,7 @@ from mediaguru.config import LINKEDIN_LIMIT, PLATFORMS, Settings
 from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import MediaGuruError
 from mediaguru.models import PostResult
+from mediaguru.pipelines.publishing import PostImage, try_make_image
 from mediaguru.server import routes
 from mediaguru.server.webpage import PAGE
 
@@ -249,6 +250,17 @@ class Chat:
         s.image, s.alt = got.path, images.alt_for(prompt)
         s.say("assistant", f"Generated image ({got.provider}/{got.model}).", image=s.add_image(got.path))
 
+    async def _auto_image(self, s: Session, drafts: list[Draft], *, dry_run: bool) -> PostImage | None:
+        """The pipeline posts' image when ``[llm] image`` is on (never on a dry run); None when it cannot be made."""
+        if dry_run or not self.mg.settings.create_image:
+            return None
+        got = await try_make_image(self.mg.settings, drafts)
+        if got:
+            s.say("assistant", "Generated image.", image=s.add_image(got.path))
+        else:
+            s.say("system", "no image: the posts go out without it")
+        return got
+
     async def image(self, s: Session, arg: str) -> None:
         """``/image`` (status), ``off``, ``gen [prompt]`` or a file path."""
         word, _, rest = arg.partition(" ")
@@ -376,7 +388,8 @@ class Chat:
         prepared = CommonTopicRun(topic, await service.draft(topic, thread=s.thread, trend=found), trend=found)
 
         async def publish(dry_run: bool) -> None:
-            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True)
+            image = await self._auto_image(s, prepared.drafts, dry_run=dry_run)
+            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True, image=image)
             self.results_message(s, run.results)
 
         await self.stage(s, "Common topic: " + topic, found or "", prepared.drafts, publish, dry=parsed[0])
@@ -401,7 +414,8 @@ class Chat:
         summary = f"{', '.join(a.authors[:6])}\n\n{a.pdf_url}\n\n*{prepared.reason}*\n\n{prepared.summary}"
 
         async def publish(dry_run: bool) -> None:
-            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True)
+            image = await self._auto_image(s, prepared.drafts, dry_run=dry_run)
+            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True, image=image)
             self.results_message(s, run.results, warning=run.warning)
 
         await self.stage(s, title, summary, prepared.drafts, publish, dry=parsed[0])
@@ -420,7 +434,8 @@ class Chat:
         info = f"{doc.link}\n\n*{doc.kind}, {len(doc.text)} characters*\n\n{prepared.summary}"
 
         async def publish(dry_run: bool) -> None:
-            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True)
+            image = await self._auto_image(s, prepared.drafts, dry_run=dry_run)
+            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True, image=image)
             self.results_message(s, run.results)
 
         await self.stage(s, "Resume: " + (doc.title or doc.kind), info, prepared.drafts, publish, dry=parsed[0])

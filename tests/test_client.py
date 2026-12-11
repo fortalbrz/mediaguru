@@ -7,6 +7,7 @@ import sys
 import types
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -663,6 +664,25 @@ async def test_post_thread_sends_the_chunks_as_they_are(mg: MediaGuru, world: di
     reports = await mg.apost_thread(["one", " ", "two"])
     assert [r.ok for r in reports] == [True, True]
     assert [(p[2], p[3]) for p in publishes(world)] == [("one", None), ("two", "x-1")]
+
+
+async def test_post_thread_attaches_the_media_to_the_first_post_only(
+    mg: MediaGuru, world: dict, tmp_path: Path
+) -> None:
+    img = tmp_path / "a.png"
+    img.write_bytes(b"png")
+    seen: list[int] = []
+    real = mg.build_post
+
+    def spy(text: str, media: Any = None, **kw: Any) -> Any:
+        post = real(text, media, **kw)
+        seen.append(len(post.media))
+        return post
+
+    mg.build_post = spy  # type: ignore[method-assign]
+    reports = await mg.apost_thread(["one", "two"], media=[img], alt="an image")
+    assert [r.ok for r in reports] == [True, True]
+    assert seen == [1]  # built once, for the first tweet; the others are plain
 
 
 async def test_post_thread_rejects_empty(mg: MediaGuru, world: dict) -> None:

@@ -46,6 +46,7 @@ from mediaguru.diagnose import Finding, diagnose as run_diagnose, has_errors, ll
 from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
 from mediaguru.models import PostResult, Report, Visibility
+from mediaguru.pipelines.publishing import PostImage, try_make_image
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -429,6 +430,19 @@ def _pipeline_args(cmd: str, tokens: list[str]) -> tuple[bool, str | None] | Non
     return bool(dry), (rest[0] if rest else None)
 
 
+async def _auto_image(settings: Settings, drafts: list[Draft], *, dry_run: bool) -> PostImage | None:
+    """The image of a pipeline's posts when ``[llm] image`` is on (never on a dry run); None when it cannot be made."""
+    if dry_run or not settings.create_image:
+        return None
+    with out.status("[cyan]making the image...[/cyan]", spinner="dots"):
+        got = await try_make_image(settings, drafts)
+    if got:
+        err.print(f"image: {got.path}", soft_wrap=True, highlight=False)
+    else:
+        err.print("[yellow]no image: the posts go out without it[/yellow]")
+    return got
+
+
 def _confirmer(*, yes: bool) -> Callable[[Any], bool]:
     """The "Publish N posts?" question of the pipelines (a run object with ``drafts``); ``yes`` always agrees."""
 
@@ -466,7 +480,8 @@ def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bo
         with out.status("[cyan]writing the posts...[/cyan]", spinner="dots"):
             prepared = CommonTopicRun(topic, await service.draft(topic, thread=thread, trend=found), trend=found)
         _show_drafts(prepared.drafts)
-        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes))
+        image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
+        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes), image=image)
 
     run = asyncio.run(go())
     ok = True
@@ -514,7 +529,8 @@ def _arxiv_command(mg: MediaGuru, *, dry_run: bool, yes: bool, link: str | None 
             Panel(Text(prepared.summary), title=f"summary ({len(prepared.summary)} characters)", title_align="left")
         )
         _show_drafts(prepared.drafts)
-        return await service.publish(prepared, dry_run=dry_run, confirm=confirm)
+        image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
+        return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
     ok = True
@@ -561,7 +577,8 @@ def _resume_command(mg: MediaGuru, *, link: str, dry_run: bool, yes: bool, threa
             Panel(Text(prepared.summary), title=f"summary ({len(prepared.summary)} characters)", title_align="left")
         )
         _show_drafts(prepared.drafts)
-        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes))
+        image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
+        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes), image=image)
 
     run = asyncio.run(go())
     ok = True

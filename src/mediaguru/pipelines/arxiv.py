@@ -38,7 +38,7 @@ from mediaguru.client import MediaGuru
 from mediaguru.drafting import ChatLike, Draft, DraftSession, _say, default_chat
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.models import PostResult
-from mediaguru.pipelines.publishing import ensure_link, publish_drafts
+from mediaguru.pipelines.publishing import PostImage, ensure_link, publish_drafts, try_make_image
 from mediaguru.pipelines.web import DRIVE_DOWNLOAD, DRIVE_ID, fetch, pdf_text, refuse_private
 
 logger = logging.getLogger(__name__)
@@ -600,7 +600,12 @@ class ArxivResumePost:
     # -- 6. publish -----------------------------------------------------------------------------------------------
 
     async def publish(
-        self, run: ArxivRun, *, dry_run: bool = False, confirm: Callable[[ArxivRun], bool] | None = None
+        self,
+        run: ArxivRun,
+        *,
+        dry_run: bool = False,
+        confirm: Callable[[ArxivRun], bool] | None = None,
+        image: PostImage | None = None,
     ) -> ArxivRun:
         """Publish the drafts and blacklist the paper when at least one platform accepted a post.
 
@@ -608,13 +613,14 @@ class ArxivResumePost:
             run: The prepared run (:meth:`prepare`).
             dry_run: Validate against the platforms and send nothing (the paper is not blacklisted).
             confirm: Asked once before sending; returning False publishes nothing.
+            image: Attached to every post.
 
         Returns:
             The run with ``results`` (and ``published``) filled in.
         """
         if not dry_run and confirm is not None and not confirm(run):
             return run
-        results = await publish_drafts(self.mg, run.drafts, dry_run=dry_run)
+        results = await publish_drafts(self.mg, run.drafts, dry_run=dry_run, image=image)
         accepted = not dry_run and any(r.ok for _, answers in results for r in answers)
         warning = None
         if accepted:
@@ -698,16 +704,25 @@ class ArxivResumePost:
         )
 
     async def arun(
-        self, *, link: str | None = None, dry_run: bool = False, confirm: Callable[[ArxivRun], bool] | None = None
+        self,
+        *,
+        link: str | None = None,
+        dry_run: bool = False,
+        with_image: bool = False,
+        confirm: Callable[[ArxivRun], bool] | None = None,
     ) -> ArxivRun:
         """The whole pipeline: :meth:`prepare` then :meth:`publish`.
 
         Args:
             link: An arXiv link to process instead of searching (see :meth:`prepare`).
             dry_run: Stop short of sending (nothing is blacklisted).
+            with_image: Attach one generated image to every post when ``[llm] image`` is on (a failure to make it
+                does not stop the post; a dry run makes none).
             confirm: Asked once before sending.
 
         Returns:
             The finished run.
         """
-        return await self.publish(await self.prepare(link), dry_run=dry_run, confirm=confirm)
+        run = await self.prepare(link)
+        image = await try_make_image(self.settings, run.drafts) if with_image and not dry_run else None
+        return await self.publish(run, dry_run=dry_run, confirm=confirm, image=image)

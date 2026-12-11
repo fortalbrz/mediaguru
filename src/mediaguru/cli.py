@@ -74,8 +74,9 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
     help=(
-        "Publish to X and LinkedIn: post, thread, schedule (queue of typed posts), serve, chat (LLM drafts and"
-        " pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved on disk."
+        "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts"
+        " and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved by /schedule"
+        " or scheduler."
     ),
 )
 schedule_app = typer.Typer(

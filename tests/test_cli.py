@@ -2203,6 +2203,7 @@ def test_show_due_prints_the_error_and_the_warning_of_the_post(tmp_path: Path) -
 
 def test_root_and_schedule_help_point_to_the_saved_posts() -> None:
     root = " ".join(run("--help").output.split())
+    assert "queue.json" in root
     assert "scheduled_list" in root
     assert "run_scheduler" in root
     group = " ".join(run("schedule", "--help").output.split())

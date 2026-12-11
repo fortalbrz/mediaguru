@@ -284,6 +284,24 @@ async def test_finish_records_the_error_and_the_warning_of_the_round(
     assert "image" in done["warning"]
 
 
+@pytest.mark.parametrize("suffix", ["Z", "+00:00"])
+async def test_a_hand_edited_aware_time_does_not_stop_the_round(
+    tmp_path: Path, publisher: Publisher, suffix: str
+) -> None:
+    store = ScheduledStore(tmp_path)
+    store.add(NOW - timedelta(hours=1), "good", [draft("good")])
+    edited = store.add(NOW + timedelta(days=1), "edited", [draft("edited")])
+    path = tmp_path / "scheduled" / f"{edited.id}.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["when"] = f"2026-12-10T06:00:00{suffix}"  # a day before NOW in any time zone
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    results = await run_due(None, store, now=clock)  # type: ignore[arg-type]
+    assert sorted(r.post.subject for r in results) == ["edited", "good"]
+    assert all(r.ok for r in results)
+    assert sorted(c[0][0].text for c in publisher.calls) == ["edited", "good"]
+    assert store.pending() == []
+
+
 async def test_a_leftover_running_file_is_not_published(tmp_path: Path, publisher: Publisher) -> None:
     store = ScheduledStore(tmp_path)
     post = store.add(NOW, "s", [DRAFT])

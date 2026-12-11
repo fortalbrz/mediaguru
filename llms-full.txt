@@ -132,7 +132,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
                                            review), [llm] options; backups *.bak-<timestamp>; asks before saving
   doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
                                            server host/API key, .env git-ignore, pyllmrouter providers; exit 1 on errors
-`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule (queue of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved on disk." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
+`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
 </cli>
 
 <rest_api>

@@ -511,8 +511,11 @@ On disk, under `<data_dir>/scheduled/`:
 | `done/<id>.json` | finished: the post plus `ok`, one result per platform, `error` and `warning` (null when none) and when it finished |
 | `images/<id>.<ext>` | the saved copy of the image (kept after publishing; delete old copies by hand if you want the space back) |
 
-A claimed post is **never published twice**: a failed or partly failed post is recorded in `done/` and not retried (check `done/` and the
-history, then re-save by hand if it did not go out). If Ctrl+C stops `run_scheduler` in the middle of a publish, that post is recorded in
+A post is removed from the waiting posts **only when its publication is confirmed**. If it reached one platform and failed on the other
+(say LinkedIn worked and X did not), it stays saved with just the failed drafts and `run_scheduler` retries those every 10 minutes until they
+go out; the platform that worked is never posted again. The finished post, with every attempt, ends in `done/`. A thread that stopped half
+way is not sent again (that would repeat its first tweets). A post whose outcome is unknown is **not** retried, because it may already be
+public: a crash in the middle of sending is recorded in `done/` with `ok: false`. If Ctrl+C stops `run_scheduler` in the middle of a publish, that post is recorded in
 `done/` with `ok: false` and the error `interrupted; may or may not have been posted`, and not published again. A `<id>.running` file left
 behind (the process was killed, or `done/` could not be written) is not picked up again either: `scheduled_list` and every
 `run_scheduler` round warn about one older than an hour; check the account, then delete the file, or rename it back to `<id>.json` to

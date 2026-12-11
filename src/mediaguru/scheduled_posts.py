@@ -40,6 +40,7 @@ class SavedPost:
         image: The saved copy of the image, if any.
         alt: Alt text for the image.
         created: When it was saved.
+        sent: Results of the attempts that already published some of its drafts (kept for the ``done/`` record).
     """
 
     id: str
@@ -49,6 +50,7 @@ class SavedPost:
     image: Path | None
     alt: str | None
     created: datetime
+    sent: tuple[dict[str, object], ...] = ()
 
     @property
     def has_image(self) -> bool:
@@ -175,6 +177,7 @@ class ScheduledStore:
             image=self._dir / "images" / image if image else None,
             alt=raw.get("alt"),
             created=_local(datetime.fromisoformat(raw["created"])),
+            sent=tuple(raw.get("sent") or ()),
         )
 
     def _path(self, post: SavedPost, suffix: str, folder: str = "") -> Path:
@@ -250,6 +253,45 @@ class ScheduledStore:
             running.touch()
         return True
 
+    def release(
+        self,
+        post: SavedPost,
+        drafts: Sequence[Draft],
+        results: list[dict[str, object]],
+        error: str | None = None,
+    ) -> None:
+        """Put a claimed post back as pending with only the ``drafts`` still to publish (its time is unchanged).
+
+        The drafts that were published are dropped from the file, so the next round sends only the rest; ``results``
+        are added to the post's ``sent`` history.
+
+        Args:
+            post: The claimed post.
+            drafts: The drafts to retry; at least one.
+            results: One entry per publish attempt of this round.
+            error: Why some drafts were not published (kept as ``last_error``).
+
+        Raises:
+            ValidationError: The post id would leave the folder, or ``drafts`` is empty.
+        """  # ruff: ignore[docstring-extraneous-exception]
+        if not drafts:
+            raise ValidationError("a pending post needs at least one draft")
+        _write_json(
+            self._path(post, ".json"),
+            {
+                "id": post.id,
+                "when": post.when.isoformat(),
+                "subject": post.subject,
+                "drafts": [asdict(d) for d in drafts],
+                "image": post.image.name if post.image else None,
+                "alt": post.alt,
+                "created": post.created.isoformat(),
+                "sent": [*post.sent, *results],
+                "last_error": error,
+            },
+        )
+        self._path(post, ".running").unlink(missing_ok=True)
+
     def finish(  # noqa: PLR0913
         self,
         post: SavedPost,
@@ -282,7 +324,7 @@ class ScheduledStore:
                 "alt": post.alt,
                 "created": post.created.isoformat(),
                 "ok": ok,
-                "results": results,
+                "results": [*post.sent, *results],
                 "error": error,
                 "warning": warning,
                 "finished": datetime.now().isoformat(),  # noqa: DTZ005

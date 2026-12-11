@@ -166,6 +166,25 @@ def _emit(data: object) -> None:
     typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _refresh_settings(ctx: typer.Context, mg: MediaGuru, *fields: str) -> None:
+    """Pick up ``config.toml`` edits made after the chat started, for the ``fields`` that are still empty.
+
+    The chat reads the configuration once, so a ``common_topics`` or ``scheduler`` added while it runs was invisible
+    until a restart ("no topics to post about" although the file has them). A field that already has a value keeps it
+    (the chat is consistent with what it showed in its banner); an unreadable file leaves the settings as they are.
+    """
+    empty = [f for f in fields if not getattr(mg.settings, f)]
+    if not empty:
+        return
+    try:
+        fresh = Settings.load(ctx.obj["config"])
+    except MediaGuruError:
+        return
+    found = {f: getattr(fresh, f) for f in empty if getattr(fresh, f)}
+    if found:
+        mg.settings = dataclasses.replace(mg.settings, **found)
+
+
 def _names(mg: MediaGuru, to: list[str] | None) -> tuple[str, ...]:
     """Resolve and validate the target platforms."""
     names = tuple(to or mg.settings.platforms)
@@ -1021,6 +1040,7 @@ def chat(  # ruff: ignore[too-many-branches]
                 except MediaGuruError as exc:
                     _error(exc)
             elif cmd == "/github":
+                _refresh_settings(ctx, mg, "common_topics")
                 if (gh := _github_args(line.partition(" ")[2])) is None:
                     err.print("[red]usage: /github \\[dry] URI  |  /github \\[dry] trend \\[SUBJECT;SUBJECT...][/red]")
                 else:
@@ -1032,6 +1052,7 @@ def chat(  # ruff: ignore[too-many-branches]
                     except MediaGuruError as exc:
                         _error(exc)
             elif cmd == "/scheduler":
+                _refresh_settings(ctx, mg, "scheduler", "common_topics")
                 if (sched := _scheduler_args(tokens)) is None:
                     err.print("[red]usage: /scheduler \\[dry] DAYS[/red]")
                 else:
@@ -1043,6 +1064,7 @@ def chat(  # ruff: ignore[too-many-branches]
                     except MediaGuruError as exc:
                         _error(exc)
             elif cmd == "/common_topic":
+                _refresh_settings(ctx, mg, "common_topics")
                 try:
                     dry, trend_arg = parsed or (False, None)
                     all_ok = (
@@ -1837,6 +1859,9 @@ def _show_due(results: list[Any]) -> None:
         platforms = ", ".join(dict.fromkeys(d.platform for d in r.post.drafts))
         line = Text("OK" if r.ok else "FAILED", style="green" if r.ok else "red")
         line.append(f"  {r.post.subject}  ({platforms})", style="default")
+        if getattr(r, "remaining", ()):
+            retry = ", ".join(dict.fromkeys(d.platform for d in r.remaining))
+            line.append(f"  will retry {retry} in 10 minutes", style="yellow")
         if r.error:
             line.append(f"  {r.error}", style="red")
         if r.warning:

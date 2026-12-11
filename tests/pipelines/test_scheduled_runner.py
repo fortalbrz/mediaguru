@@ -93,18 +93,69 @@ async def test_missing_image_posts_without_it_and_warns(tmp_path: Path, publishe
     assert "image" in result.warning
 
 
-async def test_partial_failure_is_finished_not_retried(tmp_path: Path, publisher: Publisher) -> None:
+async def test_a_failed_post_stays_pending_and_is_retried(tmp_path: Path, publisher: Publisher) -> None:
     store = ScheduledStore(tmp_path)
     post = store.add(NOW, "s", [DRAFT])
     publisher.fail_platform = True
     [result] = await run_due(None, store, now=clock)  # type: ignore[arg-type]
     assert not result.ok
-    assert result.error is None
+    assert result.remaining == (DRAFT,)
+    assert not (tmp_path / "scheduled" / "done" / f"{post.id}.json").exists()
+    [pending] = store.pending()
+    assert pending.id == post.id
+    assert pending.when == NOW
+    publisher.fail_platform = False
+    [again] = await run_due(None, store, now=clock)  # type: ignore[arg-type]
+    assert again.ok
+    assert len(publisher.calls) == 2
+    assert store.pending() == []
     done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
-    assert done["ok"] is False
-    assert done["results"][0]["error"] == "boom"
-    assert await run_due(None, store, now=clock) == []  # type: ignore[arg-type]
-    assert len(publisher.calls) == 1
+    assert done["ok"] is True
+    assert [r["ok"] for r in done["results"]] == [False, True]  # the failed attempt is kept in the history
+
+
+async def test_only_the_platform_that_failed_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    on_x, on_linkedin = Draft("x", "en", "short", 5, 280, ()), Draft("linkedin", "en", "long", 4, 3000, ())
+    store = ScheduledStore(tmp_path)
+    post = store.add(NOW, "s", [on_x, on_linkedin])
+    sent: list[list[str]] = []
+    linkedin_up = False
+
+    async def fake(mg: object, drafts: Any, *, dry_run: bool = False, image: object = None) -> Any:
+        await asyncio.sleep(0)
+        sent.append([d.platform for d in drafts])
+        return [(d, [PostResult(d.platform, ok=d.platform == "x" or linkedin_up, error="down")]) for d in drafts]
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", fake)
+    [first] = await run_due(None, store, now=clock)  # type: ignore[arg-type]
+    assert first.remaining == (on_linkedin,)
+    [pending] = store.pending()
+    assert pending.drafts == (on_linkedin,)  # X is confirmed, so it is gone from the saved post
+    linkedin_up = True
+    [second] = await run_due(None, store, now=clock)  # type: ignore[arg-type]
+    assert second.ok
+    assert sent == [["x", "linkedin"], ["linkedin"]]  # X is never posted twice
+    assert store.pending() == []
+    done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert [(r["platform"], r["ok"]) for r in done["results"]] == [("x", True), ("linkedin", False), ("linkedin", True)]
+
+
+async def test_a_thread_that_stopped_half_way_is_not_sent_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    thread = Draft("x", "en", "a\n---\nb", 1, 280, (), ("a", "b"))
+    store = ScheduledStore(tmp_path)
+    store.add(NOW, "s", [thread])
+
+    async def fake(mg: object, drafts: Any, *, dry_run: bool = False, image: object = None) -> Any:
+        await asyncio.sleep(0)
+        return [(thread, [PostResult("x", ok=True), PostResult("x", ok=False, error="1 tweet(s) not sent")])]
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", fake)
+    [result] = await run_due(None, store, now=clock)  # type: ignore[arg-type]
+    assert result.remaining == ()  # a retry would repeat the first tweet
+    assert not result.ok
+    assert store.pending() == []
 
 
 async def test_one_crash_does_not_stop_the_others(tmp_path: Path, publisher: Publisher) -> None:
@@ -137,6 +188,8 @@ async def test_a_mediaguru_error_is_reported_without_a_traceback(
     store.add(NOW, "s", [DRAFT])
     [result] = await run_due(None, store, now=clock)  # type: ignore[arg-type]
     assert result.error == "no token"
+    assert result.remaining == (DRAFT,)  # nothing was sent, so the post stays and is retried
+    assert [p.subject for p in store.pending()] == ["s"]
 
 
 async def test_two_runners_publish_once(tmp_path: Path, publisher: Publisher, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -265,13 +318,11 @@ async def test_an_interrupt_whose_finish_fails_still_propagates(
 async def test_finish_records_the_error_and_the_warning_of_the_round(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from mediaguru.errors import AuthError  # noqa: PLC0415
-
-    async def refuse(*_a: object, **_k: object) -> list[Any]:
+    async def crash(*_a: object, **_k: object) -> list[Any]:
         await asyncio.sleep(0)
-        raise AuthError("no token")
+        raise RuntimeError("bug")
 
-    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", refuse)
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", crash)
     img = tmp_path / "pic.png"
     img.write_bytes(b"png")
     store = ScheduledStore(tmp_path)
@@ -280,8 +331,19 @@ async def test_finish_records_the_error_and_the_warning_of_the_round(
     post.image.unlink()
     await run_due(None, store, now=clock)  # type: ignore[arg-type]
     done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
-    assert done["error"] == "no token"
+    assert done["error"].startswith("RuntimeError: bug")  # outcome unknown: recorded, not retried
     assert "image" in done["warning"]
+
+
+async def test_a_retry_keeps_the_last_error_and_history_in_the_saved_file(tmp_path: Path, publisher: Publisher) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(NOW, "s", [DRAFT])
+    publisher.fail_platform = True
+    await run_due(None, store, now=clock)  # type: ignore[arg-type]
+    raw = json.loads((tmp_path / "scheduled" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert raw["last_error"] == "x: boom"
+    assert [r["ok"] for r in raw["sent"]] == [False]
+    assert not (tmp_path / "scheduled" / f"{post.id}.running").exists()
 
 
 @pytest.mark.parametrize("suffix", ["Z", "+00:00"])

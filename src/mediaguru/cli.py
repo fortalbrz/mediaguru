@@ -43,9 +43,10 @@ from mediaguru.config import (
     read_dotenv,
 )
 from mediaguru.diagnose import Finding, diagnose as run_diagnose, has_errors, llm_info, probe_llm
-from mediaguru.drafting import Draft, DraftSession
+from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
 from mediaguru.models import PostResult, Report, Visibility
+from mediaguru.pipelines.publishing import PostImage, try_make_image
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -205,7 +206,7 @@ def _exit_for(ok: bool) -> None:
 # ---------------------------------------------------------------------- chat
 
 CHAT_WORDS = frozenset(
-    {"post", "dry", "arxiv", "resume", "common_topic", "scheduler", "thread", "image", "help", "quit", "exit"}
+    {"post", "dry", "write", "arxiv", "resume", "common_topic", "scheduler", "thread", "image", "help", "quit", "exit"}
 )
 
 
@@ -218,6 +219,10 @@ def _normalize_command(line: str) -> str:
 
 
 CHAT_COMMANDS = (
+    (
+        "/write SUBJECT",
+        "write the posts (LinkedIn + X, per language) about SUBJECT; again to revise them (/write make it shorter)",
+    ),
     (
         "/post [x|linkedin] [lang ...]",
         "publish the drafts (all, or only those matching the filters) after confirmation",
@@ -232,7 +237,10 @@ CHAT_COMMANDS = (
         "/scheduler [dry] DAYS",
         "post what the scheduler setting lists at its hours for DAYS days (today included); waits, unattended",
     ),
-    ("/common_topic [dry]", "post about one of the configured common_topics, picked at random (confirmation first)"),
+    (
+        "/common_topic [dry] [trend]",
+        "post about a random common_topic, or with trend about what is trending on it (web search); asks first",
+    ),
     ("/thread [on|off]", "draft the X post as a thread (x_thread_prompt) instead of a single post (x_prompt)"),
     ("/image PATH | gen [prompt] | off", "attach a file or a generated image (pyllmrouter) to every post"),
     ("/help", "show this help"),
@@ -255,8 +263,19 @@ def _chat_banner(settings: Settings) -> Panel:
     """Welcome panel: what the chat does and the active settings."""
     langs = ", ".join(settings.languages) or "single language"
     image = "on" if settings.create_image else "off"
+    llm = llm_info(settings)
+    if llm.get("pyllmrouter") is None:
+        versions = f"mediaguru {__version__} | pyllmrouter: not installed"
+        models = ""
+    else:
+        versions = f"mediaguru {__version__} | pyllmrouter {llm['pyllmrouter']}"
+        models = (
+            f"LLM: {llm.get('provider')} / {llm.get('model')} | "
+            f"image: {llm.get('image_provider')} / {llm.get('image_model')}"
+        )
     body = Group(
-        Text('Describe a post ("create a post about market risk management") and keep talking to refine it.'),
+        Text(versions + (f"\n{models}" if models else ""), style="dim"),
+        Text('Just chat, or type /write SUBJECT (for example "/write market risk management") to draft posts.'),
         Text(
             f"languages: {langs} | X limit: {settings.x_limit} | LinkedIn limit: {LINKEDIN_LIMIT} | image: {image}",
             style="dim",
@@ -394,16 +413,34 @@ def _publish_drafts(  # noqa: PLR0913
 
 
 def _pipeline_args(cmd: str, tokens: list[str]) -> tuple[bool, str | None] | None:
-    """Arguments of ``/arxiv [dry] [LINK]``, ``/resume [dry] URI`` and ``/common_topic [dry]``: ``(dry_run, link)``.
+    """Arguments of ``/arxiv [dry] [LINK]``, ``/resume [dry] URI`` and ``/common_topic [dry] [trend]``.
 
     Returns:
-        None when the arguments are invalid (``/resume`` needs its URI, ``/common_topic`` takes none).
+        ``(dry_run, link)``; for ``/common_topic`` the second item is ``"trend"`` or None. None when the arguments
+        are invalid (``/resume`` needs its URI, ``/common_topic`` takes only ``trend``).
     """
     dry = [t for t in tokens if t.lower() == "dry"]
     rest = [t for t in tokens if t.lower() != "dry"]
-    if len(dry) > 1 or len(rest) > (0 if cmd == "/common_topic" else 1) or (cmd == "/resume" and not rest):
+    if cmd == "/common_topic":
+        if len(dry) > 1 or len(rest) > 1 or (rest and rest[0].lower() != "trend"):
+            return None
+        return bool(dry), ("trend" if rest else None)
+    if len(dry) > 1 or len(rest) > 1 or (cmd == "/resume" and not rest):
         return None
     return bool(dry), (rest[0] if rest else None)
+
+
+async def _auto_image(settings: Settings, drafts: list[Draft], *, dry_run: bool) -> PostImage | None:
+    """The image of a pipeline's posts when ``[llm] image`` is on (never on a dry run); None when it cannot be made."""
+    if dry_run or not settings.create_image:
+        return None
+    with out.status("[cyan]making the image...[/cyan]", spinner="dots"):
+        got = await try_make_image(settings, drafts)
+    if got:
+        err.print(f"image: {got.path}", soft_wrap=True, highlight=False)
+    else:
+        err.print("[yellow]no image: the posts go out without it[/yellow]")
+    return got
 
 
 def _confirmer(*, yes: bool) -> Callable[[Any], bool]:
@@ -422,7 +459,7 @@ def _confirmer(*, yes: bool) -> Callable[[Any], bool]:
     return confirm
 
 
-def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bool) -> bool:
+def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bool, trend: bool = False) -> bool:
     """``/common_topic``: run the ``CommonTopicPost`` pipeline; True when nothing failed.
 
     Raises:
@@ -435,10 +472,16 @@ def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bo
     async def go() -> CommonTopicRun:
         topic = service.pick()
         out.print(Panel(Text(topic, style="bold"), title="common topic", title_align="left", border_style="magenta"))
+        found = None
+        if trend:
+            with out.status("[cyan]searching the web for what is trending...[/cyan]", spinner="dots"):
+                found = await service.trending(topic)
+            out.print(Panel(Text(found), title="trending", title_align="left", border_style="yellow"))
         with out.status("[cyan]writing the posts...[/cyan]", spinner="dots"):
-            prepared = CommonTopicRun(topic, await service.draft(topic, thread=thread))
+            prepared = CommonTopicRun(topic, await service.draft(topic, thread=thread, trend=found), trend=found)
         _show_drafts(prepared.drafts)
-        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes))
+        image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
+        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes), image=image)
 
     run = asyncio.run(go())
     ok = True
@@ -486,7 +529,8 @@ def _arxiv_command(mg: MediaGuru, *, dry_run: bool, yes: bool, link: str | None 
             Panel(Text(prepared.summary), title=f"summary ({len(prepared.summary)} characters)", title_align="left")
         )
         _show_drafts(prepared.drafts)
-        return await service.publish(prepared, dry_run=dry_run, confirm=confirm)
+        image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
+        return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
     ok = True
@@ -533,7 +577,8 @@ def _resume_command(mg: MediaGuru, *, link: str, dry_run: bool, yes: bool, threa
             Panel(Text(prepared.summary), title=f"summary ({len(prepared.summary)} characters)", title_align="left")
         )
         _show_drafts(prepared.drafts)
-        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes))
+        image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
+        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes), image=image)
 
     run = asyncio.run(go())
     ok = True
@@ -637,9 +682,10 @@ def chat(  # ruff: ignore[too-many-branches]
         bool, typer.Option("--yes", "-y", help="Do not ask before publishing (/post, the pipelines and /scheduler).")
     ] = False,
 ) -> None:
-    """Chat with an LLM that drafts posts (LinkedIn + X, per configured language) and publishes them on request."""
+    """Chat with an LLM; /write drafts posts (LinkedIn + X, per configured language), /post publishes them."""
     mg = _mg(ctx)
     session = DraftSession(mg.settings)
+    talk = TalkSession(mg.settings)
     drafts: list[Draft] = []
     image, last, thread_mode = _ChatImage(), "", False
     all_ok = True
@@ -656,10 +702,20 @@ def chat(  # ruff: ignore[too-many-branches]
                 break
             if cmd == "/help":
                 out.print(_chat_help())
+            elif cmd == "/write":
+                subject = line.partition(" ")[2].strip()
+                if not subject:
+                    err.print("[red]usage: /write SUBJECT[/red]")
+                else:
+                    try:
+                        drafts = _write_command(mg, session, image, subject, thread=thread_mode)
+                        last = subject
+                    except MediaGuruError as exc:
+                        _error(exc)
             elif cmd in {"/post", "/dry"}:
                 all_ok = _publish_drafts(mg, drafts, tokens, dry_run=cmd == "/dry", yes=yes, image=image) and all_ok
             elif cmd in {"/arxiv", "/resume", "/common_topic"} and (parsed := _pipeline_args(cmd, tokens)) is None:
-                usage = {"/arxiv": " \\[dry] \\[LINK]", "/resume": " \\[dry] URI"}.get(cmd, " \\[dry]")
+                usage = {"/arxiv": " \\[dry] \\[LINK]", "/resume": " \\[dry] URI"}.get(cmd, " \\[dry] \\[trend]")
                 err.print(f"[red]usage: {escape(cmd)}{usage}[/red]")
             elif cmd == "/arxiv":
                 try:
@@ -686,8 +742,11 @@ def chat(  # ruff: ignore[too-many-branches]
                         _error(exc)
             elif cmd == "/common_topic":
                 try:
-                    dry, _ = parsed or (False, None)
-                    all_ok = _common_topic_command(mg, dry_run=dry, yes=yes, thread=thread_mode) and all_ok
+                    dry, trend_arg = parsed or (False, None)
+                    all_ok = (
+                        _common_topic_command(mg, dry_run=dry, yes=yes, thread=thread_mode, trend=trend_arg is not None)
+                        and all_ok
+                    )
                 except MediaGuruError as exc:
                     _error(exc)
             elif cmd == "/thread":
@@ -702,20 +761,35 @@ def chat(  # ruff: ignore[too-many-branches]
             else:
                 err.print(f"[red]unknown command {escape(cmd)}[/red] (try /help)")
             continue
+        if not line:
+            continue
         try:
-            with out.status("[cyan]drafting...[/cyan]", spinner="dots"):
-                drafts = asyncio.run(session.adraft(line, thread=thread_mode))
+            with out.status("[cyan]thinking...[/cyan]", spinner="dots"):
+                reply = asyncio.run(talk.atalk(line))
         except MediaGuruError as exc:
             _error(exc)
             continue
-        last = line
-        _show_drafts(drafts)
-        if mg.settings.create_image and session.image_prompt:
-            try:
-                image.path, image.alt = _make_image(mg.settings, session.image_prompt)
-            except MediaGuruError as exc:
-                err.print(f"[yellow]no image: {exc}[/yellow]")
+        out.print(Text(reply))
     _exit_for(all_ok)
+
+
+def _write_command(
+    mg: MediaGuru, session: DraftSession, image: _ChatImage, subject: str, *, thread: bool
+) -> list[Draft]:
+    """``/write SUBJECT``: draft (or revise) the posts, show them and make the image when ``create_image`` is on.
+
+    Raises:
+        MediaGuruError: Nothing could be drafted; the previous drafts stay.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    with out.status("[cyan]drafting...[/cyan]", spinner="dots"):
+        drafts = asyncio.run(session.adraft(subject, thread=thread))
+    _show_drafts(drafts)
+    if mg.settings.create_image and session.image_prompt:
+        try:
+            image.path, image.alt = _make_image(mg.settings, session.image_prompt)
+        except MediaGuruError as exc:
+            err.print(f"[yellow]no image: {exc}[/yellow]")
+    return drafts
 
 
 def _read_schedule(path: Path) -> tuple[ScheduleEntry, ...]:
@@ -946,7 +1020,7 @@ def init(
     ),
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Ask and show the review, write nothing.")] = False,
 ) -> None:
-    """Guided setup: platforms, credentials (.env) and LLM drafting options (mediaguru.toml). Asks before saving."""
+    """Guided setup: platforms, credentials (.env) and LLM drafting options (config.toml). Asks before saving."""
     out.print(
         Panel(
             "Answer a few questions; nothing is written until you confirm at the end.\n"
@@ -966,7 +1040,7 @@ def _run_init(ctx: typer.Context, env_file: Path, *, dry_run: bool) -> None:  # 
     """The wizard of :func:`init`."""
     stored = read_dotenv(env_file)
     env = {**stored, **os.environ}
-    target = ctx.obj["config"] or find_config(None, env) or Path("mediaguru.toml")
+    target = ctx.obj["config"] or find_config(None, env) or Path("config.toml")
     base, note = wizard.read_document(target)
     if note:
         err.print(f"[yellow]{escape(note)}[/]")
@@ -1201,20 +1275,52 @@ def status(ctx: typer.Context) -> None:
     if _json(ctx):
         _emit({**info, "mediaguru": __version__, "llm": llm})
         return
-    table = Table("platform", "credentials", "authorized", "account", "error")
+    table = Table(
+        box=box.ROUNDED,
+        border_style="cyan",
+        header_style="bold magenta",
+        title="[bold cyan]Platforms[/bold cyan]",
+        title_justify="left",
+    )
+    for column in ("platform", "credentials", "authorized", "account", "error"):
+        table.add_column(column)
     for name, d in info.items():
         account = d.get("account")
         who = str(account.get("name") or account.get("id")) if isinstance(account, dict) else "-"
-        table.add_row(name, _yn(d.get("credentials")), _yn(d.get("authorized")), who, Text(str(d.get("error") or "-")))
+        error = str(d.get("error") or "")
+        table.add_row(
+            Text(name, style=f"bold {PLATFORM_STYLE.get(name, 'white')}"),
+            _badge(d.get("credentials")),
+            _badge(d.get("authorized")),
+            Text(who, style="bold green" if who != "-" else "dim"),
+            Text(error or "-", style="red" if error else "dim"),
+        )
     out.print(table)
-    about = Table("", "", show_header=False, title="Versions and LLM", title_justify="left")
-    about.add_row("mediaguru", __version__)
+    about = Table(
+        box=box.ROUNDED,
+        border_style="cyan",
+        show_header=False,
+        title="[bold cyan]Versions and LLM[/bold cyan]",
+        title_justify="left",
+    )
+    about.add_column(style="bold yellow")
+    about.add_column()
+    about.add_row("mediaguru", Text(__version__, style="bold green"))
     if llm.get("pyllmrouter") is None:
-        about.add_row("pyllmrouter", 'not installed (pip install "mediaguru[llm]")')
+        about.add_row("pyllmrouter", Text('not installed (pip install "mediaguru[llm]")', style="red"))
     else:
         for key in ("pyllmrouter", "provider", "model", "image_provider", "image_model"):
-            about.add_row(key.replace("_", " "), Text(str(llm.get(key))))
+            value = str(llm.get(key))
+            style = (
+                "red" if value.startswith("(unavailable") else "bold green" if key == "pyllmrouter" else "bright_white"
+            )
+            about.add_row(key.replace("_", " "), Text(value, style=style))
     out.print(about)
+
+
+def _badge(value: object) -> Text:
+    """A green tick or a red cross with yes/no."""
+    return Text("✔ yes", style="bold green") if value else Text("✘ no", style="bold red")
 
 
 def _yn(value: object) -> str:
@@ -1388,9 +1494,16 @@ def serve(
 @config_app.command("show")
 @_guard
 def config_show(ctx: typer.Context) -> None:
-    """Show the effective settings (no secrets) and which environment variables are set."""
+    """Show the effective settings (no secrets), versions, the LLM and image provider/model, and the set env vars."""
     s = _settings(ctx)
+    llm = llm_info(s)
     data = {
+        "mediaguru": __version__,
+        "pyllmrouter": llm.get("pyllmrouter") or 'not installed (pip install "mediaguru[llm]")',
+        "llm_provider": llm.get("provider"),
+        "llm_model": llm.get("model"),
+        "image_provider": llm.get("image_provider"),
+        "image_model": llm.get("image_model"),
         "host": s.host,
         "port": s.port,
         "public_url": s.public_url,
@@ -1423,9 +1536,9 @@ def config_show(ctx: typer.Context) -> None:
 @config_app.command("init")
 @_guard
 def config_init(
-    path: Annotated[Path, typer.Option("--path", help="Where to write the file.")] = Path("mediaguru.toml"),
+    path: Annotated[Path, typer.Option("--path", help="Where to write the file.")] = Path("config.toml"),
 ) -> None:
-    """Write a starter ``mediaguru.toml`` (never overwrites)."""
+    """Write a starter ``config.toml`` (never overwrites)."""
     if path.exists():
         raise ConfigError(f"{path} already exists; refusing to overwrite")
     try:

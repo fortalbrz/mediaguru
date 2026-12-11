@@ -80,7 +80,7 @@ def test_init_writes_config_and_env_and_masks_secrets() -> None:
     assert res.exit_code == 0, res.output
     assert "my-very-secret-value-1234" not in res.output  # never echoed
     assert "********" in res.output
-    cfg = tomllib.loads(Path("mediaguru.toml").read_text(encoding="utf-8"))
+    cfg = tomllib.loads(Path("config.toml").read_text(encoding="utf-8"))
     assert cfg["platforms"] == ["x"]
     env = read_dotenv(Path(".env"))
     assert env["X_CLIENT_ID"] == "my-client-id"
@@ -92,7 +92,7 @@ def test_init_dry_run_writes_nothing() -> None:
     res = invoke("init", "--dry-run", input="x\nid\nsecret\nn\n")
     assert res.exit_code == 0
     assert "Dry run" in res.output
-    assert not Path("mediaguru.toml").exists()
+    assert not Path("config.toml").exists()
     assert not Path(".env").exists()
 
 
@@ -138,7 +138,7 @@ def test_init_merges_a_changed_secret_keeping_comments_and_other_variables() -> 
 
 
 def test_init_llm_section_and_backup_of_the_previous_config() -> None:
-    Path("mediaguru.toml").write_text('platforms = ["x", "linkedin"]\n[http]\ntimeout = 5\n', encoding="utf-8")
+    Path("config.toml").write_text('platforms = ["x", "linkedin"]\n[http]\ntimeout = 5\n', encoding="utf-8")
     answers = [
         "x,linkedin",  # platforms
         "xid",
@@ -159,7 +159,7 @@ def test_init_llm_section_and_backup_of_the_previous_config() -> None:
     ]
     res = invoke("init", input="\n".join(answers) + "\n")
     assert res.exit_code == 0, res.output
-    cfg = tomllib.loads(Path("mediaguru.toml").read_text(encoding="utf-8"))
+    cfg = tomllib.loads(Path("config.toml").read_text(encoding="utf-8"))
     assert cfg["http"] == {"timeout": 5}  # unrelated settings survive
     assert cfg["llm"] == {
         "languages": ["pt-BR", "en-US"],
@@ -169,7 +169,7 @@ def test_init_llm_section_and_backup_of_the_previous_config() -> None:
         "model": "qwen3:8b",
         "image_provider": "gemini",
     }
-    assert list(Path().glob("mediaguru.toml.bak-*"))
+    assert list(Path().glob("config.toml.bak-*"))
     assert "invalid language" in res.output
 
 

@@ -24,7 +24,7 @@ From a clone: `uv sync --all-extras`. Packages are managed with uv only (never b
 from mediaguru import MediaGuru, Post, Media, PostResult, Report, Settings, Visibility
 from mediaguru import MediaGuruError, ConfigError, AuthError, ValidationError, PlatformError, __version__
 
-mg = MediaGuru()                      # Settings.load(): mediaguru.toml + environment; MediaGuru(settings, store=..., http=...)
+mg = MediaGuru()                      # Settings.load(): config.toml + environment; MediaGuru(settings, store=..., http=...)
 report = mg.post("Hello", media="chart.png", alt="Q3 chart", to=["x", "linkedin"], visibility="PUBLIC", dry_run=False)
 report = await mg.apost(Post(text="Hi"), dry_run=True)       # async, platforms published concurrently
 mg.thread(text) / await mg.athread(text)                      # split a long text into an X thread (exact weighted counting)
@@ -95,9 +95,10 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
             [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT]   (media and generate-image are exclusive)
   thread TEXT                              split a long text into an X thread
   preview TEXT                             formatted text, weighted length and problems per platform, no network
-  chat [--yes|-y]                          LLM chat that drafts posts and publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler):
+  chat [--yes|-y]                          LLM chat: free text is plain conversation (NEVER drafts or starts a pipeline); /write SUBJECT drafts posts; publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler):
+        /write SUBJECT                     draft (or revise) the posts about SUBJECT (DraftSession)
         /post [x|linkedin] [lang ...]  publish (confirmation unless --yes)   /dry  validate only
-        /common_topic [dry]                post about a random [llm] common_topics topic (CommonTopicPost, below)
+        /common_topic [dry] [trend]        post about a random [llm] common_topics topic (CommonTopicPost, below)
         /arxiv [dry] [LINK]                run the ArxivResumePost pipeline (below); `dry` validates only; LINK = an arXiv pdf/abs link to process
         /resume [dry] URI                  run the LinkResumePost pipeline (below); URI is required (http(s) page, PDF, Drive file or X post)
         /scheduler [dry] DAYS              run the SchedulerPost pipeline (<scheduler_pipeline>): post what the `scheduler` setting lists for the next DAYS days; waits, UNATTENDED
@@ -114,7 +115,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
   schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]     (the queue of one-off future posts)
   schedule list [--status S] | schedule cancel ID | schedule run [--once] [--interval 30]
   serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
-  config show | config init [--path mediaguru.toml]      (init never overwrites)
+  config show (also: mediaguru/pyllmrouter versions, LLM and image provider/model) | config init [--path config.toml]         (init never overwrites)
   init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the
                                            review), [llm] options; backups *.bak-<timestamp>; asks before saving
   doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
@@ -144,7 +145,7 @@ Tools (never raise for expected problems: they return {"ok": false, "error": ...
 </mcp_server>
 
 <configuration>
-Lookup: --config, $MEDIAGURU_CONFIG, ./mediaguru.toml, <MEDIAGURU_HOME>/config.toml (default ~/.mediaguru). Missing file = defaults.
+Lookup: --config, $MEDIAGURU_CONFIG, ./config.toml, <MEDIAGURU_HOME>/config.toml (default ~/.mediaguru). Missing file = defaults.
 data_dir, platforms = ["x","linkedin"]
 scheduler   JSON string, top level (before any [section]) or inside [llm], not both: [{"hour": "07:00", "post": "/common_topic"}, ...] (see <scheduler_pipeline>)
 data_dir holds: tokens.json, queue.json (schedule queue), history.jsonl, images/ (generated pictures; unless [server] media_dir is set), arxiv/ (<id>.pdf,
@@ -164,8 +165,8 @@ data_dir holds: tokens.json, queue.json (schedule queue), history.jsonl, images/
        x_tier                          "free" (280) | "pro" (4000) | "premium" (25000)
 [arxiv] categories (q-fin.XX subjects, default all nine), topics (preferred topics: trading, derivatives strategies,
         AI), candidates (5-100 recent papers ranked, default 30), summary_chars (500-20000, default 4000)
-A value set in mediaguru.toml is passed as an explicit argument to pyllmrouter and wins over its environment variables.
-Templates: mediaguru.example.toml, .env.example.
+A value set in config.toml is passed as an explicit argument to pyllmrouter and wins over its environment variables.
+Templates: config.example.toml, .env.example.
 </configuration>
 
 <environment>
@@ -214,7 +215,7 @@ Scheduling (the `schedule` queue, scheduler.py): JSON-file queue; a due job is c
 Link placement: Drafting moves every link of a draft to the end of the post, on its own line(s), before the trailing hashtags (place_links); the pipelines
   additionally call ensure_link(draft, url, settings=, drop=) (mediaguru.pipelines.publishing) which guarantees their own link EXACTLY once (on the last tweet of a
   thread), after removing duplicates and the `drop` links (strip_links), then re-measures and re-validates the draft.
-Setup: `mediaguru init` writes mediaguru.toml (comments of the old file are not kept; backup made) and merges .env keeping
+Setup: `mediaguru init` writes config.toml (comments of the old file are not kept; backup made) and merges .env keeping
   comments and other variables. `mediaguru doctor --fix` repairs an unreadable config and adds .env to .gitignore.
 </flows>
 
@@ -273,8 +274,8 @@ Errors: ConfigError (LLM/PDF reader unavailable, download failed), ValidationErr
 </link_resume_pipeline>
 
 <common_topic_pipeline>
-Class mediaguru.pipelines.common_topic.CommonTopicPost(mg, chat_factory=None, rng=None). Started by `/common_topic` in
-`mediaguru chat` and by a "/common_topic" entry of the scheduler (<scheduler_pipeline>; no CLI command of its own, no REST route or MCP tool); the chat's `/thread` mode is honoured. pick() chooses uniformly at
+Class mediaguru.pipelines.common_topic.CommonTopicPost(mg, chat_factory=None, rng=None). Started by `/common_topic [dry] [trend]` in
+`mediaguru chat` (trend: trending() web-searches the most trending subject on the topic first, run.trend; not used by the scheduler) and by a "/common_topic" entry of the scheduler (<scheduler_pipeline>; no CLI command of its own, no REST route or MCP tool); the chat's `/thread` mode is honoured. pick() chooses uniformly at
 random from [llm] common_topics (ConfigError naming the setting when empty) -> draft(topic, thread) one post per platform and
 language through DraftSession (LinkedIn <= 3000, X within the tier) -> publish() after confirmation (`dry` validates only).
 prepare() = pick + draft; arun(dry_run, thread, confirm) = prepare + publish. Nothing is remembered between runs: the same
@@ -290,7 +291,7 @@ Class mediaguru.pipelines.scheduler.SchedulerPost(mg, *, schedule=None, runners=
 Started by `/scheduler [dry] DAYS` in `mediaguru chat` and by the CLI command `mediaguru scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]`
 (no REST route, no MCP tool). It is NOT the `mediaguru schedule add|list|cancel|run` queue (scheduler.py: a JSON file of one-off
 posts typed in advance, drained by `schedule run`): this pipeline writes and publishes its posts by itself, at the hours it is configured for.
-Configuration: the key `scheduler`, at the TOP LEVEL of mediaguru.toml (before the first [section]) or inside [llm] (both = ConfigError).
+Configuration: the key `scheduler`, at the TOP LEVEL of config.toml (before the first [section]) or inside [llm] (both = ConfigError).
 It is a JSON STRING (not a TOML array; use a multi-line """ string or a '...' literal string, with no TOML comments inside):
   scheduler = """
   [{"hour": "07:00", "post": "/common_topic"}, {"hour": "16:00", "post": "/common_topic"}, {"hour": "19:00", "post": "/arxiv"}]

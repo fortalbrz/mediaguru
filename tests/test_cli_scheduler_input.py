@@ -22,7 +22,7 @@ FILE_SCHEDULE = [{"hour": "18:30", "post": "/arxiv"}, {"hour": "06:00", "post": 
 
 @pytest.fixture(autouse=True)
 def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    config = tmp_path / "mediaguru.toml"
+    config = tmp_path / "config.toml"
     config.write_text('scheduler = \'[{"hour": "12:00", "post": "/common_topic"}]\'\n', encoding="utf-8")
     monkeypatch.setenv("MEDIAGURU_HOME", str(tmp_path))
     monkeypatch.setenv("MEDIAGURU_CONFIG", str(config))
@@ -94,7 +94,7 @@ def test_input_file_with_a_bom_is_read(tmp_path: Path, seen: list[dict[str, Any]
         ("   ", "lists no posts"),
         ('{"hour": "07:00"}', "JSON list"),
         ([{"hour": "25:00", "post": "/arxiv"}], "HH:MM"),
-        ([{"hour": "07:00", "post": "/resume https://e.com"}], "must be one of"),
+        ([{"hour": "07:00", "post": "/resume"}], "needs one link"),
         ([{"hour": "07:00"}], "entry 1"),
     ],
 )

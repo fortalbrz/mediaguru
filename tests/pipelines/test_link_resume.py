@@ -1093,9 +1093,9 @@ async def test_arun_dry_run_publishes_through_publish_drafts_with_dry_run(
     calls: list[tuple[Any, list[Draft], bool]] = []
     real = link_resume.publish_drafts
 
-    async def spy(mg: Any, drafts: list[Draft], *, dry_run: bool = False) -> Any:
+    async def spy(mg: Any, drafts: list[Draft], *, dry_run: bool = False, image: Any = None) -> Any:
         calls.append((mg, drafts, dry_run))
-        return await real(mg, drafts, dry_run=dry_run)
+        return await real(mg, drafts, dry_run=dry_run, image=image)
 
     monkeypatch.setattr(link_resume, "publish_drafts", spy)
     svc, mg, _, _ = ready(tmp_path)

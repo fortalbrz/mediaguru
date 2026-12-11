@@ -128,8 +128,8 @@ Every API call sends `Linkedin-Version: 202611` (configurable: LinkedIn sunsets 
 ![CLI config show](docs/img/cli_config_show.png)
 
 General settings live in an optional TOML file, searched in this order: `--config` (root option, see [CLI](#cli)),
-`$MEDIAGURU_CONFIG`, `./mediaguru.toml`, `$MEDIAGURU_HOME/config.toml` (default `~/.mediaguru/config.toml`).
-Generate one with `mediaguru config init`; see [mediaguru.example.toml](mediaguru.example.toml).
+`$MEDIAGURU_CONFIG`, `./config.toml`, `$MEDIAGURU_HOME/config.toml` (default `~/.mediaguru/config.toml`).
+Generate one with `mediaguru config init`; see [config.example.toml](config.example.toml).
 
 ```toml
 platforms = ["x", "linkedin"]          # default targets
@@ -179,7 +179,7 @@ last about 2 hours and refresh automatically; LinkedIn tokens last 60 days — r
 import asyncio
 from mediaguru import MediaGuru, Post, Media
 
-mg = MediaGuru()  # reads mediaguru.toml + environment
+mg = MediaGuru()  # reads config.toml + environment
 
 # blocking
 report = mg.post("Plain text", to=["linkedin"])  # one platform
@@ -218,7 +218,7 @@ running event loop).
 
 ```text
 mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...   # root options go BEFORE the command
-mediaguru init [--env-file F] [--dry-run]   # guided setup: platforms, credentials (.env), LLM options (mediaguru.toml)
+mediaguru init [--env-file F] [--dry-run]   # guided setup: platforms, credentials (.env), LLM options (config.toml)
 mediaguru doctor [--fix] [--env-file F]     # diagnose config, credentials, authorization, servers, LLM; --fix repairs
 mediaguru auth <x|linkedin> [--no-browser]
 mediaguru post TEXT [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
@@ -227,18 +227,18 @@ mediaguru thread TEXT            # split a long text into an X thread
 mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X posts and publishes them on request
 mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # post what the `scheduler` setting (or the JSON FILE, instead of it) lists, at its hours, for DAYS days (1-31)
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
-mediaguru status                 # authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
+mediaguru status                 # colour-coded authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID
 mediaguru history [-n 20]
 mediaguru schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]   # the queue of one-off posts
 mediaguru schedule list | cancel ID | run [--once] [--interval 30]
 mediaguru serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]
-mediaguru config show | init
+mediaguru config show | init      # show also lists the mediaguru / pyllmrouter versions and the LLM and image provider/model
 ```
 
 **`mediaguru init`** asks for the platforms, the OAuth credentials (secrets are typed hidden and stored in `.env`, never
 shown) and the `[llm]` options, shows a review (secrets masked) and writes only after you confirm. Existing files are
-backed up (`*.bak-<timestamp>`) and `.env` keeps its comments and other variables; comments of `mediaguru.toml` are not
+backed up (`*.bak-<timestamp>`) and `.env` keeps its comments and other variables; comments of `config.toml` are not
 kept. **`mediaguru doctor`** checks the config file, data dir, credentials (names only), authorization, redirect URIs,
 the server host/API key, whether `.env` is git-ignored and, with `pyllmrouter` installed, whether the chosen chat and
 image providers are usable. It exits 1 on errors; `--fix` repairs what it can (unreadable config, `.gitignore`).
@@ -262,23 +262,28 @@ have, such as a Claude/Gemini/Codex login, an API key, Ollama or llama.cpp).
 
 ```text
 $ mediaguru chat
-you > create a post about market risk management
+you > hi
+Hello! How can I help?                  # free text is only a conversation: nothing is drafted or published
+you > /write create a post about market risk management
 [one panel per post: platform | language | length/limit]
-you > make the X ones shorter and funnier
+you > /write make the X ones shorter and funnier
 you > /post            # asks "Publish 4 posts (2 LinkedIn, 2 X)? [y/N]"
 ```
 
-The LLM writes a professional LinkedIn post and an informal X post, both with plenty of emoji. Chat commands:
+The chat starts with the mediaguru and pyllmrouter versions and the LLM and image provider/model in use. Free text is
+**only a conversation**: nothing is drafted and no pipeline starts unless you type its command. `/write SUBJECT` writes a
+professional LinkedIn post and an informal X post, both with plenty of emoji; `/write` again revises them. Chat commands:
 
 | Command | What it does |
 |---|---|
+| `/write SUBJECT` | write the posts about SUBJECT (one per platform and language); `/write make it shorter` revises them |
 | `/post [x\|linkedin] [lang ...]` | publish the drafts (all, or only those matching the filters, e.g. `/post x pt-BR`) after a confirmation (`--yes` skips it) |
 | `/dry [x\|linkedin] [lang ...]` | validate against the platforms, send nothing |
 | `/thread [on\|off]` | draft the X post as a thread (`x_thread_prompt`) instead of one post (`x_prompt`); without argument it toggles |
 | `/image PATH \| gen [prompt] \| off` | attach a file or a generated image (see [Images](#images)) |
 | `/arxiv [dry] [LINK]` | [arXiv paper](#arxiv-paper-of-the-day-arxiv): the paper you link, or one it finds |
 | `/resume [dry] URI` | [summarize any link](#link-summary-resume) and post it with the original link |
-| `/common_topic [dry]` | [post about a random topic](#random-topic-post-common_topic) of `common_topics` |
+| `/common_topic [dry] [trend]` | [post about a random topic](#random-topic-post-common_topic) of `common_topics`; with `trend`, about what is trending on it now (web search) |
 | `/scheduler [dry] DAYS` | [post on a daily schedule](#scheduled-posts-scheduler-mediaguru-scheduler) for DAYS days; waits and posts unattended |
 | `/help`, `/quit` (`/exit`) | show this list; leave the chat |
 
@@ -288,7 +293,7 @@ only on `/post`, and the pipelines (`/arxiv`, `/resume`, `/common_topic`) show w
 skips every confirmation: `/post`, the pipelines and `/scheduler`). `/scheduler` is the exception: you confirm the whole plan once and its posts then go out
 unattended. Wherever a post carries a link, the link is placed once, at the end, just before the trailing hashtags (on the last tweet of a thread; a tweet that was only the link or its `2/` number is dropped). A closing `)` that belongs to the link (Wikipedia style) is kept; trailing punctuation, markdown and quotes are removed.
 
-Settings in the `[llm]` section of `mediaguru.toml`:
+Settings in the `[llm]` section of `config.toml`:
 
 | Key | Meaning | Default |
 |---|---|---|
@@ -334,7 +339,7 @@ goes to every post of the batch):
 | Where | Use a file | Generate |
 |---|---|---|
 | `mediaguru post` | `--media PATH` | `--generate-image "a red lighthouse at dawn"` (`-g`; alt text defaults to the prompt; `--dry-run` does not generate) |
-| `mediaguru chat` | `/image PATH` | `/image gen [prompt]` (no prompt: the image prompt the LLM wrote, else one built from your last message); `/image` shows it, `/image off` removes it. With `[llm] image = true` the picture is generated automatically after every draft |
+| `mediaguru chat` | `/image PATH` | `/image gen [prompt]` (no prompt: the image prompt the LLM wrote, else one built from your last message); `/image` shows it, `/image off` removes it. With `[llm] image = true` the picture is generated automatically after every draft, and `/arxiv`, `/resume` and `/common_topic` generate one for their posts and attach it to all of them (none on `dry`; if it cannot be made they post without it) |
 | `POST /publish` | multipart `image` / `video` | form field `generate_image` (prompt) |
 | MCP `publish_post` | `image_path` | `generate_image` (prompt) |
 
@@ -366,12 +371,12 @@ a chat command, there is no `mediaguru arxiv`, but it can be a [scheduler](#sche
 `/arxiv dry` stops before sending and blacklists nothing. Give a link to process a specific paper instead of searching:
 `/arxiv https://arxiv.org/pdf/2401.01234` (also `abs` links, and `/arxiv dry LINK`): steps 1-2 are skipped, the paper is
 summarized and posted as usual, and a notice is shown when it is already in the blacklist. Any http(s) link to a PDF works too, including a Google Drive "view" link shared with anyone with the link
-(`/arxiv https://drive.google.com/file/d/<id>/view`); its title is read from the PDF. `[arxiv]` in `mediaguru.toml`: `categories`, `topics`,
-`candidates` and `summary_chars` (see `mediaguru.example.toml`). The PDF and its summary are kept in `<data_dir>/arxiv/`.
+(`/arxiv https://drive.google.com/file/d/<id>/view`); its title is read from the PDF. `[arxiv]` in `config.toml`: `categories`, `topics`,
+`candidates` and `summary_chars` (see `config.example.toml`). The PDF and its summary are kept in `<data_dir>/arxiv/`.
 
 ### Random topic post (`/common_topic`)
 
-Put your recurring themes in `mediaguru.toml` as one string separated by `;`:
+Put your recurring themes in `config.toml` as one string separated by `;`:
 
 ```toml
 [llm]
@@ -379,7 +384,7 @@ common_topics = "market risk;portfolio construction;trading psychology"
 ```
 
 Inside `mediaguru chat`, `/common_topic` picks one at random, drafts one post per platform and language about it (honouring
-`/thread`), shows them and asks before publishing (`--yes` skips it); `/common_topic dry` only validates. It is a chat
+`/thread`), shows them and asks before publishing (`--yes` skips it); `/common_topic dry` only validates. `/common_topic trend` (combinable: `/common_topic dry trend`) first asks the LLM to web-search the most trending subject on the picked topic (shown before the posts) and writes about that; it needs a provider with web search (the Claude, Gemini and Anthropic backends search natively, the others get DuckDuckGo results). A scheduled entry can use it as `/common_topic trend`. It is a chat
 command only (there is no `mediaguru common-topic`), though `/common_topic` can be a [scheduler](#scheduled-posts-scheduler-mediaguru-scheduler) entry. It does not remember what it posted, so a topic can repeat. `common_topics` may also be a TOML list of strings.
 
 ### Link summary (`/resume`)
@@ -416,15 +421,17 @@ applies as to every draft.
 
 ### Scheduled posts (`/scheduler`, `mediaguru scheduler`)
 
-Put the daily posting plan in `mediaguru.toml` as the `scheduler` key: one **JSON string** (not a TOML array) listing, for
-each entry, the local `hour` (`"HH:MM"`) and the `post` command to run, which is `/common_topic` or `/arxiv`. It goes at the
+Put the daily posting plan in `config.toml` as the `scheduler` key: one **JSON string** (not a TOML array) listing, for
+each entry, the local `hour` (`"HH:MM"`) and the `post` command to run, which is any of these chat commands, with its argument: `/write SUBJECT`, `/arxiv [LINK]`, `/resume LINK`, `/common_topic` or
+`/common_topic trend` (with `[llm] image = true`, each scheduled post gets one generated image attached to all its platform and language versions, the first tweet of an X thread; if the image cannot be made the post goes out without it, and `--dry-run` makes none). It goes at the
 top level, before the first `[section]` (or inside `[llm]`, not both):
 
 ```toml
 scheduler = """
 [
     {"hour": "07:00", "post": "/common_topic"},
-    {"hour": "16:00", "post": "/common_topic"},
+    {"hour": "13:00", "post": "/write market risk management"},
+    {"hour": "16:00", "post": "/common_topic trend"},
     {"hour": "19:00", "post": "/arxiv"}
 ]
 """
@@ -480,8 +487,8 @@ mediaguru serve api            # http://127.0.0.1:8083   (no OpenAPI/Swagger pag
 ![web chat](docs/img/web_ux.png)
 
 `mediaguru serve app [--show]` serves the `mediaguru chat` use case as a web page (waitress). The same
-commands work: free text drafts the posts (one card per platform and language, with the length against the
-limit); `/dry`, `/post`, `/arxiv`, `/resume`, `/common_topic`, `/scheduler DAYS`, `/thread` and `/image`.
+commands work: free text is a plain conversation and `/write SUBJECT` drafts the posts (one card per platform and language, with the length against the
+limit); `/dry`, `/post`, `/arxiv`, `/resume`, `/common_topic [dry] [trend]`, `/scheduler DAYS`, `/thread` and `/image`.
 LLM text is rendered as HTML (markdown, tables) with raw HTML escaped, generated images are shown inline, and
 `--show` opens the browser at the server URL. Real publishing is always two steps: a pipeline prepares the
 posts, then `/post` (or the **Publish** button) sends them. Off loopback `MEDIAGURU_API_KEY` is required; open

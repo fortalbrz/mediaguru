@@ -5,29 +5,97 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Collection, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
 
+from mediaguru import images
 from mediaguru.client import MediaGuru
+from mediaguru.config import Settings
 from mediaguru.drafting import Draft, place_links, trim_url
-from mediaguru.errors import MediaGuruError
+from mediaguru.errors import MediaGuruError, ValidationError
 from mediaguru.models import Post, PostResult
 
 logger = logging.getLogger(__name__)
 
+IMAGE_TEXT_CHARS = 600  # how much of the post the image prompt quotes
 
-async def _send(mg: MediaGuru, d: Draft, *, dry_run: bool) -> list[PostResult]:
-    """Send (or validate) one draft; thread drafts go out as a reply chain on X."""
+
+@dataclass(frozen=True, slots=True)
+class PostImage:
+    """An image attached to every post of a run.
+
+    Attributes:
+        path: The image file.
+        alt: Its alt text.
+    """
+
+    path: Path
+    alt: str
+
+
+async def make_image(settings: Settings, drafts: Sequence[Draft]) -> PostImage:
+    """Generate one image that fits the posts (``[llm] image_provider`` / ``image_model``).
+
+    Args:
+        settings: Settings.
+        drafts: The posts; the first one (the primary language) says what the picture is about.
+
+    Returns:
+        The image, to attach to every draft.
+
+    Raises:
+        ConfigError: No image backend is available or it failed.
+        ValidationError: No drafts to illustrate.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    if not drafts:
+        raise ValidationError("no posts to make an image for")  # noqa: TRY003
+    first = drafts[0]
+    text = " ".join(_ANY_URL.sub("", first.parts[0] if first.thread else first.text).split())[:IMAGE_TEXT_CHARS]
+    prompt = (
+        "An eye-catching illustration for a social media post, a concrete visual that fits it. "
+        f"No text, letters or logos in the image. The post: {text}"
+    )
+    got = await images.agenerate_image(settings, prompt)
+    logger.info("generated image %s (%s/%s)", got.path, got.provider, got.model)
+    return PostImage(got.path, images.alt_for(text))
+
+
+async def try_make_image(settings: Settings, drafts: Sequence[Draft]) -> PostImage | None:
+    """:func:`make_image` when ``[llm] image`` is on; None (the posts go out without an image) when it is off or fails.
+
+    Args:
+        settings: Settings.
+        drafts: The posts.
+
+    Returns:
+        The image, or None. A failure, whatever its cause, is logged as a warning and never raised.
+    """
+    if not settings.create_image:
+        return None
+    try:
+        return await make_image(settings, drafts)
+    except Exception as exc:  # noqa: BLE001  (an image that cannot be made must never stop the post)
+        logger.warning("no image, posting without it: %s", exc)
+        return None
+
+
+async def _send(mg: MediaGuru, d: Draft, *, dry_run: bool, image: PostImage | None = None) -> list[PostResult]:
+    """Send (or validate) one draft; thread drafts go out as a reply chain on X (the image on its first tweet)."""
+    extra: dict[str, Any] = {"media": [image.path], "alt": image.alt} if image else {}
     if d.thread:
-        reports = await mg.apost_thread(d.parts, dry_run=dry_run)
+        reports = await mg.apost_thread(d.parts, dry_run=dry_run, **extra)
         answers = [r for rep in reports for r in rep.results]
         if len(reports) < len(d.parts):  # the chain stops at the first failure, which is already in ``answers``
             answers.append(PostResult("x", ok=False, error=f"{len(d.parts) - len(reports)} tweet(s) not sent"))
         return answers
+    if image:
+        return list((await mg.apost(d.text, [image.path], to=[d.platform], alt=image.alt, dry_run=dry_run)).results)
     return list((await mg.apost(d.text, to=[d.platform], dry_run=dry_run)).results)
 
 
 async def publish_drafts(
-    mg: MediaGuru, drafts: Sequence[Draft], *, dry_run: bool = False
+    mg: MediaGuru, drafts: Sequence[Draft], *, dry_run: bool = False, image: PostImage | None = None
 ) -> list[tuple[Draft, list[PostResult]]]:
     """Publish every draft; a failing draft never stops the others.
 
@@ -38,6 +106,7 @@ async def publish_drafts(
         mg: The client.
         drafts: Posts to send.
         dry_run: Validate against the platforms and send nothing.
+        image: Attached to every draft (every platform and language; the first tweet of a thread).
 
     Returns:
         ``(draft, results)`` per draft. Once sending has started, an error becomes a failed ``PostResult`` for that
@@ -48,11 +117,11 @@ async def publish_drafts(
     """  # ruff: ignore[docstring-extraneous-exception]
     if not dry_run:
         for d in drafts:
-            await _send(mg, d, dry_run=True)
+            await _send(mg, d, dry_run=True, image=image)
     results: list[tuple[Draft, list[PostResult]]] = []
     for d in drafts:
         try:
-            answers = await _send(mg, d, dry_run=dry_run)
+            answers = await _send(mg, d, dry_run=dry_run, image=image)
         except MediaGuruError as exc:
             logger.warning("%s post failed: %s", d.platform, exc)
             answers = [PostResult(d.platform, ok=False, error=str(exc), dry_run=dry_run)]

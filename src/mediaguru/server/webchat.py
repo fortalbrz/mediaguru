@@ -33,9 +33,10 @@ from markdown_it.renderer import RendererHTML
 from mediaguru import __version__
 from mediaguru.client import MediaGuru
 from mediaguru.config import LINKEDIN_LIMIT, PLATFORMS, Settings
-from mediaguru.drafting import Draft, DraftSession
+from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import MediaGuruError
 from mediaguru.models import PostResult
+from mediaguru.pipelines.publishing import PostImage, try_make_image
 from mediaguru.server import routes
 from mediaguru.server.webpage import PAGE
 
@@ -48,11 +49,15 @@ IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 COOKIE = "mediaguru_key"
 _SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 HELP = (
+    ("/write SUBJECT", "write the posts about SUBJECT; again to revise them (`/write make it shorter`)"),
     ("/post [x|linkedin] [lang ...]", "publish what was drafted (or prepared by a pipeline)"),
     ("/dry [x|linkedin] [lang ...]", "validate against the platforms, send nothing"),
     ("/arxiv [dry] [LINK]", "summarize a paper (arXiv/PDF/Google Drive LINK, else one it finds), then /post"),
     ("/resume [dry] URI", "read a page, PDF or X post, summarize it with the original link, then /post"),
-    ("/common_topic [dry]", "write about one of the configured common_topics, then /post"),
+    (
+        "/common_topic [dry] [trend]",
+        "write about one of the configured common_topics (trend: what is trending on it, web search), then /post",
+    ),
     ("/scheduler [dry] DAYS", "post what the scheduler setting lists at its hours; waits, unattended"),
     ("/thread [on|off]", "draft the X post as a thread"),
     ("/image PATH | gen [prompt] | off", "attach a file or a generated image to every post"),
@@ -107,6 +112,7 @@ class Session:
 
     id: str
     drafts_session: DraftSession
+    talk_session: TalkSession
     messages: list[dict[str, Any]] = field(default_factory=list)
     drafts: list[Draft] = field(default_factory=list)
     pending: Pending | None = None
@@ -154,7 +160,7 @@ class Chat:
         if sid in self.sessions:
             self.sessions.move_to_end(sid)
             return self.sessions[sid]
-        s = Session(sid, DraftSession(self.mg.settings))
+        s = Session(sid, DraftSession(self.mg.settings), TalkSession(self.mg.settings))
         self.sessions[sid] = s
         while len(self.sessions) > MAX_SESSIONS:
             _, old = self.sessions.popitem(last=False)
@@ -178,7 +184,7 @@ class Chat:
                 if line.startswith("/"):
                     await self.command(s, line)
                 else:
-                    await self.draft(s, line)
+                    await self.talk(s, line)
         except MediaGuruError as exc:
             s.say("error", str(exc))
         except Exception:
@@ -191,6 +197,7 @@ class Chat:
         cmd = cmd.lower()
         handlers: dict[str, Callable[[Session, list[str]], Awaitable[None]]] = {
             "/help": self.help,
+            "/write": lambda se, _: self.write(se, line.partition(" ")[2].strip()),
             "/post": lambda se, t: self.post(se, t, dry_run=False),
             "/dry": lambda se, t: self.post(se, t, dry_run=True),
             "/arxiv": self.arxiv,
@@ -213,8 +220,15 @@ class Chat:
 
     # -------------------------------------------------------------- drafting
 
-    async def draft(self, s: Session, line: str) -> None:
-        """Free text: the LLM drafts (or revises) the posts."""
+    async def talk(self, s: Session, line: str) -> None:
+        """Free text: plain conversation with the LLM (nothing is drafted or published)."""
+        s.say("assistant", await s.talk_session.atalk(line))
+
+    async def write(self, s: Session, line: str) -> None:
+        """``/write SUBJECT``: the LLM drafts (or revises) the posts."""
+        if not line:
+            s.say("error", "usage: `/write SUBJECT`")
+            return
         s.drafts = await s.drafts_session.adraft(line, thread=s.thread)
         s.pending = None
         s.last = line
@@ -235,6 +249,17 @@ class Chat:
         got = await images.agenerate_image(self.mg.settings, prompt)
         s.image, s.alt = got.path, images.alt_for(prompt)
         s.say("assistant", f"Generated image ({got.provider}/{got.model}).", image=s.add_image(got.path))
+
+    async def _auto_image(self, s: Session, drafts: list[Draft], *, dry_run: bool) -> PostImage | None:
+        """The pipeline posts' image when ``[llm] image`` is on (never on a dry run); None when it cannot be made."""
+        if dry_run or not self.mg.settings.create_image:
+            return None
+        got = await try_make_image(self.mg.settings, drafts)
+        if got:
+            s.say("assistant", "Generated image.", image=s.add_image(got.path))
+        else:
+            s.say("system", "no image: the posts go out without it")
+        return got
 
     async def image(self, s: Session, arg: str) -> None:
         """``/image`` (status), ``off``, ``gen [prompt]`` or a file path."""
@@ -350,22 +375,24 @@ class Chat:
         return None if len(dry) > 1 or len(rest) > limit else (bool(dry), rest)
 
     async def common_topic(self, s: Session, tokens: list[str]) -> None:
-        """``/common_topic [dry]``."""
+        """``/common_topic [dry] [trend]``."""
         from mediaguru.pipelines.common_topic import CommonTopicPost, CommonTopicRun  # noqa: PLC0415
 
-        parsed = self.split(tokens, limit=0)
-        if parsed is None:
-            s.say("error", "usage: `/common_topic [dry]`")
+        parsed = self.split(tokens, limit=1)
+        if parsed is None or any(t.lower() != "trend" for t in parsed[1]):
+            s.say("error", "usage: `/common_topic [dry] [trend]`")
             return
         service = CommonTopicPost(self.mg)
         topic = service.pick()
-        prepared = CommonTopicRun(topic, await service.draft(topic, thread=s.thread))
+        found = await service.trending(topic) if parsed[1] else None
+        prepared = CommonTopicRun(topic, await service.draft(topic, thread=s.thread, trend=found), trend=found)
 
         async def publish(dry_run: bool) -> None:
-            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True)
+            image = await self._auto_image(s, prepared.drafts, dry_run=dry_run)
+            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True, image=image)
             self.results_message(s, run.results)
 
-        await self.stage(s, "Common topic: " + topic, "", prepared.drafts, publish, dry=parsed[0])
+        await self.stage(s, "Common topic: " + topic, found or "", prepared.drafts, publish, dry=parsed[0])
 
     async def arxiv(self, s: Session, tokens: list[str]) -> None:
         """``/arxiv [dry] [LINK]``."""
@@ -387,7 +414,8 @@ class Chat:
         summary = f"{', '.join(a.authors[:6])}\n\n{a.pdf_url}\n\n*{prepared.reason}*\n\n{prepared.summary}"
 
         async def publish(dry_run: bool) -> None:
-            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True)
+            image = await self._auto_image(s, prepared.drafts, dry_run=dry_run)
+            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True, image=image)
             self.results_message(s, run.results, warning=run.warning)
 
         await self.stage(s, title, summary, prepared.drafts, publish, dry=parsed[0])
@@ -406,7 +434,8 @@ class Chat:
         info = f"{doc.link}\n\n*{doc.kind}, {len(doc.text)} characters*\n\n{prepared.summary}"
 
         async def publish(dry_run: bool) -> None:
-            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True)
+            image = await self._auto_image(s, prepared.drafts, dry_run=dry_run)
+            run = await service.publish(prepared, dry_run=dry_run, confirm=lambda _: True, image=image)
             self.results_message(s, run.results)
 
         await self.stage(s, "Resume: " + (doc.title or doc.kind), info, prepared.drafts, publish, dry=parsed[0])

@@ -1,8 +1,8 @@
-# Copy to ./mediaguru.toml or ~/.mediaguru/config.toml. NO secrets here: they are environment variables.
+# Copy to ./config.toml or ~/.mediaguru/config.toml. NO secrets here: they are environment variables.
 data_dir = "~/.mediaguru"              # tokens.json, queue.json, history.jsonl, images/, arxiv/, arxiv_blacklist.json
 platforms = ["x", "linkedin"]          # default targets of `mediaguru post`
 # scheduler: what `/scheduler DAYS` (in `mediaguru chat`) and `mediaguru scheduler DAYS` post every day, unattended.
-# One JSON string (not a TOML array): a list of {"hour": "H:MM" or "HH:MM", "post": "/common_topic" or "/arxiv"} objects, hours in
+# One JSON string (not a TOML array): a list of {"hour": "H:MM" or "HH:MM", "post": a chat command: "/write SUBJECT", "/arxiv [LINK]", "/resume LINK", "/common_topic [trend]"} objects, hours in
 # local time. Put it here (before the first [section]) or inside [llm], not both. It is commented out: to use it, uncomment ALL the lines
 # below (remove the leading "# "). `mediaguru scheduler DAYS --input FILE` reads the same JSON from a file instead.
 # scheduler = """
@@ -37,7 +37,7 @@ languages = ["pt-BR", "en-US"]          # one post per language and platform; th
 # linkedin_prompt = "..."               # style instructions (the 3000-character limit is always enforced)
 # x_prompt = "..."                      # style instructions for a regular X post
 # x_thread_prompt = "..."               # style instructions for an X thread
-# common_topics = "market risk;portfolio construction"   # topics `/common_topic` (chat, `scheduler`) picks from, separated by ";"
+# common_topics = "market risk;portfolio construction"   # topics `/common_topic` (chat, `scheduler`) picks from, separated by ";" (`/common_topic trend` in chat writes about what is trending on one of them, via web search)
 proofreader = false                     # true: an adversarial reviewer critiques the first drafts, then the drafts are revised
 # proofreader_prompt = "..."            # the reviewer's persona (default: quantitative-journal editor + cynical risk manager)
 x_tier = "free"                         # "free" (280 characters), "pro" (4000 characters) or "premium" (25000)

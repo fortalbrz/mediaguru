@@ -203,11 +203,20 @@ class MediaGuru:
         chunks = split_thread(text, limit=limit, length=x_weighted_length)
         return await self.apost_thread(chunks, dry_run=dry_run)
 
-    async def apost_thread(self, chunks: Sequence[str], *, dry_run: bool = False) -> list[Report]:
+    async def apost_thread(
+        self,
+        chunks: Sequence[str],
+        *,
+        media: str | Path | Media | Sequence[str | Path | Media] | None = None,
+        alt: str | None = None,
+        dry_run: bool = False,
+    ) -> list[Report]:
         """Publish ready-made posts as a reply chain on X (no splitting, no counters added).
 
         Args:
             chunks: One text per post, in order (each must fit the X limit on its own).
+            media: Attachments of the first post of the chain (see :meth:`build_post`).
+            alt: Alt text for media without one.
             dry_run: Validate every post and send nothing.
 
         Returns:
@@ -222,6 +231,8 @@ class MediaGuru:
         parts = [Post(text=chunk) for chunk in chunks if chunk.strip()]
         if not parts:
             raise ValidationError("empty thread: give some text")  # noqa: TRY003
+        if media:
+            parts[0] = self.build_post(parts[0].text, media, alt=alt)
         x = self.platform("x")
         problems = [f"part {i}: {m}" for i, part in enumerate(parts, 1) for m in x.validate(part)]
         if problems:

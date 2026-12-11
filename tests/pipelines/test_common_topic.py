@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from mediaguru.config import Settings
 from mediaguru.drafting import Draft
 from mediaguru.errors import ConfigError, ValidationError
+from mediaguru.models import PostResult, Report
 from mediaguru.pipelines.common_topic import CommonTopicPost, CommonTopicRun
-from mediaguru.pipelines.publishing import publish_drafts
+from mediaguru.pipelines.publishing import PostImage, make_image, publish_drafts, try_make_image
 from tests.pipelines.test_arxiv import FakeChat, Router, StubMG
 
 TOPICS = ("market risk", "portfolio construction", "trading psychology")
@@ -109,6 +113,31 @@ async def test_prepare_picks_then_drafts(tmp_path: Path) -> None:
     assert mg.posts == []
 
 
+async def test_trend_searches_the_web_then_drafts_about_the_finding(tmp_path: Path) -> None:
+    research, writer = FakeChat("Rate cuts\n- the Fed cut 25bp"), FakeChat(REPLY)
+    svc, _ = make(tmp_path, research, writer, topics=("market risk",))
+    run = await svc.prepare(trend=True)
+    assert run.trend == "Rate cuts\n- the Fed cut 25bp"
+    assert "market risk" in research.prompts[0]
+    assert "Rate cuts" in writer.prompts[0]
+    assert "the Fed cut 25bp" in writer.prompts[0]
+    assert getattr(svc.mg, "posts") == []  # noqa: B009
+
+
+async def test_trend_sets_web_search_on_the_research_chat_only(tmp_path: Path) -> None:
+    research, writer = FakeChat("subject"), FakeChat(REPLY)
+    svc, _ = make(tmp_path, research, writer)
+    await svc.prepare(trend=True)
+    assert research.web_search is True  # type: ignore[attr-defined]
+    assert not hasattr(writer, "web_search")
+
+
+async def test_without_trend_there_is_no_search(tmp_path: Path) -> None:
+    chat = FakeChat(REPLY)
+    svc, _ = make(tmp_path, chat)
+    assert (await svc.prepare()).trend is None
+
+
 # -- publish ----------------------------------------------------------------------------------------------------
 
 
@@ -169,3 +198,116 @@ async def test_publish_drafts_flags_a_chain_that_stopped(tmp_path: Path) -> None
     thread = Draft("x", None, "a\n---\nb", 1, 280, parts=("a", "b"))
     [(_, answers)] = await publish_drafts(mg, [thread])  # type: ignore[arg-type]
     assert any("1 tweet(s) not sent" in (r.error or "") for r in answers)
+
+
+class ImageMG:
+    """Records what ``apost`` / ``apost_thread`` got, media included."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.posts: list[tuple[str, Any, str | None, bool]] = []
+        self.threads: list[tuple[Any, str | None, bool]] = []
+
+    async def apost(
+        self, text: str, media: Any = None, *, to: list[str], alt: str | None = None, dry_run: bool = False
+    ) -> Report:  # noqa: E501
+        self.posts.append((to[0], media, alt, dry_run))
+        return Report((PostResult(to[0], ok=True, id="1", dry_run=dry_run),))
+
+    async def apost_thread(
+        self, parts: tuple[str, ...], *, media: Any = None, alt: str | None = None, dry_run: bool = False
+    ) -> list[Report]:  # noqa: E501
+        self.threads.append((media, alt, dry_run))
+        return [Report((PostResult("x", ok=True, id=str(i), dry_run=dry_run),)) for i, _ in enumerate(parts)]
+
+
+async def test_publish_drafts_attaches_the_image_to_every_platform_language_and_thread(tmp_path: Path) -> None:
+    mg = ImageMG(Settings(env={}, data_dir=tmp_path))
+    pic = PostImage(tmp_path / "a.png", "alt text")
+    drafts = [
+        Draft("linkedin", "pt-BR", "li pt", 5, 3000),
+        Draft("x", "pt-BR", "x pt", 4, 280),
+        Draft("linkedin", "en-US", "li en", 5, 3000),
+        Draft("x", "en-US", "a\n---\nb", 1, 280, parts=("a", "b")),
+    ]
+    await publish_drafts(mg, drafts, image=pic)  # type: ignore[arg-type]
+    sent = [p for p in mg.posts if not p[3]]
+    assert [(p[0], p[1], p[2]) for p in sent] == [
+        ("linkedin", [pic.path], "alt text"),
+        ("x", [pic.path], "alt text"),
+        ("linkedin", [pic.path], "alt text"),
+    ]  # noqa: E501
+    assert [t for t in mg.threads if not t[2]] == [([pic.path], "alt text", False)]
+    assert all(p[1] == [pic.path] for p in mg.posts)  # the pre-flight validation carries it too
+
+
+async def test_make_image_asks_for_a_picture_of_the_first_post_without_its_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+
+    async def fake(settings: object, prompt: str) -> Any:
+        await asyncio.sleep(0)
+        seen.append(prompt)
+        return SimpleNamespace(path=tmp_path / "i.png", provider="p", model="m")
+
+    monkeypatch.setattr("mediaguru.images.agenerate_image", fake)
+    pic = await make_image(
+        Settings(env={}, data_dir=tmp_path), [Draft("x", None, "Risk is   fun https://e.com/a", 1, 280)]
+    )
+    assert pic.path == tmp_path / "i.png"
+    assert "Risk is fun" in seen[0]
+    assert "https://" not in seen[0]
+    assert pic.alt == "Risk is fun"
+    with pytest.raises(ValidationError):
+        await make_image(Settings(env={}, data_dir=tmp_path), [])
+
+
+async def test_arun_makes_one_image_for_the_run_unless_it_is_a_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made: list[int] = []
+
+    async def fake_make(settings: object, drafts: list[Draft]) -> PostImage:
+        await asyncio.sleep(0)
+        made.append(len(drafts))
+        return PostImage(tmp_path / "i.png", "alt")
+
+    monkeypatch.setattr("mediaguru.pipelines.common_topic.try_make_image", fake_make)
+    mg = ImageMG(Settings(env={}, data_dir=tmp_path, common_topics=("risk",)))
+    svc = CommonTopicPost(mg, chat_factory=Router(FakeChat(REPLY), FakeChat(REPLY)))  # type: ignore[arg-type]
+    await svc.arun(dry_run=True, with_image=True)
+    assert made == []
+    await svc.arun(with_image=True)
+    assert made == [2]  # one image for the run (LinkedIn + X), not one per post
+    assert {p[1][0] for p in mg.posts[2:]} == {tmp_path / "i.png"}
+
+
+async def test_try_make_image_is_none_when_off_and_when_the_image_cannot_be_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def broken(settings: object, prompt: str) -> Any:
+        await asyncio.sleep(0)
+        raise RuntimeError("quota")
+
+    monkeypatch.setattr("mediaguru.images.agenerate_image", broken)
+    drafts = [Draft("x", None, "hello", 1, 280)]
+    assert await try_make_image(Settings(env={}, data_dir=tmp_path), drafts) is None  # image = false
+    with caplog.at_level("WARNING"):
+        assert await try_make_image(Settings(env={}, data_dir=tmp_path, create_image=True), drafts) is None
+    assert "posting without it: quota" in caplog.text
+
+
+async def test_the_post_goes_out_without_an_image_that_cannot_be_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(settings: object, prompt: str) -> Any:
+        await asyncio.sleep(0)
+        raise ConfigError("no image backend")
+
+    monkeypatch.setattr("mediaguru.images.agenerate_image", broken)
+    mg = ImageMG(Settings(env={}, data_dir=tmp_path, common_topics=("risk",), create_image=True))
+    svc = CommonTopicPost(mg, chat_factory=Router(FakeChat(REPLY), FakeChat(REPLY)))  # type: ignore[arg-type]
+    run = await svc.arun(with_image=True)
+    assert run.published
+    assert [p[1] for p in mg.posts] == [None, None, None, None]  # validated, then sent: no media

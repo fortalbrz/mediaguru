@@ -1,11 +1,15 @@
 """``SchedulerPost``: post on a daily schedule for the next few days.
 
 Started with ``/scheduler DAYS`` in ``mediaguru chat`` or ``mediaguru scheduler DAYS`` (an optional ``--dry-run``,
-``--yes`` and ``--thread``). ``scheduler`` in ``mediaguru.toml`` lists what to post and at which local
+``--yes`` and ``--thread``). ``scheduler`` in ``config.toml`` lists what to post and at which local
 time of day (see :class:`~mediaguru.config.ScheduleEntry`). For ``DAYS`` days, counting today, every entry becomes one
 scheduled post; an entry whose time has already passed today is ignored. The service then waits for each time in turn
-and runs the pipeline (``/common_topic`` -> :class:`~mediaguru.pipelines.common_topic.CommonTopicPost`, ``/arxiv`` ->
-:class:`~mediaguru.pipelines.arxiv.ArxivResumePost`) **unattended, without asking for confirmation**.
+and runs the chat command (``/write SUBJECT``, ``/arxiv [LINK]``,
+:class:`~mediaguru.pipelines.arxiv.ArxivResumePost`; ``/resume LINK``,
+:class:`~mediaguru.pipelines.link_resume.LinkResumePost`; ``/common_topic [trend]``,
+:class:`~mediaguru.pipelines.common_topic.CommonTopicPost`) **unattended, without asking for confirmation**.
+When ``[llm] image`` is on, one image is generated for each post and attached to all of its platform and language
+versions (the first tweet of an X thread); if it cannot be made, the post goes out without it. A dry run makes no image.
 
 The schedule lives in the running process: nothing is stored, so stopping it (Ctrl+C, closing the chat) cancels
 everything that has not run yet. One failing post is logged and reported, never the end of the schedule. A dry run
@@ -23,8 +27,10 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from mediaguru.client import MediaGuru
-from mediaguru.config import ScheduleEntry
+from mediaguru.config import ScheduleEntry, split_post
+from mediaguru.drafting import Draft
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
+from mediaguru.models import PostResult
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +47,30 @@ class ScheduledPost:
 
     Attributes:
         when: Local date and time it is due.
-        post: What to post (``/common_topic`` or ``/arxiv``).
+        post: The chat command line to run (``/write SUBJECT``, ``/arxiv [LINK]``, ``/resume LINK``,
+            ``/common_topic [trend]``).
     """
 
     when: datetime
     post: str
+
+    @property
+    def command(self) -> str:
+        """The chat command alone (``/write``, ``/arxiv``, ``/resume`` or ``/common_topic``)."""
+        return split_post(self.post)[0]
+
+
+@dataclass(frozen=True, slots=True)
+class WriteRun:
+    """What a scheduled ``/write`` produced.
+
+    Attributes:
+        drafts: The posts written about the subject.
+        results: Per draft, what each platform answered.
+    """
+
+    drafts: list[Draft]
+    results: list[tuple[Draft, list[PostResult]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +135,8 @@ class SchedulerPost:
             mg: The client that publishes (its settings hold the schedule).
             schedule: What to post and when (default: the ``scheduler`` setting; ``mediaguru scheduler --input`` gives a
                 file's).
-            runners: How to run each ``post`` command: ``(dry_run, thread) -> run``. Default: the real pipelines.
+            runners: How to run each ``post``: ``(dry_run, thread) -> run``, keyed by the whole ``post`` line or, when
+                that is absent, by its command (``/write``). Default: the real pipelines.
             now: The local clock (tests inject one).
             sleep: Asynchronous sleep (tests inject one that advances the fake clock).
         """
@@ -141,7 +167,7 @@ class SchedulerPost:
         if not self._schedule:
             raise ConfigError(  # noqa: TRY003
                 'nothing to schedule: set scheduler = \'[{"hour": "07:00", "post": "/common_topic"}]\' '
-                "in mediaguru.toml (or give a file with --input)"
+                "in config.toml (or give a file with --input)"
             )
         self._check_prerequisites()
         now = self._now()
@@ -157,7 +183,7 @@ class SchedulerPost:
         """Refuse a schedule whose commands cannot run (with injected runners nothing is checked)."""
         if self._runners is not None:
             return
-        posts = {e.post for e in self._schedule}
+        posts = {split_post(e.post)[0] for e in self._schedule}
         if "/common_topic" in posts and not self.settings.common_topics:
             raise ConfigError(
                 'the schedule has /common_topic but common_topics is empty: set [llm] common_topics = "a;b"'
@@ -167,14 +193,31 @@ class SchedulerPost:
 
     def _runner(self, post: str) -> Runner:
         """How to run the pipeline of a ``post`` command."""
+        command, argument = split_post(post)
         if self._runners is not None:
-            return self._runners[post]
+            return self._runners[post] if post in self._runners else self._runners[command]
         mg = self.mg
+        with_image = self.settings.create_image
+
+        async def write(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001
+            from mediaguru.drafting import DraftSession, ensure_valid  # noqa: PLC0415
+            from mediaguru.pipelines.publishing import publish_drafts, try_make_image  # noqa: PLC0415
+
+            drafts = ensure_valid(await DraftSession(mg.settings).adraft(argument, thread=thread))
+            image = await try_make_image(mg.settings, drafts) if with_image and not dry_run else None
+            return WriteRun(drafts, await publish_drafts(mg, drafts, dry_run=dry_run, image=image))
 
         async def common_topic(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001
             from mediaguru.pipelines.common_topic import CommonTopicPost  # noqa: PLC0415
 
-            return await CommonTopicPost(mg).arun(dry_run=dry_run, thread=thread)
+            return await CommonTopicPost(mg).arun(
+                dry_run=dry_run, thread=thread, trend=argument == "trend", with_image=with_image
+            )
+
+        async def resume(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001
+            from mediaguru.pipelines.link_resume import LinkResumePost  # noqa: PLC0415
+
+            return await LinkResumePost(mg).arun(argument, dry_run=dry_run, thread=thread, with_image=with_image)
 
         async def arxiv(dry_run: bool, thread: bool) -> Any:  # noqa: ARG001, FBT001
             try:
@@ -182,9 +225,9 @@ class SchedulerPost:
             except ImportError as exc:
                 raise ConfigError('/arxiv needs: pip install "mediaguru[arxiv]"') from exc  # noqa: TRY003
 
-            return await ArxivResumePost(mg).arun(dry_run=dry_run)
+            return await ArxivResumePost(mg).arun(link=argument or None, dry_run=dry_run, with_image=with_image)
 
-        return {"/common_topic": common_topic, "/arxiv": arxiv}[post]
+        return {"/write": write, "/common_topic": common_topic, "/resume": resume, "/arxiv": arxiv}[command]
 
     async def _wait_until(self, when: datetime) -> None:
         """Sleep until ``when`` (in short steps, so a clock change or a suspended machine is noticed)."""
@@ -253,7 +296,7 @@ class SchedulerPost:
             if not dry_run:
                 await self._wait_until(item.when)
             late = self._now() - item.when
-            if blocked & {item.post}:
+            if item.command in blocked and not split_post(item.post)[1]:
                 result = ScheduledResult(
                     item, error="skipped: the blacklist could not be saved, the paper would repeat"
                 )
@@ -261,7 +304,7 @@ class SchedulerPost:
                 result = ScheduledResult(item, error=f"missed: it was due {item.when:%H:%M}, {late} ago; not posted")
             else:
                 result = await self.run_one(item, dry_run=dry_run, thread=thread)
-            if item.post == "/arxiv" and result.warning:
+            if item.command == "/arxiv" and result.warning:
                 blocked.add("/arxiv")
             results.append(result)
             self._notify(on_result, result)

@@ -36,7 +36,7 @@ notes/
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
-mediaguru.toml
+config.toml
 .env
 
 # Unit test / coverage reports

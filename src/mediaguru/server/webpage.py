@@ -89,7 +89,7 @@ font:inherit;padding:8px 10px;outline:none}
 <main id="log"><div class="wrap" id="wrap"></div></main>
 <footer>
 <form id="f">
-<textarea id="t" rows="1" autofocus placeholder='Describe a post ("create a post about market risk management") or type /help'></textarea>
+<textarea id="t" rows="1" autofocus placeholder='Chat, or /write SUBJECT to draft posts, or /help'></textarea>
 <button class="go" id="send" type="submit">Send</button>
 </form>
 <div class="hint">Enter sends · Shift+Enter new line · real publishing always needs /post (or the Publish button)</div>

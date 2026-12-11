@@ -8,7 +8,7 @@ redirect is then served by the FastAPI server at that URL: see ``mediaguru.oauth
 
 Variables may also come from a ``./.env`` file (real environment variables win).
 
-Lookup order for the file: explicit ``path`` argument, ``$MEDIAGURU_CONFIG``, ``./mediaguru.toml``,
+Lookup order for the file: explicit ``path`` argument, ``$MEDIAGURU_CONFIG``, ``./config.toml``,
 ``<data_dir>/config.toml`` (default data dir ``~/.mediaguru``). A missing file means defaults.
 """
 
@@ -53,7 +53,36 @@ X_LIMITS = {
 _ARXIV_CATEGORY_RE = re.compile(r"^q-fin\.[A-Z]{2}$")
 _LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")  # BCP-47 subset: "pt", "pt-BR"
 _HOUR_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")  # "7:05", "07:05", "19:00"
-SCHEDULER_POSTS = ("/common_topic", "/arxiv")  # what a ``scheduler`` entry can post
+SCHEDULER_COMMANDS = ("/write", "/arxiv", "/resume", "/common_topic")  # the chat commands a ``scheduler`` entry can run
+
+
+def split_post(post: str) -> tuple[str, str]:
+    """A ``post`` line split into its chat command and the rest.
+
+    Args:
+        post: For example ``"/write market risk"`` or ``"/common_topic trend"``.
+
+    Returns:
+        ``("/write", "market risk")``; the argument is ``""`` when there is none.
+    """
+    command, _, argument = post.strip().partition(" ")
+    return command, argument.strip()
+
+
+def _post_problem(post: str) -> str | None:
+    """Why ``post`` is not a runnable chat command line (None when it is)."""
+    command, argument = split_post(post)
+    if command not in SCHEDULER_COMMANDS:
+        return f"must start with one of {SCHEDULER_COMMANDS}, got {post!r}"
+    if command == "/write" and not argument:
+        return '"/write" needs a subject: "/write market risk"'
+    if command == "/resume" and (not argument or " " in argument):
+        return '"/resume" needs one link: "/resume https://example.com/page"'
+    if command == "/arxiv" and " " in argument:
+        return '"/arxiv" takes at most one arXiv link: "/arxiv https://arxiv.org/abs/2401.00001"'
+    if command == "/common_topic" and argument not in {"", "trend"}:
+        return '"/common_topic" takes only "trend": "/common_topic trend"'
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +91,8 @@ class ScheduleEntry:
 
     Attributes:
         hour: Local time of day.
-        post: What to post: one of :data:`SCHEDULER_POSTS` (the chat commands of the same name).
+        post: The chat command to run, with its argument: ``/write SUBJECT``, ``/arxiv [LINK]``, ``/resume LINK``,
+            ``/common_topic`` or ``/common_topic trend`` (see :data:`SCHEDULER_COMMANDS`).
     """
 
     hour: time
@@ -79,7 +109,8 @@ def parse_schedule(raw: object) -> tuple[ScheduleEntry, ...]:
         The entries, validated and sorted by time of day.
 
     Raises:
-        ConfigError: Not JSON, not a list of ``{"hour", "post"}`` objects, a bad hour or an unknown post command.
+        ConfigError: Not JSON, not a list of ``{"hour", "post"}`` objects, a bad hour or a post that is not a
+            valid chat command.
     """  # ruff: ignore[docstring-extraneous-exception]
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return ()
@@ -99,8 +130,8 @@ def parse_schedule(raw: object) -> tuple[ScheduleEntry, ...]:
         if not match:
             raise ConfigError(f'scheduler entry {n}: "hour" must be HH:MM (00:00-23:59), got {item["hour"]!r}')  # noqa: TRY003
         post = " ".join(str(item["post"]).split())
-        if post not in SCHEDULER_POSTS:
-            raise ConfigError(f'scheduler entry {n}: "post" must be one of {SCHEDULER_POSTS}, got {item["post"]!r}')  # noqa: TRY003
+        if problem := _post_problem(post):
+            raise ConfigError(f'scheduler entry {n}: "post" {problem}')  # noqa: TRY003
         entries.append(ScheduleEntry(time(int(match.group(1)), int(match.group(2))), post))
     return tuple(sorted(entries, key=lambda e: e.hour))
 
@@ -110,7 +141,8 @@ EXAMPLE_TOML = """\
 data_dir = "~/.mediaguru"          # tokens.json, queue.json, history.jsonl
 platforms = ["x", "linkedin"]      # default targets of `mediaguru post`
 # `scheduler`: what `/scheduler DAYS` (chat) and `mediaguru scheduler DAYS` post every day, at local times, unattended.
-# A JSON list; "post" is "/common_topic" or "/arxiv". Uncomment all three lines:
+# A JSON list; "post" is a chat command: "/write SUBJECT", "/arxiv [LINK]", "/resume LINK", "/common_topic [trend]".
+# Uncomment all three lines:
 # scheduler = \"\"\"
 # [{"hour": "07:00", "post": "/common_topic"}, {"hour": "19:00", "post": "/arxiv"}]
 # \"\"\"
@@ -382,7 +414,7 @@ def _find_file(path: str | Path | None, env: Mapping[str, str], data_dir: Path) 
         if not p.is_file():
             raise ConfigError(f"config file not found: {p}")
         return p
-    candidates = [env.get("MEDIAGURU_CONFIG"), "mediaguru.toml", str(data_dir / "config.toml")]
+    candidates = [env.get("MEDIAGURU_CONFIG"), "config.toml", str(data_dir / "config.toml")]
     for c in candidates:
         if c and Path(c).expanduser().is_file():
             return Path(c).expanduser()

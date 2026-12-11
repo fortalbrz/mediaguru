@@ -4,7 +4,7 @@
 faked, so a wiring bug between the chat layer and the pipelines (``ArxivResumePost``, ``LinkResumePost``,
 ``CommonTopicPost``, ``SchedulerPost``, ``DraftSession``, ``publish_drafts``) shows up:
 
-* the configuration is a real ``mediaguru.toml`` in ``tmp_path`` (``MEDIAGURU_CONFIG``), loaded by ``Settings.load``;
+* the configuration is a real ``config.toml`` in ``tmp_path`` (``MEDIAGURU_CONFIG``), loaded by ``Settings.load``;
 * the LLM is :class:`FakeLLM`, which answers by the kind of the system prompt (author, reviewer, arXiv selection,
   summaries) and is wired in wherever ``default_chat`` is bound (``pyllmrouter.create_chat`` itself raises);
 * the web is :class:`FakeWeb`, an ``httpx.MockTransport`` with the arXiv API, PDFs, pages, Google Drive and X oEmbed;
@@ -80,7 +80,7 @@ def write_config(  # noqa: PLR0913
     summary_chars: int = 500,
     platforms: tuple[str, ...] | None = None,
 ) -> Path:
-    """Write ``mediaguru.toml`` (top-level keys before the tables) and return its path."""
+    """Write ``config.toml`` (top-level keys before the tables) and return its path."""
     lines = [f'data_dir = "{(root / "data").as_posix()}"']
     if scheduler is not None:
         lines.append(f"scheduler = '''{scheduler}'''")
@@ -93,7 +93,7 @@ def write_config(  # noqa: PLR0913
     if topics is not None:
         lines.append(f'common_topics = "{topics}"')
     lines += ["", "[arxiv]", f"summary_chars = {summary_chars}"]
-    path = root / "mediaguru.toml"
+    path = root / "config.toml"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
@@ -125,6 +125,7 @@ class FakeChat:
         self.system = text
         starts = {
             "You write social media posts": "author",
+            "You are the assistant of mediaguru": "talk",
             "You are the research lead": "select",
             "You are a quantitative researcher on a trading desk writing a briefing": "arxiv_summary",
             "You write a faithful summary": "page_summary",
@@ -140,6 +141,9 @@ class FakeChat:
         if error := self.llm.errors.get(self.kind):
             raise error
         return getattr(self, f"_{self.kind}")(prompt)
+
+    def _talk(self, prompt: str) -> str:  # noqa: ARG002
+        return "Hello! How can I help?"
 
     # -- author ---------------------------------------------------------------------------------------------------
 
@@ -599,7 +603,7 @@ def assert_all_end_with_link(bench: Bench, link: str, count: int = 4) -> None:
 
 
 def test_a_turn_is_drafted_with_the_real_session_and_shown(bench: Bench) -> None:  # noqa: D103
-    res = ok(bench.chat("market risk"))
+    res = ok(bench.chat("/write market risk"))
     assert bench.llm.instructions == ["market risk"]
     for needle in ("LINKEDIN", "pt-BR", "en-US", "Post 2 (x pt-BR) about market risk", "/3000", "/4000"):  # noqa: E501
         assert needle in res.output
@@ -607,7 +611,7 @@ def test_a_turn_is_drafted_with_the_real_session_and_shown(bench: Bench) -> None
 
 
 def test_post_publishes_each_draft_once_with_no_preflight(bench: Bench) -> None:  # noqa: D103
-    ok(bench.chat("market risk", "/post", "y"))
+    ok(bench.chat("/write market risk", "/post", "y"))
     assert [(c.platform, c.dry_run) for c in bench.mg.calls] == [
         ("linkedin", False),
         ("x", False),
@@ -623,14 +627,14 @@ def test_post_publishes_each_draft_once_with_no_preflight(bench: Bench) -> None:
 
 
 def test_post_asks_first_and_a_no_sends_nothing(bench: Bench) -> None:
-    res = ok(bench.chat("market risk", "/post", "n"))
+    res = ok(bench.chat("/write market risk", "/post", "n"))
     assert "Publish 4 posts (2 LinkedIn, 2 X)?" in res.output
     assert bench.mg.calls == []
     assert bench.llm.instructions == ["market risk"]  # the "n" was the answer, not a new instruction
 
 
 def test_dry_validates_everything_and_sends_nothing(bench: Bench) -> None:
-    res = ok(bench.chat("market risk", "/dry"))
+    res = ok(bench.chat("/write market risk", "/dry"))
     assert [c.dry_run for c in bench.mg.calls] == [True] * 4
     assert bench.mg.sent == []
     assert "Publish 4 posts" not in res.output
@@ -638,7 +642,7 @@ def test_dry_validates_everything_and_sends_nothing(bench: Bench) -> None:
 
 
 def test_post_filters_by_platform_and_language(bench: Bench) -> None:
-    ok(bench.chat("market risk", "/post x en-US", "/post LinkedIn", yes=True))
+    ok(bench.chat("/write market risk", "/post x en-US", "/post LinkedIn", yes=True))
     assert [(c.platform, c.text.split(" about")[0]) for c in bench.mg.sent] == [
         ("x", "Post 4 (x en-US)"),
         ("linkedin", "Post 1 (linkedin pt-BR)"),
@@ -648,7 +652,7 @@ def test_post_filters_by_platform_and_language(bench: Bench) -> None:
 
 def test_without_languages_there_is_one_post_per_platform(bench: Bench) -> None:
     bench.configure(languages=None)
-    res = ok(bench.chat("market risk", "/post", "y"))
+    res = ok(bench.chat("/write market risk", "/post", "y"))
     assert [c.platform for c in bench.mg.sent] == ["linkedin", "x"]
     assert "pt-BR" not in res.output
     assert "Publish 2 posts (1 LinkedIn, 1 X)?" in res.output
@@ -658,12 +662,12 @@ def test_without_languages_there_is_one_post_per_platform(bench: Bench) -> None:
 
 def test_platforms_setting_limits_the_drafts(bench: Bench) -> None:
     bench.configure(languages=None, platforms=("x",))
-    ok(bench.chat("market risk", "/post", "y"))
+    ok(bench.chat("/write market risk", "/post", "y"))
     assert [c.platform for c in bench.mg.sent] == ["x"]
 
 
 def test_thread_mode_drafts_and_posts_a_reply_chain(bench: Bench) -> None:  # noqa: D103
-    res = ok(bench.chat("/thread on", "market risk", "/post", "y"))
+    res = ok(bench.chat("/thread on", "/write market risk", "/post", "y"))
     chains = threads(bench)
     assert [len(c.parts) for c in chains] == [3, 3]
     assert chains[0].parts[0].startswith("1/ Post 2 (x pt-BR)")
@@ -673,7 +677,7 @@ def test_thread_mode_drafts_and_posts_a_reply_chain(bench: Bench) -> None:  # no
 
 
 def test_thread_off_returns_to_single_posts(bench: Bench) -> None:
-    res = ok(bench.chat("/thread on", "/thread off", "market risk", "/post", "y"))
+    res = ok(bench.chat("/thread on", "/thread off", "/write market risk", "/post", "y"))
     assert threads(bench) == []
     assert "a single post" in res.output
     assert "Every X block is a single post" in bench.llm.chats[0].prompts[0]
@@ -682,7 +686,7 @@ def test_thread_off_returns_to_single_posts(bench: Bench) -> None:
 def test_drafts_over_the_limit_are_flagged_and_refused(bench: Bench) -> None:
     bench.configure(tier="free")
     bench.llm.pad = 400
-    res = ok(bench.chat("market risk", "/post"))
+    res = ok(bench.chat("/write market risk", "/post"))
     assert bench.mg.calls == []
     assert bench.llm.instructions == ["market risk"]  # no confirmation was asked, so nothing was swallowed
     assert "nothing sent: ask the LLM to shorten those posts first" in errs(res)
@@ -693,14 +697,14 @@ def test_drafts_over_the_limit_are_shortened_once_and_then_sent(bench: Bench) ->
     bench.configure(tier="free")
     bench.llm.pad = 400
     bench.llm.pad_stays = False
-    ok(bench.chat("market risk", "/post", "y"))
+    ok(bench.chat("/write market risk", "/post", "y"))
     assert len(bench.mg.sent) == 4
     assert all("padding" not in t for t in bench.mg.texts())
 
 
 def test_a_failed_platform_makes_the_chat_exit_1(bench: Bench) -> None:
     bench.mg.fail = {"x"}
-    res = bench.chat("market risk", "/post", "y")
+    res = bench.chat("/write market risk", "/post", "y")
     assert res.exit_code == 1
     assert res.output.count("FAILED") == 2
     assert res.output.count("OK") == 2
@@ -708,21 +712,21 @@ def test_a_failed_platform_makes_the_chat_exit_1(bench: Bench) -> None:
 
 def test_an_unusable_model_turn_is_one_red_line_and_the_chat_goes_on(bench: Bench) -> None:
     bench.llm.errors["author"] = ConfigError("no provider is usable")
-    res = bench.chat("market risk", "/help")
+    res = bench.chat("/write market risk", "/help")
     assert res.exit_code == 0
     assert "no provider is usable" in errs(res)
     assert res.output.count("/scheduler [dry] DAYS") == 2  # the banner and /help
 
 
 def test_proofreader_off_creates_no_reviewer(bench: Bench) -> None:
-    ok(bench.chat("market risk"))
+    ok(bench.chat("/write market risk"))
     assert bench.llm.of("reviewer") == []
     assert len(bench.llm.of("author")) == 1
 
 
 def test_proofreader_with_no_issues_keeps_the_first_drafts(bench: Bench) -> None:
     bench.configure(proofreader=True)
-    ok(bench.chat("market risk", "/post", "y"))
+    ok(bench.chat("/write market risk", "/post", "y"))
     assert len(bench.llm.of("reviewer")) == 2  # one review per platform, not per draft
     assert len(bench.llm.chats[0].prompts) == 1
     assert not any(t.startswith("Revised") for t in bench.mg.texts())
@@ -732,7 +736,7 @@ def test_proofreader_with_no_issues_keeps_the_first_drafts(bench: Bench) -> None
 def test_proofreader_findings_make_the_author_revise(bench: Bench) -> None:
     bench.configure(proofreader=True)
     bench.llm.findings = "1. The claim in the first line has no evidence."
-    ok(bench.chat("market risk", "/post", "y"))
+    ok(bench.chat("/write market risk", "/post", "y"))
     assert len(bench.llm.of("reviewer")) == 2
     assert len(bench.llm.chats[0].prompts) == 2
     assert bench.llm.chats[0].prompts[1].startswith("An adversarial reviewer")
@@ -2143,7 +2147,7 @@ def test_backslash_common_topic_and_scheduler_publish(bench: Bench) -> None:
 
 
 def test_backslash_post_and_dry_and_help_and_quit(bench: Bench) -> None:
-    res = ok(bench.chat("market risk", "\\dry", "\\post x pt-BR", "\\help", "\\thread on", yes=True))
+    res = ok(bench.chat("/write market risk", "\\dry", "\\post x pt-BR", "\\help", "\\thread on", yes=True))
     assert len(bench.mg.dry) == 4
     assert [c.platform for c in bench.mg.sent] == ["x"]
     assert res.output.count("/scheduler [dry] DAYS") == 2
@@ -2197,8 +2201,24 @@ def test_dry_keyword_is_case_insensitive_for_every_pipeline(bench: Bench) -> Non
 
 def test_a_backslash_word_that_is_not_a_command_is_just_text_for_the_model(bench: Bench) -> None:
     res = ok(bench.chat("\\foo"))
-    assert bench.llm.instructions == ["\\foo"]
+    assert [kind for kind, _ in bench.llm.log] == ["talk"]  # plain conversation: nothing is drafted
+    assert bench.llm.instructions == []
     assert "unknown command" not in errs(res)
+
+
+def test_free_text_is_only_a_conversation_and_never_starts_a_pipeline(bench: Bench) -> None:
+    res = ok(bench.chat("hi", "write a post about risk", yes=True))
+    assert [kind for kind, _ in bench.llm.log] == ["talk", "talk"]
+    assert bench.llm.instructions == []
+    assert bench.mg.sent == []
+    assert bench.mg.dry == []
+    assert "Hello! How can I help?" in res.output
+
+
+def test_write_without_a_subject_is_a_usage_error(bench: Bench) -> None:
+    res = ok(bench.chat("/write"))
+    assert "usage: /write SUBJECT" in errs(res)
+    assert bench.llm.chats == []
 
 
 @pytest.mark.parametrize("line", ["/nope", "/", "/arxivs", "/dry-run", "/resumee " + PAGE_URL, "/schedule 1"])
@@ -2214,6 +2234,7 @@ def test_help_lists_every_command_again(bench: Bench) -> None:
     res = ok(bench.chat("/help"))
     commands = [c.split()[0] for c, _ in cli.CHAT_COMMANDS]
     assert commands == [
+        "/write",
         "/post",
         "/dry",
         "/arxiv",
@@ -2310,7 +2331,7 @@ def test_a_later_success_does_not_hide_an_earlier_failed_send(bench: Bench) -> N
 def test_pipelines_leave_the_chat_drafts_alone(bench: Bench) -> None:
     ok(
         bench.chat(
-            "market risk",
+            "/write market risk",
             "/common_topic dry",
             f"/resume dry {PAGE_URL}",
             "/arxiv dry",
@@ -2328,7 +2349,7 @@ def test_pipelines_leave_the_chat_drafts_alone(bench: Bench) -> None:
 
 
 def test_a_follow_up_turn_after_a_pipeline_refines_the_chat_conversation(bench: Bench) -> None:
-    ok(bench.chat("market risk", "/common_topic dry", "make it shorter", "/dry"))
+    ok(bench.chat("/write market risk", "/common_topic dry", "/write make it shorter", "/dry"))
     assert [p.split("\n\n")[0] for p in bench.llm.chats[0].prompts] == ["market risk", "make it shorter"]
     assert len(bench.mg.dry) == 4 + 4
 

@@ -8,7 +8,7 @@ redirect is then served by the FastAPI server at that URL: see ``mediaguru.oauth
 
 Variables may also come from a ``./.env`` file (real environment variables win).
 
-Lookup order for the file: explicit ``path`` argument, ``$MEDIAGURU_CONFIG``, ``./mediaguru.toml``,
+Lookup order for the file: explicit ``path`` argument, ``$MEDIAGURU_CONFIG``, ``./config.toml``,
 ``<data_dir>/config.toml`` (default data dir ``~/.mediaguru``). A missing file means defaults.
 """
 
@@ -382,7 +382,7 @@ def _find_file(path: str | Path | None, env: Mapping[str, str], data_dir: Path) 
         if not p.is_file():
             raise ConfigError(f"config file not found: {p}")
         return p
-    candidates = [env.get("MEDIAGURU_CONFIG"), "mediaguru.toml", str(data_dir / "config.toml")]
+    candidates = [env.get("MEDIAGURU_CONFIG"), "config.toml", str(data_dir / "config.toml")]
     for c in candidates:
         if c and Path(c).expanduser().is_file():
             return Path(c).expanduser()

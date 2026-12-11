@@ -128,8 +128,8 @@ Every API call sends `Linkedin-Version: 202611` (configurable: LinkedIn sunsets 
 ![CLI config show](docs/img/cli_config_show.png)
 
 General settings live in an optional TOML file, searched in this order: `--config` (root option, see [CLI](#cli)),
-`$MEDIAGURU_CONFIG`, `./mediaguru.toml`, `$MEDIAGURU_HOME/config.toml` (default `~/.mediaguru/config.toml`).
-Generate one with `mediaguru config init`; see [mediaguru.example.toml](mediaguru.example.toml).
+`$MEDIAGURU_CONFIG`, `./config.toml`, `$MEDIAGURU_HOME/config.toml` (default `~/.mediaguru/config.toml`).
+Generate one with `mediaguru config init`; see [config.example.toml](config.example.toml).
 
 ```toml
 platforms = ["x", "linkedin"]          # default targets
@@ -179,7 +179,7 @@ last about 2 hours and refresh automatically; LinkedIn tokens last 60 days — r
 import asyncio
 from mediaguru import MediaGuru, Post, Media
 
-mg = MediaGuru()  # reads mediaguru.toml + environment
+mg = MediaGuru()  # reads config.toml + environment
 
 # blocking
 report = mg.post("Plain text", to=["linkedin"])  # one platform
@@ -218,7 +218,7 @@ running event loop).
 
 ```text
 mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...   # root options go BEFORE the command
-mediaguru init [--env-file F] [--dry-run]   # guided setup: platforms, credentials (.env), LLM options (mediaguru.toml)
+mediaguru init [--env-file F] [--dry-run]   # guided setup: platforms, credentials (.env), LLM options (config.toml)
 mediaguru doctor [--fix] [--env-file F]     # diagnose config, credentials, authorization, servers, LLM; --fix repairs
 mediaguru auth <x|linkedin> [--no-browser]
 mediaguru post TEXT [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
@@ -238,7 +238,7 @@ mediaguru config show | init
 
 **`mediaguru init`** asks for the platforms, the OAuth credentials (secrets are typed hidden and stored in `.env`, never
 shown) and the `[llm]` options, shows a review (secrets masked) and writes only after you confirm. Existing files are
-backed up (`*.bak-<timestamp>`) and `.env` keeps its comments and other variables; comments of `mediaguru.toml` are not
+backed up (`*.bak-<timestamp>`) and `.env` keeps its comments and other variables; comments of `config.toml` are not
 kept. **`mediaguru doctor`** checks the config file, data dir, credentials (names only), authorization, redirect URIs,
 the server host/API key, whether `.env` is git-ignored and, with `pyllmrouter` installed, whether the chosen chat and
 image providers are usable. It exits 1 on errors; `--fix` repairs what it can (unreadable config, `.gitignore`).
@@ -288,7 +288,7 @@ only on `/post`, and the pipelines (`/arxiv`, `/resume`, `/common_topic`) show w
 skips every confirmation: `/post`, the pipelines and `/scheduler`). `/scheduler` is the exception: you confirm the whole plan once and its posts then go out
 unattended. Wherever a post carries a link, the link is placed once, at the end, just before the trailing hashtags (on the last tweet of a thread; a tweet that was only the link or its `2/` number is dropped). A closing `)` that belongs to the link (Wikipedia style) is kept; trailing punctuation, markdown and quotes are removed.
 
-Settings in the `[llm]` section of `mediaguru.toml`:
+Settings in the `[llm]` section of `config.toml`:
 
 | Key | Meaning | Default |
 |---|---|---|
@@ -366,12 +366,12 @@ a chat command, there is no `mediaguru arxiv`, but it can be a [scheduler](#sche
 `/arxiv dry` stops before sending and blacklists nothing. Give a link to process a specific paper instead of searching:
 `/arxiv https://arxiv.org/pdf/2401.01234` (also `abs` links, and `/arxiv dry LINK`): steps 1-2 are skipped, the paper is
 summarized and posted as usual, and a notice is shown when it is already in the blacklist. Any http(s) link to a PDF works too, including a Google Drive "view" link shared with anyone with the link
-(`/arxiv https://drive.google.com/file/d/<id>/view`); its title is read from the PDF. `[arxiv]` in `mediaguru.toml`: `categories`, `topics`,
-`candidates` and `summary_chars` (see `mediaguru.example.toml`). The PDF and its summary are kept in `<data_dir>/arxiv/`.
+(`/arxiv https://drive.google.com/file/d/<id>/view`); its title is read from the PDF. `[arxiv]` in `config.toml`: `categories`, `topics`,
+`candidates` and `summary_chars` (see `config.example.toml`). The PDF and its summary are kept in `<data_dir>/arxiv/`.
 
 ### Random topic post (`/common_topic`)
 
-Put your recurring themes in `mediaguru.toml` as one string separated by `;`:
+Put your recurring themes in `config.toml` as one string separated by `;`:
 
 ```toml
 [llm]
@@ -416,7 +416,7 @@ applies as to every draft.
 
 ### Scheduled posts (`/scheduler`, `mediaguru scheduler`)
 
-Put the daily posting plan in `mediaguru.toml` as the `scheduler` key: one **JSON string** (not a TOML array) listing, for
+Put the daily posting plan in `config.toml` as the `scheduler` key: one **JSON string** (not a TOML array) listing, for
 each entry, the local `hour` (`"HH:MM"`) and the `post` command to run, which is `/common_topic` or `/arxiv`. It goes at the
 top level, before the first `[section]` (or inside `[llm]`, not both):
 

@@ -66,7 +66,7 @@ def test_llms_full_mentions_every_environment_variable_of_the_template() -> None
 
 
 def test_llms_full_mentions_every_config_key() -> None:
-    example = (ROOT / "mediaguru.example.toml").read_text(encoding="utf-8")
+    example = (ROOT / "config.example.toml").read_text(encoding="utf-8")
     keys = set(re.findall(r"^#?\s*([a-z_]+)\s*=", example, re.MULTILINE))
     missing = sorted(k for k in keys if k not in FULL)
     assert not missing, f"llms-full.txt misses config keys: {missing}"

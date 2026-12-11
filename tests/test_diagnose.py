@@ -37,7 +37,7 @@ def run(
     env_text: str | None = None,
 ) -> dict[str, Finding]:
     """Diagnose a throw-away config/env pair; returns the findings by title."""
-    cfg = tmp_path / "mediaguru.toml"
+    cfg = tmp_path / "config.toml"
     if toml is not None:
         cfg.write_text(toml, encoding="utf-8")
     env_file = tmp_path / ".env"
@@ -68,8 +68,8 @@ def test_unreadable_toml_is_an_error_with_a_fix(tmp_path: Path) -> None:
     saved = finding.fix.run()
     assert saved is not None
     assert saved.read_text(encoding="utf-8") == "this is = = not toml"
-    assert tomllib.loads((tmp_path / "mediaguru.toml").read_text(encoding="utf-8"))["platforms"]
-    assert run(tmp_path, (tmp_path / "mediaguru.toml").read_text(encoding="utf-8"))["Config file"].level == "ok"
+    assert tomllib.loads((tmp_path / "config.toml").read_text(encoding="utf-8"))["platforms"]
+    assert run(tmp_path, (tmp_path / "config.toml").read_text(encoding="utf-8"))["Config file"].level == "ok"
 
 
 def test_invalid_value_is_an_error_without_a_fix(tmp_path: Path) -> None:

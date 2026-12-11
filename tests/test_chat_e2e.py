@@ -4,7 +4,7 @@
 faked, so a wiring bug between the chat layer and the pipelines (``ArxivResumePost``, ``LinkResumePost``,
 ``CommonTopicPost``, ``SchedulerPost``, ``DraftSession``, ``publish_drafts``) shows up:
 
-* the configuration is a real ``mediaguru.toml`` in ``tmp_path`` (``MEDIAGURU_CONFIG``), loaded by ``Settings.load``;
+* the configuration is a real ``config.toml`` in ``tmp_path`` (``MEDIAGURU_CONFIG``), loaded by ``Settings.load``;
 * the LLM is :class:`FakeLLM`, which answers by the kind of the system prompt (author, reviewer, arXiv selection,
   summaries) and is wired in wherever ``default_chat`` is bound (``pyllmrouter.create_chat`` itself raises);
 * the web is :class:`FakeWeb`, an ``httpx.MockTransport`` with the arXiv API, PDFs, pages, Google Drive and X oEmbed;
@@ -80,7 +80,7 @@ def write_config(  # noqa: PLR0913
     summary_chars: int = 500,
     platforms: tuple[str, ...] | None = None,
 ) -> Path:
-    """Write ``mediaguru.toml`` (top-level keys before the tables) and return its path."""
+    """Write ``config.toml`` (top-level keys before the tables) and return its path."""
     lines = [f'data_dir = "{(root / "data").as_posix()}"']
     if scheduler is not None:
         lines.append(f"scheduler = '''{scheduler}'''")
@@ -93,7 +93,7 @@ def write_config(  # noqa: PLR0913
     if topics is not None:
         lines.append(f'common_topics = "{topics}"')
     lines += ["", "[arxiv]", f"summary_chars = {summary_chars}"]
-    path = root / "mediaguru.toml"
+    path = root / "config.toml"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 

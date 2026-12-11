@@ -15,7 +15,7 @@ Docs: [architecture](architecture.md) (why/how) - [development](development.md) 
 ```python
 from mediaguru import MediaGuru, Post, Media, PostResult, Report, Settings
 
-mg = MediaGuru()                                        # Settings.load(): mediaguru.toml + env
+mg = MediaGuru()                                        # Settings.load(): config.toml + env
 report = mg.post("Hello", media="chart.png", alt="Q3 chart", to=["x", "linkedin"])   # sync
 report = await mg.apost(Post(text="Hi"), dry_run=True)  # async; Report.ok / .any_ok / report["x"].url
 mg.delete("x", "1234567890"); mg.status()
@@ -49,7 +49,7 @@ remote failures come back as `PostResult(ok=False, error=...)`.
 | LLM drafting (prompts, languages, limits, proofreader, link placement, `chat` backend) | `drafting.py` (`[llm]` keys in `config.py`) |
 | CLI commands and chat commands (`CHAT_COMMANDS`, `/scheduler`, ...) | `cli.py` |
 | REST / MCP endpoints, serving, the `serve app` web chat (`webchat.py`, `webpage.py`) | `server/` |
-| settings keys | `config.py` + `mediaguru.example.toml` |
+| settings keys | `config.py` + `config.example.toml` |
 
 ## Knowledge graph (graphify)
 

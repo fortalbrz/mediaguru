@@ -212,7 +212,7 @@ Escape exactly once, at the end of formatting (`format_text` does).
 
 ## 5. Configuration
 
-`mediaguru.toml` (see [mediaguru.example.toml](../mediaguru.example.toml)): `data_dir`, `platforms`,
+`config.toml` (see [config.example.toml](../config.example.toml)): `data_dir`, `platforms`,
 `[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/image_provider/image_model/linkedin_prompt/x_prompt/x_thread_prompt/proofreader/proofreader_prompt/common_topics/x_tier/image` (unset provider/model keys fall back to pyllmrouter's own environment variables),
 `[arxiv] categories/topics/candidates/summary_chars` and `scheduler` (top level or `[llm]`: a JSON string, see "Scheduler pipeline").
 Environment: the four client variables, optional `MEDIAGURU_CONFIG`, `MEDIAGURU_HOME`, `MEDIAGURU_API_KEY`,

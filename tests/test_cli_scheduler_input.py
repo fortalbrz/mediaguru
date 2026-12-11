@@ -22,7 +22,7 @@ FILE_SCHEDULE = [{"hour": "18:30", "post": "/arxiv"}, {"hour": "06:00", "post": 
 
 @pytest.fixture(autouse=True)
 def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    config = tmp_path / "mediaguru.toml"
+    config = tmp_path / "config.toml"
     config.write_text('scheduler = \'[{"hour": "12:00", "post": "/common_topic"}]\'\n', encoding="utf-8")
     monkeypatch.setenv("MEDIAGURU_HOME", str(tmp_path))
     monkeypatch.setenv("MEDIAGURU_CONFIG", str(config))

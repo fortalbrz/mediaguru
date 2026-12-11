@@ -63,7 +63,9 @@ def test_lookup_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     env = {"MEDIAGURU_HOME": str(home)}
     assert Settings.load(env=env).port == 1
-    write(tmp_path / "mediaguru.toml", "[server]\nport = 2\n")
+    write(tmp_path / "mediaguru.toml", "[server]\nport = 99\n")
+    assert Settings.load(env=env).port == 1  # legacy filename is ignored
+    write(tmp_path / "config.toml", "[server]\nport = 2\n")
     assert Settings.load(env=env).port == 2
     env_file = write(tmp_path / "env.toml", "[server]\nport = 3\n")
     assert Settings.load(env={**env, "MEDIAGURU_CONFIG": str(env_file)}).port == 3

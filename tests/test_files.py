@@ -75,12 +75,12 @@ def test_mask_hides_secrets() -> None:
 
 
 def test_backup_copies_with_timestamp(tmp_path: Path) -> None:
-    f = tmp_path / "mediaguru.toml"
+    f = tmp_path / "config.toml"
     assert files.backup(f) is None
     f.write_text("a", encoding="utf-8")
     saved = files.backup(f)
     assert saved is not None
-    assert saved.name.startswith("mediaguru.toml.bak-")
+    assert saved.name.startswith("config.toml.bak-")
     assert saved.read_text(encoding="utf-8") == "a"
 
 

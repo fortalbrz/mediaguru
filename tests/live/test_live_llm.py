@@ -4,7 +4,7 @@ Nothing is published: these tests only call the LLM, so no X/LinkedIn credential
 They spend a little of whatever LLM access ``pyllmrouter`` finds (a Claude/Gemini/Codex login, an API key, local
 Ollama...): one tiny completion to probe the provider plus one per test (about six in all). They **skip** when
 ``pyllmrouter`` is not installed
-(``uv sync --extra llm``) or no provider is usable; set ``[llm] provider`` / ``model`` in ``mediaguru.toml`` (or
+(``uv sync --extra llm``) or no provider is usable; set ``[llm] provider`` / ``model`` in ``config.toml`` (or
 ``LLMROUTER_PROVIDER``) to choose one. Model output is not deterministic, so the assertions check structure, limits and
 the presence of emoji, never exact wording.
 

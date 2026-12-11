@@ -1,4 +1,4 @@
-# Copy to ./mediaguru.toml or ~/.mediaguru/config.toml. NO secrets here: they are environment variables.
+# Copy to ./config.toml or ~/.mediaguru/config.toml. NO secrets here: they are environment variables.
 data_dir = "~/.mediaguru"              # tokens.json, queue.json, history.jsonl, images/, arxiv/, arxiv_blacklist.json
 platforms = ["x", "linkedin"]          # default targets of `mediaguru post`
 # scheduler: what `/scheduler DAYS` (in `mediaguru chat`) and `mediaguru scheduler DAYS` post every day, unattended.

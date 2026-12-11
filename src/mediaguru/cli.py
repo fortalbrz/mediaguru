@@ -946,7 +946,7 @@ def init(
     ),
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Ask and show the review, write nothing.")] = False,
 ) -> None:
-    """Guided setup: platforms, credentials (.env) and LLM drafting options (mediaguru.toml). Asks before saving."""
+    """Guided setup: platforms, credentials (.env) and LLM drafting options (config.toml). Asks before saving."""
     out.print(
         Panel(
             "Answer a few questions; nothing is written until you confirm at the end.\n"
@@ -966,7 +966,7 @@ def _run_init(ctx: typer.Context, env_file: Path, *, dry_run: bool) -> None:  # 
     """The wizard of :func:`init`."""
     stored = read_dotenv(env_file)
     env = {**stored, **os.environ}
-    target = ctx.obj["config"] or find_config(None, env) or Path("mediaguru.toml")
+    target = ctx.obj["config"] or find_config(None, env) or Path("config.toml")
     base, note = wizard.read_document(target)
     if note:
         err.print(f"[yellow]{escape(note)}[/]")
@@ -1423,9 +1423,9 @@ def config_show(ctx: typer.Context) -> None:
 @config_app.command("init")
 @_guard
 def config_init(
-    path: Annotated[Path, typer.Option("--path", help="Where to write the file.")] = Path("mediaguru.toml"),
+    path: Annotated[Path, typer.Option("--path", help="Where to write the file.")] = Path("config.toml"),
 ) -> None:
-    """Write a starter ``mediaguru.toml`` (never overwrites)."""
+    """Write a starter ``config.toml`` (never overwrites)."""
     if path.exists():
         raise ConfigError(f"{path} already exists; refusing to overwrite")
     try:

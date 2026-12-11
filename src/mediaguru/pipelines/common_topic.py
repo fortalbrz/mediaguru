@@ -1,7 +1,7 @@
 """``CommonTopicPost``: pick one of the configured common topics at random and post about it.
 
 Started from ``mediaguru chat`` with ``/common_topic`` (there is deliberately no CLI command for it). The topics are
-``[llm] common_topics`` in ``mediaguru.toml``: one string, topics separated by ``;``. The post itself is drafted by the
+``[llm] common_topics`` in ``config.toml``: one string, topics separated by ``;``. The post itself is drafted by the
 same LLM machinery as ``mediaguru chat`` (one post per platform and language, LinkedIn within 3000 characters, X within
 the account's tier) and published once confirmed.
 """
@@ -72,9 +72,7 @@ class CommonTopicPost:
         """
         topics = self.settings.common_topics
         if not topics:
-            raise ConfigError(
-                'no topics to post about: set [llm] common_topics = "topic one;topic two" in mediaguru.toml'
-            )  # noqa: TRY003
+            raise ConfigError('no topics to post about: set [llm] common_topics = "topic one;topic two" in config.toml')  # noqa: TRY003
         return self._rng.choice(topics)
 
     async def draft(self, topic: str, *, thread: bool = False) -> list[Draft]:

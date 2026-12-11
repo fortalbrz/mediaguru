@@ -1,7 +1,7 @@
 """``SchedulerPost``: post on a daily schedule for the next few days.
 
 Started with ``/scheduler DAYS`` in ``mediaguru chat`` or ``mediaguru scheduler DAYS`` (an optional ``--dry-run``,
-``--yes`` and ``--thread``). ``scheduler`` in ``mediaguru.toml`` lists what to post and at which local
+``--yes`` and ``--thread``). ``scheduler`` in ``config.toml`` lists what to post and at which local
 time of day (see :class:`~mediaguru.config.ScheduleEntry`). For ``DAYS`` days, counting today, every entry becomes one
 scheduled post; an entry whose time has already passed today is ignored. The service then waits for each time in turn
 and runs the pipeline (``/common_topic`` -> :class:`~mediaguru.pipelines.common_topic.CommonTopicPost`, ``/arxiv`` ->
@@ -141,7 +141,7 @@ class SchedulerPost:
         if not self._schedule:
             raise ConfigError(  # noqa: TRY003
                 'nothing to schedule: set scheduler = \'[{"hour": "07:00", "post": "/common_topic"}]\' '
-                "in mediaguru.toml (or give a file with --input)"
+                "in config.toml (or give a file with --input)"
             )
         self._check_prerequisites()
         now = self._now()

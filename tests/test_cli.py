@@ -373,6 +373,13 @@ def test_config_show_has_no_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "super-secret-value" not in json.dumps(data)
 
 
+def test_config_init_defaults_to_config_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert run("config", "init").exit_code == 0
+    assert (tmp_path / "config.toml").is_file()
+    assert not (tmp_path / "mediaguru.toml").exists()
+
+
 def test_config_init_refuses_overwrite(tmp_path: Path) -> None:
     target = tmp_path / "out.toml"
     assert run("config", "init", "--path", str(target)).exit_code == 0

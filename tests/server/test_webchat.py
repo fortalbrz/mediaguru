@@ -342,6 +342,50 @@ async def test_scheduler_confirm_runs_in_background(mg: MediaGuru, monkeypatch: 
     assert "scheduler finished" in texts
 
 
+async def test_scheduler_shows_saved_and_validated_posts(mg: MediaGuru, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime  # noqa: PLC0415
+
+    from mediaguru.drafting import Draft  # noqa: PLC0415
+    from mediaguru.models import PostResult  # noqa: PLC0415
+    from mediaguru.pipelines import scheduler as sched  # noqa: PLC0415
+    from mediaguru.scheduled_posts import SavedPost  # noqa: PLC0415
+
+    item = sched.ScheduledPost(datetime(2030, 1, 1, 7, 0), "/arxiv")  # noqa: DTZ001
+    draft = Draft("x", None, "hello", 5, 280)
+    saved = SavedPost("id", item.when, "A paper", (draft,), None, None, item.when)
+    started: list[Any] = []
+
+    class Svc:
+        def __init__(self, _: MediaGuru, **__: Any) -> None: ...
+
+        def plan(self, days: int) -> list[Any]:  # noqa: ARG002
+            return [item]
+
+        async def arun(self, days: int, *, plan: Any, dry_run: bool, on_start: Any, on_result: Any, **_: Any) -> Any:  # noqa: ARG002
+            on_start(item)
+            started.append(item)
+            if dry_run:
+                result = sched.ScheduledResult(item, results=[(draft, [PostResult("x", ok=True, dry_run=True)])])
+            else:
+                result = sched.ScheduledResult(item, saved, warning="cannot write the arXiv blacklist")
+            on_result(result)
+            return sched.SchedulerRun(plan=list(plan), results=[result])
+
+    monkeypatch.setattr(sched, "SchedulerPost", Svc)
+    chat = webchat.Chat(mg)
+    for line in ("/scheduler 1", "/post", "/scheduler dry 1"):
+        s = chat.session(SID)
+        await chat.handle(s, line)
+        for task in list(s.background):
+            await task
+    texts = " ".join(m["text"] for m in s.messages)
+    assert "drafting 2030-01-01 07:00 `/arxiv`" in texts
+    assert "**A paper** saved for 2030-01-01 07:00; `run_scheduler` publishes it" in texts
+    assert "warning: cannot write the arXiv blacklist" in texts
+    assert "validating 2030-01-01 07:00 `/arxiv`" in texts
+    assert len(started) == 2
+
+
 def test_stop_command_clears_pending(client: TestClient) -> None:
     assert send(client, "/stop")[1]["text"] == "stopped"
 

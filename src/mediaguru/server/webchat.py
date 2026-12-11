@@ -480,20 +480,31 @@ class Chat:
             return
         table = "| When | Post |\n|---|---|\n" + "\n".join(f"| {i.when:%Y-%m-%d %H:%M} | `{i.post}` |" for i in plan)
 
-        def waiting(item: ScheduledPost) -> None:
-            s.say("system", f"{'validating' if dry else 'waiting for'} {item.when:%Y-%m-%d %H:%M} `{item.post}`")
+        def starting(item: ScheduledPost) -> None:
+            s.say("system", f"{'validating' if dry else 'drafting'} {item.when:%Y-%m-%d %H:%M} `{item.post}`")
 
         def done(result: ScheduledResult) -> None:
-            if result.error or result.run is None:
-                s.say("error", f"`{result.item.post}` failed: {result.error or 'no result'}")
+            if result.error:
+                s.say("error", f"`{result.item.post}` failed: {result.error}")
                 return
-            s.say("assistant", f"**{result.item.post}** at {result.item.when:%H:%M}")
-            s.messages[-1]["drafts"] = [draft_view(d) for d in result.run.drafts]
-            self.results_message(s, result.run.results, warning=result.warning)
+            saved = result.saved
+            if saved is None:  # a dry run: the drafts and their validation
+                s.say("assistant", f"**{result.item.post}** at {result.item.when:%H:%M}")
+                s.messages[-1]["drafts"] = [draft_view(d) for d, _ in result.results]
+                self.results_message(s, result.results, warning=result.warning)
+                return
+            s.say(
+                "assistant", f"**{saved.subject}** saved for {saved.when:%Y-%m-%d %H:%M}; `run_scheduler` publishes it"
+            )
+            s.messages[-1]["drafts"] = [draft_view(d) for d in saved.drafts]
+            if result.warning:
+                s.say("error", f"warning: {result.warning}")
 
         async def background() -> None:
             try:
-                run = await service.arun(days, plan=plan, dry_run=dry, thread=s.thread, on_wait=waiting, on_result=done)
+                run = await service.arun(
+                    days, plan=plan, dry_run=dry, thread=s.thread, on_start=starting, on_result=done
+                )
                 s.say("assistant", f"scheduler finished: {sum(r.ok for r in run.results)}/{len(run.plan)} posts OK")
             except asyncio.CancelledError:
                 s.say("system", "scheduler stopped: the posts not yet due were cancelled")

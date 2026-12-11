@@ -84,11 +84,18 @@ async def run_due(
     """
     out: list[DueResult] = []
     for post in store.due(now()):
-        if not store.claim(post):
+        try:
+            if not store.claim(post):
+                continue
+        except (OSError, MediaGuruError):
+            logger.exception("cannot claim scheduled post %s; skipping it", post.id)
             continue
         results, error, warning = await _publish(mg, post)
         result = DueResult(post, results, error, warning)
-        store.finish(post, ok=result.ok, results=[r.to_dict() for r in results])
+        try:
+            store.finish(post, ok=result.ok, results=[r.to_dict() for r in results])
+        except (OSError, MediaGuruError):
+            logger.exception("cannot record the outcome of scheduled post %s", post.id)
         out.append(result)
     return out
 
@@ -116,7 +123,11 @@ async def run_forever(  # noqa: PLR0913
     """
     done = 0
     while rounds is None or done < rounds:
-        results = await run_due(mg, store, now=now)
+        try:
+            results = await run_due(mg, store, now=now)
+        except Exception:  # noqa: BLE001
+            logger.exception("scheduled posts check failed; trying again next round")
+            results = []
         done += 1
         if on_round is not None:
             try:

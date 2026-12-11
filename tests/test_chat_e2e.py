@@ -22,7 +22,7 @@ import logging
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -636,6 +636,96 @@ def test_post_asks_first_and_a_no_sends_nothing(bench: Bench) -> None:
     assert "Publish 4 posts (2 LinkedIn, 2 X)?" in res.output
     assert bench.mg.calls == []
     assert bench.llm.instructions == ["market risk"]  # the "n" was the answer, not a new instruction
+
+
+def _next_time(post: SavedPost, hour: int, minute: int, before: datetime, after: datetime) -> bool:
+    """``post.when`` is the next HH:MM after the moment the command ran (today, or tomorrow when already past)."""
+    return (post.when.hour, post.when.minute) == (hour, minute) and before < post.when <= after + timedelta(days=1)
+
+
+def test_schedule_command_saves_and_sends_nothing(bench: Bench) -> None:
+    before = datetime.now()  # noqa: DTZ005
+    res = ok(bench.chat("/write market risk", "/schedule 14:30"))
+    after = datetime.now()  # noqa: DTZ005
+    assert bench.mg.calls == []  # no apost / post / thread, no dry-run either
+    [post] = bench.saved()
+    assert post.subject == "market risk"
+    assert _next_time(post, 14, 30, before, after)
+    assert [(d.platform, d.language) for d in post.drafts] == [
+        ("linkedin", "pt-BR"),
+        ("x", "pt-BR"),
+        ("linkedin", "en-US"),
+        ("x", "en-US"),
+    ]
+    assert post.drafts[1].text.startswith("Post 2 (x pt-BR) about market risk")
+    assert f"saved for {post.when:%Y-%m-%d %H:%M}: market risk" in res.output
+    assert "waiting" not in res.output
+    assert bench.llm.instructions == ["market risk"]
+
+
+def test_schedule_with_filter_saves_only_the_selection(bench: Bench) -> None:
+    ok(bench.chat("/write market risk", "/schedule x en-US 14:30"))
+    assert bench.mg.calls == []
+    [post] = bench.saved()
+    assert [(d.platform, d.language) for d in post.drafts] == [("x", "en-US")]
+
+
+def test_schedule_keeps_the_thread_parts(bench: Bench) -> None:
+    ok(bench.chat("/thread on", "/write market risk", "/schedule x pt-BR 07:05"))
+    [post] = bench.saved()
+    [draft] = post.drafts
+    assert draft.thread
+    assert len(draft.parts) == 3
+    assert bench.mg.calls == []
+
+
+def test_publish_prompt_hhmm_answer_saves(bench: Bench) -> None:
+    before = datetime.now()  # noqa: DTZ005
+    res = ok(bench.chat("/write market risk", "/post", "n", "09:00"))
+    after = datetime.now()  # noqa: DTZ005
+    assert "Schedule 4 posts (2 LinkedIn, 2 X)? [HH:MM]" in res.output
+    assert bench.mg.calls == []
+    [post] = bench.saved()
+    assert _next_time(post, 9, 0, before, after)
+    assert post.subject == "market risk"
+    assert len(post.drafts) == 4
+    assert bench.llm.instructions == ["market risk"]  # "n" and "09:00" were answers
+
+
+def test_publish_prompt_non_time_answer_saves_nothing(bench: Bench) -> None:
+    res = ok(bench.chat("/write market risk", "/post", "n", "after lunch"))
+    assert bench.mg.calls == []
+    assert bench.saved() == []
+    assert "saved for" not in res.output
+
+
+def test_arxiv_hhmm_answer_saves_the_paper_and_blacklists_it(bench: Bench) -> None:
+    res = ok(bench.chat("/arxiv", "n", "19:00", "/arxiv dry"))
+    assert bench.mg.sent == []
+    [post] = bench.saved()
+    assert post.subject.startswith(f"Paper {FIRST} on factor momentum")
+    assert (post.when.hour, post.when.minute) == (19, 0)
+    assert bench.blacklisted() == [FIRST]  # saved = taken: the next /arxiv offers the other papers
+    assert bench.llm.menus[1] == [SECOND, THIRD]
+    assert f"{FIRST} added to the blacklist" in squash(res)
+
+
+def test_arxiv_saved_but_blacklist_unwritable_is_a_warning(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(_self: Blacklist, _article: object) -> None:
+        raise ConfigError("cannot write the arXiv blacklist: disk full")
+
+    monkeypatch.setattr(Blacklist, "add", refuse)
+    res = ok(bench.chat("/arxiv", "n", "19:00"))
+    assert len(bench.saved()) == 1  # the post is saved either way
+    assert "warning: saved, but cannot write the arXiv blacklist: disk full" in errs(res)
+    assert "added to the blacklist" not in res.output
+
+
+def test_publish_prompt_end_of_input_at_the_time_question_saves_nothing(bench: Bench) -> None:
+    res = bench.invoke(["chat"], "/write market risk\n/post\nn\n")
+    assert res.exit_code == 0, res.output
+    assert bench.mg.calls == []
+    assert bench.saved() == []
 
 
 def test_dry_validates_everything_and_sends_nothing(bench: Bench) -> None:

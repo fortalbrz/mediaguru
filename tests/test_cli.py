@@ -575,29 +575,101 @@ def test_schedule_args_invalid(tokens: list[str]) -> None:
     assert cli._schedule_args(tokens, datetime(2026, 12, 11, 10, 0)) is None
 
 
-def test_chat_schedule_waits_then_posts(monkeypatch: pytest.MonkeyPatch) -> None:
-    waited: list[datetime] = []
-    monkeypatch.setattr(cli, "_wait_until", waited.append)
-    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule x pt-BR 23:59\n/quit\n")
-    assert res.exit_code == 0
-    assert len(waited) == 1
-    assert chat_posts() == [("x pt", "x")]
+def _pending(tmp_path: Path) -> list[Any]:
+    """The posts saved for later under ``<data_dir>/scheduled`` (the tests' data dir is ``tmp_path``)."""
+    from mediaguru.scheduled_posts import ScheduledStore
+
+    return ScheduledStore(tmp_path).pending()
 
 
-def test_chat_schedule_cancelled_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    def interrupt(_: datetime) -> None:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(cli, "_wait_until", interrupt)
-    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule 23:59\n/quit\n")
+def test_chat_schedule_saves_the_selection_and_sends_nothing(tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/schedule x pt-BR 23:59\n/quit\n")
+    assert res.exit_code == 0, res.output
     assert chat_posts() == []
-    assert "cancelled" in res.output
+    [post] = _pending(tmp_path)
+    assert [(d.platform, d.language, d.text) for d in post.drafts] == [("x", "pt-BR", "x pt")]
+    assert post.subject == "risk"
+    assert (post.when.hour, post.when.minute) == (23, 59)
+    assert f"saved for {post.when:%Y-%m-%d %H:%M}: risk" in res.output
+    assert "Publish" not in res.output  # saving is not publishing: nothing to confirm
 
 
-def test_chat_schedule_bad_time_shows_usage() -> None:
+def test_chat_schedule_attaches_the_chat_image(tmp_path: Path) -> None:
+    pic = tmp_path / "pic.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\n")
+    res = runner.invoke(cli.app, ["chat"], input=f"/write risk\n/image {pic}\n/schedule 23:59\n/quit\n")
+    assert res.exit_code == 0, res.output
+    [post] = _pending(tmp_path)
+    assert post.has_image
+    assert post.alt is None
+    assert len(post.drafts) == 4
+
+
+def test_chat_schedule_before_any_draft_or_with_no_match_saves_nothing(tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/schedule 23:59\n/write risk\n/schedule es-ES 23:59\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "nothing drafted" in res.output
+    assert "no draft matches" in res.output
+    assert _pending(tmp_path) == []
+
+
+def test_chat_schedule_refuses_flagged_drafts(tmp_path: Path) -> None:
+    FakeSession.result = _drafts(bad=True)
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/schedule 23:59\n/quit\n")
+    assert "too long" in res.output
+    assert _pending(tmp_path) == []
+
+
+def test_schedule_subject_without_a_write_is_the_start_of_the_first_draft(tmp_path: Path) -> None:
+    drafts = [Draft("linkedin", None, "a" * 100, 100, 3000), Draft("x", None, "b", 1, 280)]
+    mg = FakeMG(Settings(env={}, data_dir=tmp_path))
+    at = datetime(2030, 1, 1, 9, 0)
+    assert cli._publish_drafts(mg, drafts, [], dry_run=False, yes=False, image=cli._ChatImage(), at=at) is True  # type: ignore[arg-type]
+    [post] = _pending(tmp_path)
+    assert post.subject == "a" * 80
+    assert post.when == at
+
+
+def test_chat_schedule_save_failure_is_one_red_line_and_the_chat_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mediaguru.scheduled_posts import ScheduledStore
+
+    def broken(*_a: object, **_k: object) -> None:
+        raise PermissionError("disk is read-only")
+
+    monkeypatch.setattr(ScheduledStore, "add", broken)
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/schedule 23:59\n/help\n/quit\n", catch_exceptions=False)
+    assert res.exit_code == 0, res.output
+    assert "cannot save the post: disk is read-only" in res.output
+    assert "/post [x|linkedin] [lang ...]" in res.output  # /help answered afterwards
+
+
+def test_schedule_invalid_time_still_prints_usage(tmp_path: Path) -> None:
     res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule x\n/quit\n")
     assert "usage: /schedule" in res.output
     assert chat_posts() == []
+    assert _pending(tmp_path) == []
+
+
+def test_publish_prompt_hhmm_answer_saves(tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/post x\nn\n09:00\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Schedule 2 posts (0 LinkedIn, 2 X)? [HH:MM]" in res.output
+    assert chat_posts() == []
+    [post] = _pending(tmp_path)
+    assert [d.text for d in post.drafts] == ["x pt", "x en"]
+    assert (post.subject, post.when.hour, post.when.minute) == ("risk", 9, 0)
+    assert FakeSession.instructions == ["risk"]  # the answers were not taken as instructions
+
+
+@pytest.mark.parametrize("answer", ["later", "", "25:00"])
+def test_publish_prompt_non_time_answer_saves_nothing(tmp_path: Path, answer: str) -> None:
+    res = runner.invoke(cli.app, ["chat"], input=f"/write risk\n/post\nn\n{answer}\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert chat_posts() == []
+    assert _pending(tmp_path) == []
+    assert "saved for" not in res.output
 
 
 def test_chat_dry_validates_only() -> None:
@@ -1087,6 +1159,30 @@ def test_chat_common_topic_confirmation_can_be_declined(fake_topic: type[FakeCom
     assert "OK" not in res.output
 
 
+def test_pipeline_confirm_hhmm_saves_with_image(
+    fake_topic: type[FakeCommonTopic], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pic = tmp_path / "made.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    async def fake_image(settings: object, drafts: list[Draft]) -> PostImage | None:
+        await asyncio.sleep(0)
+        return PostImage(pic, "a chart")
+
+    monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=True, data_dir=tmp_path))
+    monkeypatch.setattr(cli, "try_make_image", fake_image)
+    res = runner.invoke(cli.app, ["chat"], input="/common_topic\nn\n09:00\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "OK" not in res.output  # nothing was published
+    [post] = _pending(tmp_path)
+    assert post.has_image
+    assert post.alt == "a chart"
+    assert post.subject == "market risk"
+    assert len(post.drafts) == 4
+    assert (post.when.hour, post.when.minute) == (9, 0)
+    assert f"saved for {post.when:%Y-%m-%d %H:%M}: market risk" in res.output
+
+
 def test_chat_common_topic_dry_never_asks(fake_topic: type[FakeCommonTopic]) -> None:
     res = runner.invoke(cli.app, ["chat"], input="/common_topic dry\n/quit\n")
     assert res.exit_code == 0, res.output
@@ -1332,6 +1428,15 @@ def test_chat_resume_confirmation_can_be_declined(fake_resume: type[FakeResume])
     assert "Publish 4 posts" in res.output
     assert "nothing sent" in res.output
     assert "OK" not in res.output
+
+
+def test_chat_resume_hhmm_answer_saves_under_the_document_title(fake_resume: type[FakeResume], tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat"], input=f"/resume {X_LINK}\nn\n18:15\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "OK" not in res.output
+    [post] = _pending(tmp_path)
+    assert (post.subject, post.when.hour, post.when.minute) == ("Quant models", 18, 15)
+    assert not post.has_image  # [llm] image is off
 
 
 @pytest.mark.parametrize("line", [f"/resume dry {X_LINK}", f"/resume {X_LINK} dry", f"/resume {X_LINK} DRY"])

@@ -16,11 +16,10 @@ import logging
 import os
 import re
 import sys
-import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, TypeVar
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
 
 import typer
 from rich import box
@@ -50,6 +49,9 @@ from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
 from mediaguru.images import IMAGE_RULES
 from mediaguru.models import PostResult, Report, Visibility
 from mediaguru.pipelines.publishing import PostImage, try_make_image
+
+if TYPE_CHECKING:
+    from mediaguru.scheduled_posts import SavedPost
 
 F = TypeVar("F", bound=Callable[..., Any])
 
@@ -247,7 +249,7 @@ CHAT_COMMANDS = (
     ),
     (
         "/schedule [x|linkedin] [lang ...] HH:MM",
-        "like /post, but waits and publishes at HH:MM (24h, local; tomorrow if already past); Ctrl+C cancels",
+        "save the drafts to publish at HH:MM; run_scheduler sends them (24h, local; tomorrow if already past)",
     ),
     ("/dry [x|linkedin] [lang ...]", "validate against the platforms, send nothing"),
     (
@@ -419,39 +421,62 @@ def _schedule_args(tokens: list[str], now: datetime | None = None) -> tuple[list
     return tokens[:-1], when
 
 
-def _wait_until(when: datetime) -> None:
-    """Block until ``when`` (short sleeps, so a suspended machine or a clock change is noticed)."""
-    while (remaining := (when - datetime.now()).total_seconds()) > 0:  # noqa: DTZ005
-        time.sleep(min(remaining, 30.0))
+def _save_for_later(
+    mg: MediaGuru, drafts: Sequence[Draft], when: datetime, *, subject: str, image: PostImage | None
+) -> SavedPost:
+    """Save the drafts (and a copy of the image) for ``run_scheduler`` to publish at ``when``; sends nothing.
 
+    The CLI's one place that writes the scheduled-posts store.
 
-def _wait_for_slot(at: datetime, count: int) -> bool:
-    """Announce and wait for ``at``; False (nothing to send) when Ctrl+C cancels the wait."""
-    out.print(f"[cyan]waiting for {at:%Y-%m-%d %H:%M}[/cyan] to publish {count} post(s) (Ctrl+C cancels)")
-    try:
-        _wait_until(at)
-    except KeyboardInterrupt:
-        err.print("[yellow]scheduled post cancelled: nothing was sent[/yellow]")
-        return False
-    out.print("[cyan]time reached, publishing...[/cyan]")
-    return True
-
-
-def _confirm_or_schedule(count: int, linkedin: int) -> bool:
-    """Ask "Publish N posts?"; on no, ask for an HH:MM to publish at instead (anything else ends the command).
+    Args:
+        mg: The client (its ``settings.data_dir`` holds the store).
+        drafts: The drafts to publish; at least one.
+        when: Naive local time at which to publish.
+        subject: What the post is about.
+        image: Attached to every post.
 
     Returns:
-        True when the posts should go out now: confirmed, or scheduled and the time has been reached.
+        The saved post.
+
+    Raises:
+        ConfigError: The post could not be written (disk full, read-only folder, image gone...).
     """
-    counts = f"{count} posts ({linkedin} LinkedIn, {count - linkedin} X)"
+    try:
+        saved = _scheduled_store(mg.settings).add(
+            when, subject, drafts, image=image.path if image else None, alt=(image.alt or None) if image else None
+        )
+    except OSError as exc:
+        raise ConfigError(f"cannot save the post: {exc}") from exc  # noqa: TRY003
+    out.print(Text(f"saved for {when:%Y-%m-%d %H:%M}: {subject}", style="green"), soft_wrap=True)
+    return saved
+
+
+ConfirmAnswer = Literal["now", "saved", "no"]
+
+
+def _confirm_or_schedule(
+    mg: MediaGuru, drafts: Sequence[Draft], *, subject: str, image: PostImage | None
+) -> ConfirmAnswer:
+    """Ask "Publish N posts?"; on no, ask for an HH:MM and save the drafts for then (anything else saves nothing).
+
+    Returns:
+        ``"now"`` to publish now (only this one publishes), ``"saved"`` when saved for later, ``"no"`` otherwise.
+
+    Raises:
+        ConfigError: The answer was a time but the post could not be saved.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    linkedin = sum(d.platform == "linkedin" for d in drafts)
+    counts = f"{len(drafts)} posts ({linkedin} LinkedIn, {len(drafts) - linkedin} X)"
     try:
         if typer.confirm(f"Publish {counts}?"):
-            return True
+            return "now"
         answer = typer.prompt(f"Schedule {counts}? [HH:MM]", default="", show_default=False).strip()
     except typer.Abort:
-        return False
-    parsed = _schedule_args([answer]) if answer else None
-    return parsed is not None and _wait_for_slot(parsed[1], count)
+        return "no"
+    if (parsed := _schedule_args([answer]) if answer else None) is None:
+        return "no"
+    _save_for_later(mg, drafts, parsed[1], subject=subject, image=image)
+    return "saved"
 
 
 def _publish_drafts(  # noqa: PLR0911, PLR0912, PLR0913
@@ -463,11 +488,17 @@ def _publish_drafts(  # noqa: PLR0911, PLR0912, PLR0913
     yes: bool,
     image: _ChatImage,
     at: datetime | None = None,
+    subject: str = "",
 ) -> bool:
     """Publish (or validate) the selected drafts, one post each; True when nothing failed.
 
-    With ``at`` the confirmed posts wait in the foreground until that time (Ctrl+C cancels them).
-    """
+    With ``at`` (``/schedule``) the selected drafts are saved for ``run_scheduler`` to publish then; nothing is sent.
+    An HH:MM answer to the "Schedule?" question saves them the same way. ``subject`` names the saved post (the
+    ``/write`` argument); empty means the start of the first draft.
+
+    Raises:
+        ConfigError: The drafts were to be saved but could not be.
+    """  # ruff: ignore[docstring-extraneous-exception]
     if not drafts:
         out.print("[yellow]nothing drafted yet: describe the post first[/yellow]")
         return True
@@ -480,18 +511,12 @@ def _publish_drafts(  # noqa: PLR0911, PLR0912, PLR0913
             err.print(f"[red]{d.platform} {d.language or ''}: {escape('; '.join(d.problems))}[/red]")
         err.print("[red]nothing sent: ask the LLM to shorten those posts first[/red]")
         return True
-    li = sum(d.platform == "linkedin" for d in chosen)
-    if at and not dry_run:
-        when = f"{at:%Y-%m-%d %H:%M}"
-        question = f"Publish {len(chosen)} posts ({li} LinkedIn, {len(chosen) - li} X) at {when}?"
-        try:
-            if not (yes or typer.confirm(question)):
-                return True
-        except typer.Abort:
-            return True
-        if not _wait_for_slot(at, len(chosen)):
-            return False
-    elif not (dry_run or yes) and not _confirm_or_schedule(len(chosen), li):
+    subject = subject or drafts[0].text[:80]
+    post_image = PostImage(image.path, image.alt or "") if image.path else None
+    if at is not None:
+        _save_for_later(mg, chosen, at, subject=subject, image=post_image)
+        return True
+    if not (dry_run or yes) and _confirm_or_schedule(mg, chosen, subject=subject, image=post_image) != "now":
         return True
     ok = True
     for d in chosen:
@@ -540,12 +565,30 @@ async def _auto_image(settings: Settings, drafts: list[Draft], *, dry_run: bool)
     return got
 
 
-def _confirmer(*, yes: bool) -> Callable[[Any], bool]:
-    """The "Publish N posts?" question of the pipelines (a run object with ``drafts``); ``yes`` always agrees."""
+def _confirmer(
+    *,
+    yes: bool,
+    mg: MediaGuru,
+    subject: str,
+    image: PostImage | None,
+    after_save: Callable[[], None] | None = None,
+) -> Callable[[Any], bool]:
+    """The "Publish N posts?" question of the pipelines (a run object with ``drafts``); ``yes`` always agrees.
+
+    An HH:MM answer saves ``run.drafts`` with ``subject`` and ``image`` for ``run_scheduler`` and publishes nothing
+    now; ``after_save`` then runs (``/arxiv`` and ``/github`` blacklist what was saved, so it is not picked again).
+    """
 
     def confirm(run: Any) -> bool:
-        li = sum(d.platform == "linkedin" for d in run.drafts)
-        return yes or _confirm_or_schedule(len(run.drafts), li)
+        if yes:
+            return True
+        answer = _confirm_or_schedule(mg, run.drafts, subject=subject, image=image)
+        if answer == "saved" and after_save is not None:
+            try:
+                after_save()
+            except MediaGuruError as exc:  # the post is saved either way: a stale blacklist is a warning
+                err.print(f"[yellow]warning: saved, but {escape(str(exc))}[/yellow]", highlight=False)
+        return answer == "now"
 
     return confirm
 
@@ -572,7 +615,8 @@ def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bo
             prepared = CommonTopicRun(topic, await service.draft(topic, thread=thread, trend=found), trend=found)
         _show_drafts(prepared.drafts)
         image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
-        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes), image=image)
+        confirm = _confirmer(yes=yes, mg=mg, subject=topic, image=image)
+        return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
     ok = True
@@ -598,8 +642,6 @@ def _arxiv_command(mg: MediaGuru, *, dry_run: bool, yes: bool, link: str | None 
 
     service = ArxivResumePost(mg)
 
-    confirm = _confirmer(yes=yes)
-
     async def go() -> ArxivRun:
         with out.status("[cyan]searching arXiv, reading the paper, writing the posts...[/cyan]", spinner="dots"):
             prepared = await service.prepare(link)
@@ -621,6 +663,12 @@ def _arxiv_command(mg: MediaGuru, *, dry_run: bool, yes: bool, link: str | None 
         )
         _show_drafts(prepared.drafts)
         image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
+
+        def blacklist() -> None:
+            service.blacklist.add(a)
+            out.print(f"[green]{a.id} added to the blacklist[/green] ({service.blacklist.path})", highlight=False)
+
+        confirm = _confirmer(yes=yes, mg=mg, subject=a.title, image=image, after_save=blacklist)
         return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
@@ -669,7 +717,8 @@ def _resume_command(mg: MediaGuru, *, link: str, dry_run: bool, yes: bool, threa
         )
         _show_drafts(prepared.drafts)
         image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
-        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes), image=image)
+        confirm = _confirmer(yes=yes, mg=mg, subject=doc.title or doc.link, image=image)
+        return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
     ok = True
@@ -731,7 +780,13 @@ def _github_command(mg: MediaGuru, *, target: str, trend: bool, dry_run: bool, y
         )
         _show_drafts(prepared.drafts)
         image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
-        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes), image=image)
+
+        def blacklist() -> None:
+            service.blacklist.add(repo)
+            out.print(f"[green]{escape(repo.full_name)} added to the blacklist[/green]", highlight=False)
+
+        confirm = _confirmer(yes=yes, mg=mg, subject=repo.full_name, image=image, after_save=blacklist)
+        return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
     ok = True
@@ -905,15 +960,18 @@ def chat(  # ruff: ignore[too-many-branches]
                         last = subject
                     except MediaGuruError as exc:
                         _error(exc)
-            elif cmd in {"/post", "/dry"}:
-                all_ok = _publish_drafts(mg, drafts, tokens, dry_run=cmd == "/dry", yes=yes, image=image) and all_ok
-            elif cmd == "/schedule":
-                if (when := _schedule_args(tokens)) is None:
+            elif cmd in {"/post", "/dry", "/schedule"}:
+                when = _schedule_args(tokens) if cmd == "/schedule" else (tokens, None)
+                if when is None:
                     err.print("[red]usage: /schedule \\[x|linkedin] \\[lang ...] HH:MM (for example 14:30)[/red]")
-                else:
-                    all_ok = (
-                        _publish_drafts(mg, drafts, when[0], dry_run=False, yes=yes, image=image, at=when[1]) and all_ok
+                    continue
+                try:
+                    sent = _publish_drafts(
+                        mg, drafts, when[0], dry_run=cmd == "/dry", yes=yes, image=image, at=when[1], subject=last
                     )
+                    all_ok = sent and all_ok
+                except MediaGuruError as exc:
+                    _error(exc)
             elif cmd in {"/arxiv", "/resume", "/common_topic"} and (parsed := _pipeline_args(cmd, tokens)) is None:
                 usage = {"/arxiv": " \\[dry] \\[LINK]", "/resume": " \\[dry] URI"}.get(cmd, " \\[dry] \\[trend]")
                 err.print(f"[red]usage: {escape(cmd)}{usage}[/red]")

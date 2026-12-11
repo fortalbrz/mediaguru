@@ -1702,6 +1702,71 @@ def schedule_run(
         out.print("stopped")
 
 
+# ------------------------------------------------------- scheduled posts (saved on disk)
+
+
+def _scheduled_store(settings: Settings) -> Any:
+    """The on-disk store of scheduled posts (lazy import)."""
+    from mediaguru.scheduled_posts import ScheduledStore  # noqa: PLC0415
+
+    return ScheduledStore(settings.data_dir)
+
+
+@app.command("scheduled_list")
+@_guard
+def scheduled_list(ctx: typer.Context) -> None:
+    """List the saved posts that are waiting, soonest first."""
+    posts = _scheduled_store(_settings(ctx)).pending()
+    if _json(ctx):
+        _emit([{"id": p.id, "when": p.when.isoformat(), "subject": p.subject, "image": p.has_image} for p in posts])
+        return
+    if not posts:
+        out.print("no scheduled posts")
+        return
+    table = Table("When", "Subject", "Image")
+    for p in posts:
+        table.add_row(f"{p.when:%Y-%m-%d %H:%M}", Text(p.subject), "yes" if p.has_image else "no")
+    out.print(table)
+
+
+def _show_due(results: list[Any]) -> None:
+    """Print one line per post a scheduler round published."""
+    for r in results:
+        platforms = ", ".join(dict.fromkeys(d.platform for d in r.post.drafts))
+        line = Text("OK" if r.ok else "FAILED", style="green" if r.ok else "red")
+        line.append(f"  {r.post.subject}  ({platforms})", style="default")
+        if r.error:
+            line.append(f"  {r.error}", style="red")
+        if r.warning:
+            line.append(f"  {r.warning}", style="yellow")
+        out.print(line)
+
+
+@app.command("run_scheduler")
+@_guard
+def run_scheduler(
+    ctx: typer.Context,
+    *,
+    once: Annotated[bool, typer.Option("--once", help="Publish what is due and exit.")] = False,
+) -> None:
+    """Publish the saved posts when their time comes (once, or keep running until Ctrl+C)."""
+    from mediaguru.pipelines.scheduled_runner import CHECK_SECONDS, run_due, run_forever  # noqa: PLC0415
+
+    settings = _settings(ctx)
+    mg = _mg(ctx, settings)
+    store = _scheduled_store(settings)
+    if once:
+        done = asyncio.run(run_due(mg, store))
+        _show_due(done)
+        _exit_for(all(r.ok for r in done))
+        return
+    out.print(f"checking every {int(CHECK_SECONDS // 60)} minutes (Ctrl+C stops)")
+    try:
+        asyncio.run(run_forever(mg, store, interval=CHECK_SECONDS, on_round=_show_due))
+    except KeyboardInterrupt:
+        out.print("stopped")
+
+
 # ---------------------------------------------------------------------- serve
 
 

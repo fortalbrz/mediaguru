@@ -114,6 +114,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
   history [-n 20]
   schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]     (the queue of one-off future posts)
   schedule list [--status S] | schedule cancel ID | schedule run [--once] [--interval 30]
+  scheduled_list | run_scheduler [--once]     (commands "scheduled list" and "run scheduler"; posts saved on disk by the chat; run_scheduler checks every 10 minutes and publishes the due ones)
   serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
   config show (also: mediaguru/pyllmrouter versions, LLM and image provider/model) | config init [--path config.toml]         (init never overwrites)
   init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the

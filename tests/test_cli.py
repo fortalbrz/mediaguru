@@ -1869,3 +1869,96 @@ def test_chat_free_text_never_drafts(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_chat_write_needs_a_subject() -> None:
     res = runner.invoke(cli.app, ["chat"], input="/write\n/quit\n")
     assert "usage: /write SUBJECT" in res.output
+
+
+# -- scheduled_list and run_scheduler (posts saved on disk) ---------------------------------------------------
+
+
+class FakeAsyncMG(FakeMG):
+    """``FakeMG`` that can also publish through ``apost`` (what the on-disk runner calls)."""
+
+    async def apost(self, text: str, media: Any = None, **kw: Any) -> Report:
+        FakeMG.calls.append(("apost", (text, media), kw))
+        return Report(tuple(self._result(p, dry_run=kw.get("dry_run", False)) for p in kw["to"]))
+
+
+def _store(tmp_path: Path) -> Any:
+    from mediaguru.scheduled_posts import ScheduledStore  # noqa: PLC0415
+
+    return ScheduledStore(tmp_path)
+
+
+def _saved(tmp_path: Path, when: datetime, subject: str, *, image: Path | None = None) -> None:
+    _store(tmp_path).add(when, subject, [Draft("x", "en", f"text {subject}", 10, 280, ())], image=image, alt="alt")
+
+
+def test_scheduled_list_chronological_with_image_column(tmp_path: Path) -> None:
+    pic = tmp_path / "pic.png"
+    pic.write_bytes(b"png")
+    _saved(tmp_path, datetime(2099, 1, 3, 9, 0), "third [bold]")  # noqa: DTZ001
+    _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "first", image=pic)  # noqa: DTZ001
+    _saved(tmp_path, datetime(2099, 1, 2, 9, 0), "second")  # noqa: DTZ001
+    res = run("scheduled_list")
+    assert res.exit_code == 0
+    lines = [ln for ln in res.output.splitlines() if "2099-" in ln]
+    assert len(lines) == 3
+    for line, (subject, image) in zip(lines, [("first", "yes"), ("second", "no"), ("third [bold]", "no")], strict=True):
+        cells = [c.strip() for c in line.strip("│ ").split("│")]
+        assert cells[1:] == [subject, image]
+    assert "2099-01-01 09:00" in lines[0]
+
+
+def test_scheduled_list_empty() -> None:
+    res = run("scheduled_list")
+    assert res.exit_code == 0
+    assert "no scheduled posts" in res.output
+
+
+def test_scheduled_list_json(tmp_path: Path) -> None:
+    pic = tmp_path / "pic.png"
+    pic.write_bytes(b"png")
+    _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "first", image=pic)  # noqa: DTZ001
+    [row] = json.loads(run("--json", "scheduled_list").output)
+    assert set(row) == {"id", "when", "subject", "image"}
+    assert row["subject"] == "first"
+    assert row["image"] is True
+    assert row["when"].startswith("2099-01-01T09:00")
+
+
+def test_run_scheduler_once_publishes_due_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
+    _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "past one")  # noqa: DTZ001
+    _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "future one")  # noqa: DTZ001
+    res = run("run_scheduler", "--once")
+    assert res.exit_code == 0
+    assert "OK" in res.output
+    assert "past one" in res.output
+    assert [c[1][0] for c in FakeMG.calls if c[0] == "apost" and not c[2]["dry_run"]] == ["text past one"]
+    listing = run("scheduled_list").output
+    assert "future one" in listing
+    assert "past one" not in listing
+
+
+def test_run_scheduler_once_failure_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
+    FakeMG.fail = {"x"}
+    _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "doomed")  # noqa: DTZ001
+    res = run("run_scheduler", "--once")
+    assert res.exit_code == 1
+    assert "FAILED" in res.output
+
+
+def test_run_scheduler_loop_uses_ten_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_forever(_mg: object, _store: object, *, interval: float, on_round: Any = None, **_kw: Any) -> None:  # ruff: ignore[unused-async]
+        seen["interval"] = interval
+        seen["on_round"] = on_round
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.run_forever", fake_forever)
+    res = run("run_scheduler")
+    assert res.exit_code == 0
+    assert seen["interval"] == pytest.approx(600.0)
+    assert "checking every 10 minutes" in res.output
+    assert "stopped" in res.output

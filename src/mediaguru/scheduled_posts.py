@@ -3,17 +3,23 @@
 Layout under ``<data_dir>/scheduled/``: ``<id>.json`` (waiting), ``<id>.running`` (claimed by a runner),
 ``done/<id>.json`` (finished, with the outcome) and ``images/<id><suffix>`` (a private copy of the image). A post is
 claimed by an atomic rename, so two runners can never publish the same post.
+
+A file is read as the user may have edited it: the id is its file name (a copy whose stored ``id`` differs is skipped),
+an aware ``when``/``created`` is converted to naive local time, the image must be a bare name inside ``images/`` and a
+UTF-8 BOM is accepted. A file that breaks a rule is logged and skipped, never half-read.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import shutil
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from mediaguru.drafting import Draft
@@ -56,6 +62,28 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+def _local(value: datetime) -> datetime:
+    """``value`` as naive local time (a hand-edited ``...Z`` or ``+01:00`` is converted, not compared as is)."""
+    return value.astimezone().replace(tzinfo=None) if value.tzinfo is not None else value
+
+
+def _checked_id(post_id: str) -> str:
+    """``post_id`` when it can only name a file of the store folder; ValueError otherwise."""
+    if not _is_bare_name(post_id):
+        raise ValueError(f"post id {post_id!r} is not a plain file name")  # noqa: EM102, TRY003
+    return post_id
+
+
+def _is_bare_name(name: object) -> bool:
+    """True for a plain file name: no folder, drive, ``.`` or ``..``."""
+    return (
+        isinstance(name, str)
+        and name not in {"", ".", ".."}
+        and not any(c in name for c in "/\\:")
+        and Path(name).name == name
+    )
 
 
 def _draft_from_dict(data: dict[str, object]) -> Draft:
@@ -126,18 +154,40 @@ class ScheduledStore:
         return post
 
     def _load(self, path: Path) -> SavedPost:
-        """Parse one post file; raises on anything malformed."""
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        """Parse one post file; raises on anything malformed.
+
+        The id is always the file name, so the paths ``claim`` and ``finish`` build stay inside the folder; a file
+        whose stored ``id`` differs (a hand-made copy) is refused rather than taken for the post it was copied from.
+        The image must be a bare file name inside ``images/``.
+        """
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))  # utf-8-sig: Notepad and PowerShell add a BOM
+        post_id = _checked_id(path.stem)
+        if "id" in raw and raw["id"] != post_id:
+            raise ValueError(f'its "id" {raw["id"]!r} is not its file name {post_id!r} (a copy?); fix or remove "id"')  # noqa: EM102, TRY003
         image = raw.get("image")
+        if image is not None and not _is_bare_name(image):
+            raise ValueError(f"image {image!r} must be a file name inside scheduled/images/")  # noqa: EM102, TRY003
         return SavedPost(
-            id=str(raw["id"]),
-            when=datetime.fromisoformat(raw["when"]),
+            id=post_id,
+            when=_local(datetime.fromisoformat(raw["when"])),
             subject=str(raw["subject"]),
             drafts=tuple(_draft_from_dict(d) for d in raw["drafts"]),
             image=self._dir / "images" / image if image else None,
             alt=raw.get("alt"),
-            created=datetime.fromisoformat(raw["created"]),
+            created=_local(datetime.fromisoformat(raw["created"])),
         )
+
+    def _path(self, post: SavedPost, suffix: str, folder: str = "") -> Path:
+        """``<folder>/<id><suffix>`` inside the store.
+
+        Raises:
+            ValidationError: The id would leave the folder.
+        """
+        try:
+            post_id = _checked_id(post.id)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        return self._dir / folder / f"{post_id}{suffix}"
 
     def pending(self) -> list[SavedPost]:
         """Posts still waiting, oldest ``when`` first (ties by creation time); unreadable files are skipped."""  # noqa: E501
@@ -148,6 +198,25 @@ class ScheduledStore:
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 logger.warning("skipping unreadable scheduled post %s: %s", path, exc)
         return sorted(posts, key=lambda p: (p.when, p.created))
+
+    def stale_running(self, older_than: timedelta = timedelta(hours=1)) -> list[Path]:
+        """``.running`` files claimed longer ago than ``older_than``: a runner died (or was stopped) mid-publish.
+
+        Args:
+            older_than: How long a claim may last before it counts as left behind.
+
+        Returns:
+            Their paths, sorted; empty when the folder does not exist.
+        """
+        limit = time.time() - older_than.total_seconds()
+        stale: list[Path] = []
+        for path in sorted(self._dir.glob("*.running")):
+            try:
+                if path.stat().st_mtime <= limit:
+                    stale.append(path)
+            except OSError:  # finished (and removed) while we looked
+                continue
+        return stale
 
     def due(self, now: datetime) -> list[SavedPost]:
         """Pending posts whose time has come.
@@ -168,23 +237,42 @@ class ScheduledStore:
 
         Returns:
             False when someone else already claimed it.
-        """
+
+        Raises:
+            ValidationError: The post id would leave the folder.
+        """  # ruff: ignore[docstring-extraneous-exception]
+        running = self._path(post, ".running")
         try:
-            Path(self._dir / f"{post.id}.json").replace(self._dir / f"{post.id}.running")
+            self._path(post, ".json").replace(running)
         except FileNotFoundError:
             return False
+        with contextlib.suppress(OSError):  # the rename kept the save time: date the claim (see stale_running)
+            running.touch()
         return True
 
-    def finish(self, post: SavedPost, *, ok: bool, results: list[dict[str, object]]) -> None:
+    def finish(  # noqa: PLR0913
+        self,
+        post: SavedPost,
+        *,
+        ok: bool,
+        results: list[dict[str, object]],
+        error: str | None = None,
+        warning: str | None = None,
+    ) -> None:
         """Record the outcome of a claimed post and release the claim.
 
         Args:
             post: The claimed post.
             ok: Whether every draft was published.
             results: One entry per publish attempt.
-        """
+            error: Why nothing (or not everything) was published.
+            warning: A problem that did not stop the post.
+
+        Raises:
+            ValidationError: The post id would leave the folder.
+        """  # ruff: ignore[docstring-extraneous-exception]
         _write_json(
-            self._dir / "done" / f"{post.id}.json",
+            self._path(post, ".json", "done"),
             {
                 "id": post.id,
                 "when": post.when.isoformat(),
@@ -195,7 +283,9 @@ class ScheduledStore:
                 "created": post.created.isoformat(),
                 "ok": ok,
                 "results": results,
+                "error": error,
+                "warning": warning,
                 "finished": datetime.now().isoformat(),  # noqa: DTZ005
             },
         )
-        (self._dir / f"{post.id}.running").unlink(missing_ok=True)
+        self._path(post, ".running").unlink(missing_ok=True)

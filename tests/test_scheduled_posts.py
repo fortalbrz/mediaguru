@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
+import os
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -89,3 +92,157 @@ def test_corrupt_file_is_skipped_with_warning(tmp_path: Path, caplog: pytest.Log
 def test_empty_drafts_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         ScheduledStore(tmp_path).add(WHEN, "s", [])
+
+
+def _edit(path: Path, **changes: object) -> dict[str, object]:
+    """Hand-edit a saved post file (as a user would) and return its new content."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.update(changes)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    return raw
+
+
+@pytest.mark.parametrize("suffix", ["Z", "+00:00", "+05:30"])
+def test_aware_timestamps_are_read_as_local_time(tmp_path: Path, suffix: str) -> None:
+    store = ScheduledStore(tmp_path)
+    good = store.add(WHEN, "good", DRAFTS)
+    edited = store.add(WHEN, "edited", DRAFTS)
+    instant = datetime.fromisoformat(f"2026-12-11T06:30:00{suffix}")
+    _edit(
+        tmp_path / "scheduled" / f"{edited.id}.json",
+        when=f"2026-12-11T06:30:00{suffix}",
+        created=f"2026-12-10T06:30:00{suffix}",
+    )
+    local = instant.astimezone().replace(tzinfo=None)
+    posts = store.pending()
+    assert {p.id for p in posts} == {good.id, edited.id}
+    [loaded] = [p for p in posts if p.id == edited.id]
+    assert loaded.when == local
+    assert loaded.when.tzinfo is None
+    assert loaded.created.tzinfo is None
+    assert [p.id for p in store.due(max(local, WHEN))] == [p.id for p in posts]
+
+
+def test_a_copied_file_is_skipped_and_never_touches_the_original(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = ScheduledStore(tmp_path)
+    original = store.add(WHEN, "original", DRAFTS)
+    folder = tmp_path / "scheduled"
+    copy = folder / "copy.json"
+    copy.write_text((folder / f"{original.id}.json").read_text(encoding="utf-8"), encoding="utf-8")
+    _edit(copy, when=(WHEN - timedelta(hours=3)).isoformat(), subject="copy")
+    with caplog.at_level(logging.WARNING):
+        posts = store.pending()
+    assert [p.id for p in posts] == [original.id]
+    assert "copy.json" in caplog.text
+    for post in store.due(WHEN):
+        assert store.claim(post)
+        store.finish(post, ok=True, results=[])
+    assert copy.exists()  # the copy was never claimed
+    assert sorted(p.name for p in (folder / "done").iterdir()) == [f"{original.id}.json"]
+
+
+def test_a_file_without_an_id_takes_its_file_name(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    folder = tmp_path / "scheduled"
+    raw = json.loads((folder / f"{post.id}.json").read_text(encoding="utf-8"))
+    del raw["id"]
+    (folder / f"{post.id}.json").unlink()
+    (folder / "mine.json").write_text(json.dumps(raw), encoding="utf-8")
+    [loaded] = store.pending()
+    assert loaded.id == "mine"
+    assert store.claim(loaded)
+    assert (folder / "mine.running").exists()
+
+
+def test_an_id_outside_the_folder_is_skipped_and_nothing_outside_is_touched(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    victim = tmp_path / "tokens.json"
+    victim.write_text('{"token": "x"}', encoding="utf-8")
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    _edit(tmp_path / "scheduled" / f"{post.id}.json", id="../tokens")
+    with caplog.at_level(logging.WARNING):
+        assert store.due(WHEN) == []
+    assert "skipping unreadable scheduled post" in caplog.text
+    assert victim.read_text(encoding="utf-8") == '{"token": "x"}'
+    assert not (tmp_path / "tokens.running").exists()
+    assert not (tmp_path / "done").exists()
+
+
+def test_claim_and_finish_refuse_an_id_that_leaves_the_folder(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    evil = dataclasses.replace(post, id="../tokens")
+    with pytest.raises(ValidationError):
+        store.claim(evil)
+    with pytest.raises(ValidationError):
+        store.finish(evil, ok=True, results=[])
+
+
+@pytest.mark.parametrize("image", ["SECRET", "../outside.png", "..", "sub/pic.png", "sub\\pic.png", "C:pic.png"])
+def test_an_image_that_is_not_a_bare_file_name_skips_the_post(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, image: str
+) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("secret", encoding="utf-8")
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    _edit(tmp_path / "scheduled" / f"{post.id}.json", image=str(secret) if image == "SECRET" else image)
+    with caplog.at_level(logging.WARNING):
+        assert store.pending() == []
+    assert "image" in caplog.text
+
+
+def test_a_bare_image_name_resolves_inside_images(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    _edit(tmp_path / "scheduled" / f"{post.id}.json", image="pic.png")
+    [loaded] = store.pending()
+    assert loaded.image == tmp_path / "scheduled" / "images" / "pic.png"
+
+
+def test_a_utf8_bom_is_accepted(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    path = tmp_path / "scheduled" / f"{post.id}.json"
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+    assert [p.id for p in store.pending()] == [post.id]
+
+
+def test_finish_records_the_error_and_the_warning(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)
+    store.finish(post, ok=False, results=[], error="no token", warning="image gone")
+    done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert (done["ok"], done["error"], done["warning"]) == (False, "no token", "image gone")
+
+
+def test_finish_without_error_writes_nulls(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)
+    store.finish(post, ok=True, results=[])
+    done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert done["error"] is None
+    assert done["warning"] is None
+
+
+def test_stale_running_lists_only_old_claims(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    assert store.stale_running() == []  # no folder yet
+    old = store.add(WHEN, "old", DRAFTS)
+    fresh = store.add(WHEN, "fresh", DRAFTS)
+    folder = tmp_path / "scheduled"
+    ago = time.time() - 2 * 3600
+    for post in (old, fresh):
+        os.utime(folder / f"{post.id}.json", (ago, ago))  # saved two hours ago
+    assert store.claim(old)
+    assert store.claim(fresh)
+    os.utime(folder / f"{old.id}.running", (ago, ago))  # claimed two hours ago and never finished
+    assert store.stale_running() == [folder / f"{old.id}.running"]  # fresh: claimed just now, saved long ago
+    assert store.stale_running(timedelta(0)) == sorted(folder.glob("*.running"))

@@ -710,6 +710,13 @@ def test_arxiv_hhmm_answer_saves_the_paper_and_blacklists_it(bench: Bench) -> No
     assert f"{FIRST} added to the blacklist" in squash(res)
 
 
+def test_arxiv_hhmm_answer_does_not_say_nothing_sent(bench: Bench) -> None:
+    res = ok(bench.chat("/arxiv", "n", "19:00"))
+    assert len(bench.saved()) == 1
+    assert "saved for" in res.output
+    assert "nothing sent" not in res.output
+
+
 def test_arxiv_saved_but_blacklist_unwritable_is_a_warning(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse(_self: Blacklist, _article: object) -> None:
         raise ConfigError("cannot write the arXiv blacklist: disk full")

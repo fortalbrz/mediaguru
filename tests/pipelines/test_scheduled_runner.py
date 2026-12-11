@@ -113,12 +113,13 @@ async def test_one_crash_does_not_stop_the_others(tmp_path: Path, publisher: Pub
     store.add(NOW - timedelta(hours=1), "second", [draft("two")])
     publisher.crash_on = {1}
     results = await run_due(None, store, now=clock)  # type: ignore[arg-type]
-    assert results[0].error == "RuntimeError: bug"
+    assert results[0].error == "RuntimeError: bug (some platforms may already have been posted: check the accounts)"
     assert not results[0].ok
     assert results[1].ok
     assert len(publisher.calls) == 2
     done = json.loads((tmp_path / "scheduled" / "done" / f"{first.id}.json").read_text(encoding="utf-8"))
     assert done["ok"] is False
+    assert done["error"] == results[0].error
     assert store.pending() == []
 
 
@@ -216,6 +217,79 @@ async def test_run_forever_survives_a_failing_round(tmp_path: Path, publisher: P
     await run_forever(None, store, now=clock, sleep=sleep, on_round=rounds.append, rounds=2)  # type: ignore[arg-type]
     assert sleeps == [600.0]
     assert [len(r) for r in rounds] == [0, 1]
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_an_interrupted_publish_is_finished_as_failed_and_never_republished(
+    tmp_path: Path, publisher: Publisher, monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException]
+) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(NOW, "s", [DRAFT])
+
+    async def stop(*_a: object, **_k: object) -> list[Any]:
+        await asyncio.sleep(0)
+        raise interrupt
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", stop)
+    with pytest.raises(interrupt):
+        await run_due(None, store, now=clock)  # type: ignore[arg-type]
+    folder = tmp_path / "scheduled"
+    assert not (folder / f"{post.id}.running").exists()
+    done = json.loads((folder / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert done["ok"] is False
+    assert done["error"] == "interrupted; may or may not have been posted"
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", publisher)
+    assert await run_due(None, store, now=clock) == []  # type: ignore[arg-type]
+    assert publisher.calls == []
+
+
+async def test_an_interrupt_whose_finish_fails_still_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ScheduledStore(tmp_path)
+    store.add(NOW, "s", [DRAFT])
+
+    async def stop(*_a: object, **_k: object) -> list[Any]:
+        await asyncio.sleep(0)
+        raise KeyboardInterrupt
+
+    def finish(*_a: object, **_k: object) -> None:
+        raise PermissionError("disk")
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", stop)
+    monkeypatch.setattr(store, "finish", finish)
+    with pytest.raises(KeyboardInterrupt):
+        await run_due(None, store, now=clock)  # type: ignore[arg-type]
+
+
+async def test_finish_records_the_error_and_the_warning_of_the_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mediaguru.errors import AuthError  # noqa: PLC0415
+
+    async def refuse(*_a: object, **_k: object) -> list[Any]:
+        await asyncio.sleep(0)
+        raise AuthError("no token")
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", refuse)
+    img = tmp_path / "pic.png"
+    img.write_bytes(b"png")
+    store = ScheduledStore(tmp_path)
+    post = store.add(NOW, "s", [DRAFT], image=img)
+    assert post.image is not None
+    post.image.unlink()
+    await run_due(None, store, now=clock)  # type: ignore[arg-type]
+    done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert done["error"] == "no token"
+    assert "image" in done["warning"]
+
+
+async def test_a_leftover_running_file_is_not_published(tmp_path: Path, publisher: Publisher) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(NOW, "s", [DRAFT])
+    assert store.claim(post)  # a runner died here
+    assert await run_due(None, store, now=clock) == []  # type: ignore[arg-type]
+    assert publisher.calls == []
 
 
 def test_due_result_without_results_is_not_ok(tmp_path: Path) -> None:

@@ -73,9 +73,18 @@ SECRET_ENV = (
 app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
-    help="Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler.",
+    help=(
+        "Publish to X and LinkedIn: post, thread, schedule (queue of typed posts), serve, chat (LLM drafts and"
+        " pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved on disk."
+    ),
 )
-schedule_app = typer.Typer(no_args_is_help=True, help="Queue posts for later.")
+schedule_app = typer.Typer(
+    no_args_is_help=True,
+    help=(
+        "Queue typed posts for later (the separate queue.json). Posts saved by /schedule, the HH:MM answer or"
+        " scheduler are listed by scheduled_list and published by run_scheduler."
+    ),
+)
 config_app = typer.Typer(no_args_is_help=True, help="Inspect or create the configuration.")
 app.add_typer(schedule_app, name="schedule")
 app.add_typer(config_app, name="config")
@@ -447,7 +456,13 @@ def _save_for_later(
         )
     except OSError as exc:
         raise ConfigError(f"cannot save the post: {exc}") from exc  # noqa: TRY003
-    out.print(Text(f"saved for {when:%Y-%m-%d %H:%M}: {subject}", style="green"), soft_wrap=True)
+    out.print(
+        Text(
+            f"saved for {when:%Y-%m-%d %H:%M}: {subject} (mediaguru run_scheduler must be running to publish it)",
+            style="green",
+        ),
+        soft_wrap=True,
+    )
     return saved
 
 
@@ -494,7 +509,7 @@ def _publish_drafts(  # noqa: PLR0911, PLR0912, PLR0913
 
     With ``at`` (``/schedule``) the selected drafts are saved for ``run_scheduler`` to publish then; nothing is sent.
     An HH:MM answer to the "Schedule?" question saves them the same way. ``subject`` names the saved post (the
-    ``/write`` argument); empty means the start of the first draft.
+    ``/write`` argument); empty means the start of the first selected draft.
 
     Raises:
         ConfigError: The drafts were to be saved but could not be.
@@ -511,7 +526,7 @@ def _publish_drafts(  # noqa: PLR0911, PLR0912, PLR0913
             err.print(f"[red]{d.platform} {d.language or ''}: {escape('; '.join(d.problems))}[/red]")
         err.print("[red]nothing sent: ask the LLM to shorten those posts first[/red]")
         return True
-    subject = subject or drafts[0].text[:80]
+    subject = subject or chosen[0].text[:80]
     post_image = PostImage(image.path, image.alt or "") if image.path else None
     if at is not None:
         _save_for_later(mg, chosen, at, subject=subject, image=post_image)
@@ -565,32 +580,41 @@ async def _auto_image(settings: Settings, drafts: list[Draft], *, dry_run: bool)
     return got
 
 
-def _confirmer(
-    *,
-    yes: bool,
-    mg: MediaGuru,
-    subject: str,
-    image: PostImage | None,
-    after_save: Callable[[], None] | None = None,
-) -> Callable[[Any], bool]:
+@dataclasses.dataclass
+class _Confirmer:
     """The "Publish N posts?" question of the pipelines (a run object with ``drafts``); ``yes`` always agrees.
 
     An HH:MM answer saves ``run.drafts`` with ``subject`` and ``image`` for ``run_scheduler`` and publishes nothing
-    now; ``after_save`` then runs (``/arxiv`` and ``/github`` blacklist what was saved, so it is not picked again).
+    now; ``after_save`` then runs (``/arxiv`` and ``/github`` blacklist what was saved, so it is not picked again)
+    and ``saved`` turns True, so the command does not add "nothing sent" under the "saved for" line.
     """
 
-    def confirm(run: Any) -> bool:
-        if yes:
+    yes: bool
+    mg: MediaGuru
+    subject: str
+    image: PostImage | None
+    after_save: Callable[[], None] | None = None
+    saved: bool = False
+
+    def __call__(self, run: Any) -> bool:
+        """Ask (unless ``yes``); True to publish now."""
+        if self.yes:
             return True
-        answer = _confirm_or_schedule(mg, run.drafts, subject=subject, image=image)
-        if answer == "saved" and after_save is not None:
-            try:
-                after_save()
-            except MediaGuruError as exc:  # the post is saved either way: a stale blacklist is a warning
-                err.print(f"[yellow]warning: saved, but {escape(str(exc))}[/yellow]", highlight=False)
+        answer = _confirm_or_schedule(self.mg, run.drafts, subject=self.subject, image=self.image)
+        if answer == "saved":
+            self.saved = True
+            if self.after_save is not None:
+                try:
+                    self.after_save()
+                except MediaGuruError as exc:  # the post is saved either way: a stale blacklist is a warning
+                    err.print(f"[yellow]warning: saved, but {escape(str(exc))}[/yellow]", highlight=False)
         return answer == "now"
 
-    return confirm
+
+def _nothing_sent(asked: Sequence[_Confirmer]) -> None:
+    """Say "nothing sent" after a pipeline that published nothing, unless its posts were saved for later."""
+    if not any(c.saved for c in asked):
+        out.print("nothing sent")
 
 
 def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bool, trend: bool = False) -> bool:
@@ -602,6 +626,7 @@ def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bo
     from mediaguru.pipelines.common_topic import CommonTopicPost, CommonTopicRun  # noqa: PLC0415
 
     service = CommonTopicPost(mg)
+    asked: list[_Confirmer] = []
 
     async def go() -> CommonTopicRun:
         topic = service.pick()
@@ -615,7 +640,8 @@ def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bo
             prepared = CommonTopicRun(topic, await service.draft(topic, thread=thread, trend=found), trend=found)
         _show_drafts(prepared.drafts)
         image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
-        confirm = _confirmer(yes=yes, mg=mg, subject=topic, image=image)
+        confirm = _Confirmer(yes=yes, mg=mg, subject=topic, image=image)
+        asked.append(confirm)
         return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
@@ -625,7 +651,7 @@ def _common_topic_command(mg: MediaGuru, *, dry_run: bool, yes: bool, thread: bo
             ok = ok and r.ok
             _print_result(draft, r)
     if not run.results:
-        out.print("nothing sent")
+        _nothing_sent(asked)
     return ok
 
 
@@ -641,6 +667,7 @@ def _arxiv_command(mg: MediaGuru, *, dry_run: bool, yes: bool, link: str | None 
         raise ConfigError('/arxiv needs: pip install "mediaguru[arxiv]"') from exc  # noqa: TRY003
 
     service = ArxivResumePost(mg)
+    asked: list[_Confirmer] = []
 
     async def go() -> ArxivRun:
         with out.status("[cyan]searching arXiv, reading the paper, writing the posts...[/cyan]", spinner="dots"):
@@ -668,7 +695,8 @@ def _arxiv_command(mg: MediaGuru, *, dry_run: bool, yes: bool, link: str | None 
             service.blacklist.add(a)
             out.print(f"[green]{a.id} added to the blacklist[/green] ({service.blacklist.path})", highlight=False)
 
-        confirm = _confirmer(yes=yes, mg=mg, subject=a.title, image=image, after_save=blacklist)
+        confirm = _Confirmer(yes=yes, mg=mg, subject=a.title, image=image, after_save=blacklist)
+        asked.append(confirm)
         return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
@@ -682,7 +710,7 @@ def _arxiv_command(mg: MediaGuru, *, dry_run: bool, yes: bool, link: str | None 
     if run.published and not run.warning:
         out.print(f"[green]{run.article.id} added to the blacklist[/green] ({service.blacklist.path})", highlight=False)
     elif not run.results:
-        out.print("nothing sent")
+        _nothing_sent(asked)
     return ok
 
 
@@ -695,6 +723,7 @@ def _resume_command(mg: MediaGuru, *, link: str, dry_run: bool, yes: bool, threa
     from mediaguru.pipelines.link_resume import LinkResumePost, LinkResumeRun  # noqa: PLC0415
 
     service = LinkResumePost(mg)
+    asked: list[_Confirmer] = []
 
     async def go() -> LinkResumeRun:
         with out.status("[cyan]reading the link, writing the posts...[/cyan]", spinner="dots"):
@@ -717,7 +746,8 @@ def _resume_command(mg: MediaGuru, *, link: str, dry_run: bool, yes: bool, threa
         )
         _show_drafts(prepared.drafts)
         image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
-        confirm = _confirmer(yes=yes, mg=mg, subject=doc.title or doc.link, image=image)
+        confirm = _Confirmer(yes=yes, mg=mg, subject=doc.title or doc.link, image=image)
+        asked.append(confirm)
         return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
@@ -727,7 +757,7 @@ def _resume_command(mg: MediaGuru, *, link: str, dry_run: bool, yes: bool, threa
             ok = ok and r.ok
             _print_result(draft, r)
     if not run.results:
-        out.print("nothing sent")
+        _nothing_sent(asked)
     return ok
 
 
@@ -757,6 +787,7 @@ def _github_command(mg: MediaGuru, *, target: str, trend: bool, dry_run: bool, y
     from mediaguru.pipelines.github import GithubPost, GithubRun  # noqa: PLC0415
 
     service = GithubPost(mg)
+    asked: list[_Confirmer] = []
 
     async def go() -> GithubRun:
         with out.status("[cyan]reading the repository, writing the posts...[/cyan]", spinner="dots"):
@@ -785,7 +816,8 @@ def _github_command(mg: MediaGuru, *, target: str, trend: bool, dry_run: bool, y
             service.blacklist.add(repo)
             out.print(f"[green]{escape(repo.full_name)} added to the blacklist[/green]", highlight=False)
 
-        confirm = _confirmer(yes=yes, mg=mg, subject=repo.full_name, image=image, after_save=blacklist)
+        confirm = _Confirmer(yes=yes, mg=mg, subject=repo.full_name, image=image, after_save=blacklist)
+        asked.append(confirm)
         return await service.publish(prepared, dry_run=dry_run, confirm=confirm, image=image)
 
     run = asyncio.run(go())
@@ -799,7 +831,7 @@ def _github_command(mg: MediaGuru, *, target: str, trend: bool, dry_run: bool, y
     if run.published and not run.warning:
         out.print(f"[green]{escape(run.repo.full_name)} added to the blacklist[/green]", highlight=False)
     elif not run.results:
-        out.print("nothing sent")
+        _nothing_sent(asked)
     return ok
 
 
@@ -848,7 +880,7 @@ def _scheduler_command(
                 out.print("nothing scheduled")
                 return True
         except typer.Abort:  # no answer (input closed, Ctrl+C): nothing was confirmed, so nothing runs
-            err.print("[yellow]nothing scheduled: no confirmation (use --yes to run unattended)[/yellow]")
+            err.print("[yellow]nothing scheduled: no confirmation (use --yes to skip the question)[/yellow]")
             return False
 
     total = len(plan)
@@ -1749,7 +1781,9 @@ def _scheduled_store(settings: Settings) -> Any:
 @_guard
 def scheduled_list(ctx: typer.Context) -> None:
     """List the saved posts that are waiting, soonest first."""
-    posts = _scheduled_store(_settings(ctx)).pending()
+    store = _scheduled_store(_settings(ctx))
+    posts = store.pending()
+    _warn_stale(store)
     if _json(ctx):
         _emit([{"id": p.id, "when": p.when.isoformat(), "subject": p.subject, "image": p.has_image} for p in posts])
         return
@@ -1762,8 +1796,22 @@ def scheduled_list(ctx: typer.Context) -> None:
     out.print(table)
 
 
+def _warn_stale(store: Any) -> None:
+    """One warning (stderr) per ``.running`` file a runner left behind (it died or was stopped mid-publish)."""
+    for path in store.stale_running():
+        err.print(
+            Text(
+                f"warning: {path} was claimed over an hour ago and never finished (the runner stopped mid-publish?):"
+                f" it is not published again; check the account, then delete it, or rename it back to"
+                f" {path.stem}.json to retry",
+                style="yellow",
+            ),
+            soft_wrap=True,
+        )
+
+
 def _show_due(results: list[Any]) -> None:
-    """Print one line per post a scheduler round published."""
+    """Print one line per post a scheduler round published, then one line per platform that failed."""
     for r in results:
         platforms = ", ".join(dict.fromkeys(d.platform for d in r.post.drafts))
         line = Text("OK" if r.ok else "FAILED", style="green" if r.ok else "red")
@@ -1772,7 +1820,9 @@ def _show_due(results: list[Any]) -> None:
             line.append(f"  {r.error}", style="red")
         if r.warning:
             line.append(f"  {r.warning}", style="yellow")
-        out.print(line)
+        out.print(line, soft_wrap=True)
+        for failed in (p for p in r.results if not p.ok):
+            out.print(Text(f"    {failed.platform}: {failed.error or 'failed'}", style="red"), soft_wrap=True)
 
 
 @app.command("run_scheduler")
@@ -1788,14 +1838,19 @@ def run_scheduler(
     settings = _settings(ctx)
     mg = _mg(ctx, settings)
     store = _scheduled_store(settings)
+
+    def show(results: list[Any]) -> None:
+        _show_due(results)
+        _warn_stale(store)
+
     if once:
         done = asyncio.run(run_due(mg, store))
-        _show_due(done)
+        show(done)
         _exit_for(all(r.ok for r in done))
         return
     out.print(f"checking every {int(CHECK_SECONDS // 60)} minutes (Ctrl+C stops)")
     try:
-        asyncio.run(run_forever(mg, store, interval=CHECK_SECONDS, on_round=_show_due))
+        asyncio.run(run_forever(mg, store, interval=CHECK_SECONDS, on_round=show))
     except KeyboardInterrupt:
         out.print("stopped")
 

@@ -2,7 +2,8 @@
 
 ``run_due`` is one pass over the store; ``run_forever`` repeats it every ``CHECK_SECONDS``. A post is claimed before it
 is published and finished afterwards, so a failed post is recorded in ``done/`` and never retried, and two runners
-never publish the same post.
+never publish the same post. A publish interrupted by Ctrl+C or a cancellation is still finished (ok false, error
+``INTERRUPTED``) before the interruption goes on, so it is never published again.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CHECK_SECONDS = 600.0
+MAYBE_POSTED = "some platforms may already have been posted: check the accounts"
+INTERRUPTED = "interrupted; may or may not have been posted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +68,7 @@ async def _publish(mg: MediaGuru, post: SavedPost) -> tuple[list[PostResult], st
         return [], str(exc), warning
     except Exception as exc:  # noqa: BLE001
         logger.exception("scheduled post %s crashed", post.id)
-        return [], f"{type(exc).__name__}: {exc}", warning
+        return [], f"{type(exc).__name__}: {exc} ({MAYBE_POSTED})", warning
     return [r for _, results in sent for r in results], None, warning
 
 
@@ -73,6 +76,9 @@ async def run_due(
     mg: MediaGuru, store: ScheduledStore, *, now: Callable[[], datetime] = datetime.now
 ) -> list[DueResult]:
     """Publish every pending post whose time has come, oldest first.
+
+    The outcome, with its error and warning, is recorded in ``done/``. An interruption (``KeyboardInterrupt``,
+    ``asyncio.CancelledError``) during a publish records that post as failed with ``INTERRUPTED`` and propagates.
 
     Args:
         mg: The client.
@@ -90,10 +96,17 @@ async def run_due(
         except (OSError, MediaGuruError):
             logger.exception("cannot claim scheduled post %s; skipping it", post.id)
             continue
-        results, error, warning = await _publish(mg, post)
+        try:
+            results, error, warning = await _publish(mg, post)
+        except BaseException:  # Ctrl+C, cancellation: record it (never re-published), then let it stop us
+            try:
+                store.finish(post, ok=False, results=[], error=INTERRUPTED)
+            except (OSError, MediaGuruError):
+                logger.exception("cannot record that scheduled post %s was interrupted", post.id)
+            raise
         result = DueResult(post, results, error, warning)
         try:
-            store.finish(post, ok=result.ok, results=[r.to_dict() for r in results])
+            store.finish(post, ok=result.ok, results=[r.to_dict() for r in results], error=error, warning=warning)
         except (OSError, MediaGuruError):
             logger.exception("cannot record the outcome of scheduled post %s", post.id)
         out.append(result)

@@ -247,7 +247,7 @@ image providers are usable. It exits 1 on errors; `--fix` repairs what it can (u
 `mediaguru --version` prints the version from `pyproject.toml`.
 
 `--json` and `--config` are **root options**: write `mediaguru --json post "Hi" --plain` or
-`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history`, `scheduled_list` style commands only (the ones that print a report or a list), not to `chat`, `scheduler` or `run_scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler." Markdown is converted by default;
+`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history`, `scheduled_list` style commands only (the ones that print a report or a list), not to `chat`, `scheduler` or `run_scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule (queue of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved on disk." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. Markdown is converted by default;
 `--plain` sends the text as typed. `schedule add` queues one job per distinct platform text. `mediaguru scheduler` is a different
 feature (generated posts saved on disk and published by `run_scheduler`, see [Scheduled posts](#scheduled-posts-scheduler-schedule-scheduled_list-run_scheduler)); `arxiv`, `resume` and
 `common_topic` have no command of their own: they are chat commands (and can be scheduled).
@@ -458,9 +458,11 @@ Four ways to save a post, all into `<data_dir>/scheduled/`:
   **today included** (`1` = today only); entries of today whose hour has passed are skipped. Times are the machine's local time.
   All the LLM and image calls happen now, not spread over the days.
 - `/schedule [x|linkedin] [lang ...] HH:MM` in the chat: the drafts of the last `/write` (or those matching the filters) for the next
-  HH:MM (today if still ahead, otherwise tomorrow). Not a publish: nothing is sent.
+  HH:MM (today if still ahead, otherwise tomorrow). Not a publish: nothing is sent. It prints
+  `saved for YYYY-MM-DD HH:MM: SUBJECT (mediaguru run_scheduler must be running to publish it)`, as does the HH:MM answer below.
 - Answering an `HH:MM` to the "Publish N posts?" question of `/post` (the `/write` drafts), `/common_topic`, `/arxiv`, `/resume` and `/github`
-  (after `n` it asks `Schedule N posts? [HH:MM]`; anything that is not a valid time saves nothing).
+  (after `n` it asks `Schedule N posts? [HH:MM]`; anything that is not a valid time saves nothing and prints `nothing sent`; a valid
+  time prints only the `saved for` line).
 - The web chat (`mediaguru serve app`) has `/scheduler [dry] DAYS` too: it confirms with `/post`, saves in the background and `/stop` stops it
   (`/dry` after `/scheduler` validates only).
 
@@ -488,10 +490,15 @@ its alt text. A saved `/arxiv` paper or `/github` repository is blacklisted **wh
 
 **`mediaguru scheduled_list`** prints the waiting posts in chronological order: when, subject, image (`yes`/`no`); `no scheduled posts`
 when there are none. `--json` (a root option: `mediaguru --json scheduled_list`) prints a list of `{id, when, subject, image}`.
+It also warns (on stderr) about every `<id>.running` file older than an hour, see below.
+
+**Cancelling a saved post:** delete `<data_dir>/scheduled/<id>.json` (and, if you like, its `images/<id>.<ext>`). The table has no id
+column; get the id with `mediaguru --json scheduled_list` (`--json` goes **before** the command). A saved post stays queued across
+restarts and reboots until it is published or deleted.
 
 **`mediaguru run_scheduler [--once]`** checks the disk every 10 minutes and publishes every saved post whose time is **earlier than now**,
 oldest first. A post that is overdue (the runner was not running, the machine slept) is still published, never dropped. It prints one
-`OK` / `FAILED` line per post. `--once` runs one round and exits (`1` when a post failed or only partly went out): this fits cron / Windows
+`OK` / `FAILED` line per post (with the post's error or warning), then one indented `platform: error` line per platform that failed. `--once` runs one round and exits (`1` when a post failed or only partly went out): this fits cron / Windows
 Task Scheduler. Without it the command runs until Ctrl+C. It publishes without asking: the confirmation was given when the post was saved.
 It needs the platforms authorized, not the LLM.
 
@@ -501,12 +508,20 @@ On disk, under `<data_dir>/scheduled/`:
 |---|---|
 | `<id>.json` | a post that waits (when, subject, all the drafts, image name, alt, created) |
 | `<id>.running` | the post is being published; a runner claims it by renaming the file, so two runners never publish the same post |
-| `done/<id>.json` | finished: the post plus `ok`, one result per platform and when it finished |
-| `images/<id>.<ext>` | the saved copy of the image |
+| `done/<id>.json` | finished: the post plus `ok`, one result per platform, `error` and `warning` (null when none) and when it finished |
+| `images/<id>.<ext>` | the saved copy of the image (kept after publishing; delete old copies by hand if you want the space back) |
 
 A claimed post is **never published twice**: a failed or partly failed post is recorded in `done/` and not retried (check `done/` and the
-history, then re-save by hand if it did not go out). A `.running` file left by a crash is not picked up again. If the saved image is gone the post is published without it
-(a warning is shown). Nothing is lost when the terminal closes: unlike a waiting process, the saved posts stay on disk until a
+history, then re-save by hand if it did not go out). If Ctrl+C stops `run_scheduler` in the middle of a publish, that post is recorded in
+`done/` with `ok: false` and the error `interrupted; may or may not have been posted`, and not published again. A `<id>.running` file left
+behind (the process was killed, or `done/` could not be written) is not picked up again either: `scheduled_list` and every
+`run_scheduler` round warn about one older than an hour; check the account, then delete the file, or rename it back to `<id>.json` to
+publish it on the next round. If the saved image is gone the post is published without it (a warning is shown).
+
+A post file can be edited by hand (it is plain JSON; a UTF-8 BOM, as Notepad or PowerShell write it, is fine). The id is the **file
+name**: a copied file whose `"id"` differs from its name is skipped with a warning (remove the `"id"` key or make it match), so a copy
+never publishes or moves the original. A `when` with a time zone (`2026-12-11T09:00:00Z`, `+01:00`) is converted to the machine's local
+time. `image` must be a bare file name inside `scheduled/images/`; a path is refused and the post skipped with a warning. Nothing is lost when the terminal closes: unlike a waiting process, the saved posts stay on disk until a
 `run_scheduler` runs.
 
 This is **not** `mediaguru schedule add|list|cancel|run`: that is a separate queue of one-off posts you typed in advance (`queue.json`,

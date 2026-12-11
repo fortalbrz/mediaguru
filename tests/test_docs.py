@@ -117,6 +117,19 @@ def test_scheduled_posts_modules_are_documented() -> None:
         assert symbol in FULL, f"llms-full.txt misses {symbol}"
 
 
+def test_the_quoted_root_help_is_the_real_one() -> None:
+    quoted = f'Root help: "{cli.app.info.help}"'
+    assert quoted in README
+    assert quoted in FULL
+
+
+def test_cancelling_a_saved_post_is_documented() -> None:
+    for doc in (README, FULL):
+        assert "mediaguru --json scheduled_list" in doc
+        assert "<data_dir>/scheduled/<id>.json" in doc
+        assert "rename it back to" in doc
+
+
 def test_docs_do_not_name_constants_that_are_gone() -> None:
     assert "SCHEDULER_POSTS" not in SOURCE
     assert "SCHEDULER_POSTS" not in LLMS

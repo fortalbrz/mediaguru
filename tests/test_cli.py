@@ -1387,7 +1387,8 @@ class FakeSchedulerPost:
     plan_items: ClassVar[list[Any]] = []
     plan_error: Exception | None = None
     run_error: BaseException | None = None
-    outcome = "ok"  # "ok" | "error" | "failed" | "no-run"
+    outcome = "ok"  # "ok" (saved; dry run: valid) | "error" | "failed" (dry run: a platform refused) | "warning"
+    image = False
     plans: ClassVar[list[int]] = []
     runs: ClassVar[list[dict[str, Any]]] = []
 
@@ -1408,46 +1409,39 @@ class FakeSchedulerPost:
         plan: list[Any] | None = None,
         dry_run: bool = False,
         thread: bool = False,
-        on_wait: Callable[[Any], None] | None = None,
-        on_result: Callable[[Any], None] | None = None,
         on_start: Callable[[Any], None] | None = None,
-        on_tick: Callable[[Any, Any], None] | None = None,
+        on_result: Callable[[Any], None] | None = None,
     ) -> Any:
+        from datetime import datetime
+        from pathlib import Path
+
         from mediaguru.pipelines.scheduler import ScheduledResult, SchedulerRun
+        from mediaguru.scheduled_posts import SavedPost
 
         FakeSchedulerPost.runs.append({"days": days, "dry_run": dry_run, "thread": thread})
         plan = list(plan) if plan is not None else self.plan(days)
         results: list[Any] = []
-        for item in plan:
-            if on_wait:
-                on_wait(item)
+        for i, item in enumerate(plan):
             if on_start:
                 on_start(item)
             if FakeSchedulerPost.run_error:
                 raise FakeSchedulerPost.run_error
             outcome = FakeSchedulerPost.outcome
+            warning = "cannot write the arXiv blacklist" if outcome == "warning" else None
             if outcome == "error":
                 result = ScheduledResult(item, error="no new arXiv q-fin paper")
-            elif outcome == "no-run":
-                result = ScheduledResult(item)
-            else:
-                ok = outcome == "ok"
+            elif dry_run:
+                ok = outcome != "failed"
                 answers = [
-                    (
-                        d,
-                        [
-                            PostResult(
-                                d.platform,
-                                ok=ok,
-                                url="u" if ok else None,
-                                error=None if ok else "boom",
-                                dry_run=dry_run,
-                            )
-                        ],
-                    )
-                    for d in _drafts()
+                    (d, [PostResult(d.platform, ok=ok, error=None if ok else "boom", dry_run=True)]) for d in _drafts()
                 ]
-                result = ScheduledResult(item, types.SimpleNamespace(drafts=_drafts(), results=answers))
+                result = ScheduledResult(item, results=answers, warning=warning)
+            else:
+                image = Path(f"img{i}.png") if FakeSchedulerPost.image else None
+                saved = SavedPost(
+                    f"id{i}", item.when, f"subject of {item.post}", tuple(_drafts()), image, None, datetime(2030, 1, 1)
+                )
+                result = ScheduledResult(item, saved, warning=warning)
             results.append(result)
             if on_result:
                 on_result(result)
@@ -1468,6 +1462,7 @@ def fake_sched(monkeypatch: pytest.MonkeyPatch) -> type[FakeSchedulerPost]:
     FakeSchedulerPost.plan_items = _plan("/common_topic", "/arxiv")
     FakeSchedulerPost.plan_error = FakeSchedulerPost.run_error = None
     FakeSchedulerPost.outcome = "ok"
+    FakeSchedulerPost.image = False
     monkeypatch.setattr("mediaguru.pipelines.scheduler.SchedulerPost", FakeSchedulerPost)
     return FakeSchedulerPost
 
@@ -1536,19 +1531,21 @@ def test_chat_scheduler_shows_the_plan_and_runs_when_yes(fake_sched: type[FakeSc
     assert "2030-01-02 19:00" in res.output
     assert "/common_topic" in res.output
     assert "/arxiv" in res.output
-    assert "Publish these 2 posts" not in res.output
+    assert "Draft and save these" not in res.output
     assert fake_sched.runs == [{"days": 2, "dry_run": False, "thread": False}]
-    assert "waiting for 2030-01-02 07:00" in res.output
-    assert "waiting for 2030-01-02 19:00" in res.output
-    assert "li pt" in res.output
-    assert res.output.count("OK") == 8 + 2 + 1  # 2 runs x 4 results, 2 per-post summaries, "posts OK" at the end
-    assert "scheduler finished: 2/2 posts OK" in res.output
+    assert "drafting 2030-01-02 07:00" in res.output
+    assert "drafting 2030-01-02 19:00" in res.output
+    assert "li pt" in res.output  # the saved drafts are shown
+    assert "subject of /common_topic: saved 2030-01-02 07:00, image no" in res.output
+    assert "subject of /arxiv: saved 2030-01-02 19:00, image no" in res.output
+    assert "OK" not in res.output  # nothing was published
+    assert "2 posts saved; start run_scheduler to publish them" in res.output
 
 
 def test_chat_scheduler_asks_for_confirmation_and_runs_when_agreed(fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["chat"], input="/scheduler 2\ny\n/quit\n")
     assert res.exit_code == 0, res.output
-    assert "Publish these 2 posts unattended" in res.output
+    assert "Draft and save these 2 posts for run_scheduler to publish?" in res.output
     assert len(fake_sched.runs) == 1
     assert "nothing scheduled" not in res.output
 
@@ -1556,11 +1553,11 @@ def test_chat_scheduler_asks_for_confirmation_and_runs_when_agreed(fake_sched: t
 def test_chat_scheduler_confirmation_can_be_declined(fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["chat"], input="/scheduler 2\nn\n/quit\n")
     assert res.exit_code == 0, res.output
-    assert "Publish these 2 posts unattended" in res.output
+    assert "Draft and save these 2 posts for run_scheduler to publish?" in res.output
     assert "nothing scheduled" in res.output
     assert "2 scheduled post(s)" in res.output  # the plan was shown
     assert fake_sched.runs == []
-    assert "OK" not in res.output
+    assert "posts saved" not in res.output
 
 
 def test_chat_scheduler_end_of_input_at_the_question_declines(fake_sched: type[FakeSchedulerPost]) -> None:
@@ -1574,10 +1571,12 @@ def test_chat_scheduler_end_of_input_at_the_question_declines(fake_sched: type[F
 def test_chat_scheduler_dry_never_asks(line: str, fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["chat"], input=f"{line}\n/quit\n")
     assert res.exit_code == 0, res.output
-    assert "Publish these" not in res.output
+    assert "Draft and save these" not in res.output
     assert "validating 2030-01-02 07:00" in res.output
-    assert "waiting for" not in res.output
+    assert "drafting 2030" not in res.output
     assert "dry-run" in res.output
+    assert "scheduler finished: 2/2 posts OK (dry run, nothing saved)" in res.output
+    assert "posts saved" not in res.output
     assert fake_sched.runs == [{"days": 2, "dry_run": True, "thread": False}]
 
 
@@ -1600,17 +1599,16 @@ def test_chat_scheduler_empty_plan_says_so_and_runs_nothing(fake_sched: type[Fak
     assert res.exit_code == 0, res.output
     assert "nothing to schedule" in res.output
     assert "already passed today" in res.output
-    assert "Publish these" not in res.output
+    assert "Draft and save these" not in res.output
     assert fake_sched.runs == []
 
 
-def test_chat_scheduler_failed_posts_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
+def test_chat_scheduler_invalid_posts_on_a_dry_run_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
     fake_sched.outcome = "failed"
-    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler dry 2\n/quit\n")
     assert res.exit_code == 1
     assert "FAILED" in res.output
-    assert "boom" in res.output
-    assert "scheduler finished: 0/2 posts OK" in res.output
+    assert "scheduler finished: 0/2 posts OK (dry run, nothing saved)" in res.output
 
 
 def test_chat_scheduler_pipeline_error_is_one_red_line_per_post_and_exits_1(
@@ -1622,16 +1620,22 @@ def test_chat_scheduler_pipeline_error_is_one_red_line_per_post_and_exits_1(
     assert res.output.count("/arxiv failed: no new arXiv q-fin paper") == 1
     assert res.output.count("/common_topic failed: no new arXiv q-fin paper") == 1
     assert "FAILED" not in res.output
-    assert "scheduler finished: 0/2 posts OK" in res.output
+    assert "0 posts saved; start run_scheduler to publish them" in res.output
 
 
-def test_chat_scheduler_post_without_a_run_or_an_error_is_reported_as_failed(
-    fake_sched: type[FakeSchedulerPost],
-) -> None:
-    fake_sched.outcome = "no-run"
-    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+@pytest.mark.parametrize("line", ["/scheduler 2", "/scheduler dry 2"])
+def test_chat_scheduler_a_warning_is_shown_and_exits_1(line: str, fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.outcome = "warning"
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"{line}\n/quit\n")
     assert res.exit_code == 1
-    assert "failed: no result" in res.output
+    assert res.output.count("warning: cannot write the arXiv blacklist") == 2
+
+
+def test_chat_scheduler_shows_when_an_image_was_saved(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.image = True
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 1\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "saved 2030-01-02 07:00, image yes" in res.output
 
 
 def test_chat_scheduler_markup_in_an_error_is_not_interpreted(
@@ -1658,8 +1662,8 @@ def test_chat_scheduler_ctrl_c_stops_it_and_exits_1(fake_sched: type[FakeSchedul
     res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/help\n/quit\n")
     assert res.exit_code == 1
     assert "scheduler stopped" in res.output
-    assert "not yet due were cancelled" in res.output
-    assert "scheduler finished" not in res.output
+    assert "the posts already saved stay saved" in res.output
+    assert "posts saved;" not in res.output
     assert "/scheduler [dry] DAYS" in res.output  # the chat went on (/help)
 
 
@@ -1679,13 +1683,13 @@ def test_chat_scheduler_plan_error_is_one_red_line_and_the_chat_goes_on(
 
 
 def test_chat_scheduler_failure_is_remembered_after_later_commands(fake_sched: type[FakeSchedulerPost]) -> None:
-    fake_sched.outcome = "failed"
+    fake_sched.outcome = "error"
     res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 1\n/help\n/nope\n/quit\n")
     assert res.exit_code == 1
 
 
 def test_chat_scheduler_declined_or_empty_does_not_mask_an_earlier_failure(fake_sched: type[FakeSchedulerPost]) -> None:
-    fake_sched.outcome = "failed"
+    fake_sched.outcome = "error"
     res = runner.invoke(cli.app, ["chat"], input="/scheduler 1\ny\n/scheduler 1\nn\n/quit\n")
     assert res.exit_code == 1
 
@@ -1723,14 +1727,15 @@ def test_scheduler_command_help_describes_it() -> None:
     assert "--yes" in res.output
     assert "--thread" in res.output
     assert "DAYS" in res.output
+    assert "run_scheduler" in res.output
 
 
 def test_scheduler_command_runs_after_confirmation(fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["scheduler", "2"], input="y\n")
     assert res.exit_code == 0, res.output
     assert "2 scheduled post(s)" in res.output
-    assert "Publish these 2 posts unattended" in res.output
-    assert "scheduler finished: 2/2 posts OK" in res.output
+    assert "Draft and save these 2 posts for run_scheduler to publish?" in res.output
+    assert "2 posts saved; start run_scheduler to publish them" in res.output
     assert fake_sched.runs == [{"days": 2, "dry_run": False, "thread": False}]
 
 
@@ -1745,16 +1750,17 @@ def test_scheduler_command_declined_sends_nothing_and_exits_0(fake_sched: type[F
 def test_scheduler_command_yes_skips_the_question(flag: str, fake_sched: type[FakeSchedulerPost]) -> None:
     res = run("scheduler", "3", flag)
     assert res.exit_code == 0, res.output
-    assert "Publish these" not in res.output
+    assert "Draft and save these" not in res.output
     assert fake_sched.runs == [{"days": 3, "dry_run": False, "thread": False}]
 
 
-def test_scheduler_command_dry_run_never_asks_and_does_not_wait(fake_sched: type[FakeSchedulerPost]) -> None:
+def test_scheduler_command_dry_run_never_asks_and_saves_nothing(fake_sched: type[FakeSchedulerPost]) -> None:
     res = run("scheduler", "2", "--dry-run")
     assert res.exit_code == 0, res.output
-    assert "Publish these" not in res.output
+    assert "Draft and save these" not in res.output
     assert "validating" in res.output
-    assert "waiting for" not in res.output
+    assert "posts saved" not in res.output
+    assert "nothing saved" in res.output
     assert "dry-run" in res.output
     assert fake_sched.runs == [{"days": 2, "dry_run": True, "thread": False}]
 
@@ -1794,9 +1800,9 @@ def test_scheduler_command_needs_the_days_argument(fake_sched: type[FakeSchedule
     assert fake_sched.instances == []
 
 
-def test_scheduler_command_failed_posts_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
+def test_scheduler_command_invalid_posts_on_a_dry_run_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
     fake_sched.outcome = "failed"
-    res = run("scheduler", "2", "-y")
+    res = run("scheduler", "2", "--dry-run")
     assert res.exit_code == 1
     assert "FAILED" in res.output
     assert "scheduler finished: 0/2 posts OK" in res.output

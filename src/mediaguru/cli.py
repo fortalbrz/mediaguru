@@ -261,7 +261,7 @@ CHAT_COMMANDS = (
     ),
     (
         "/scheduler [dry] DAYS",
-        "post what the scheduler setting lists at its hours for DAYS days (today included); waits, unattended",
+        "draft and save now what the scheduler setting lists for DAYS days (today included); run_scheduler posts it",
     ),
     (
         "/common_topic [dry] [trend]",
@@ -749,7 +749,7 @@ def _github_command(mg: MediaGuru, *, target: str, trend: bool, dry_run: bool, y
 
 
 def _scheduler_args(tokens: list[str]) -> tuple[bool, int] | None:
-    """Arguments of ``/scheduler [dry] DAYS``: ``(dry_run, days)``, or None when invalid."""
+    """Arguments of ``/scheduler [dry] DAYS`` (draft and save DAYS days of posts): ``(dry_run, days)``, or None."""
     dry = [t for t in tokens if t.lower() == "dry"]
     rest = [t for t in tokens if t.lower() != "dry"]
     if len(dry) > 1 or len(rest) != 1 or not rest[0].isascii() or not rest[0].isdigit() or len(rest[0]) > 4:  # noqa: PLR2004
@@ -766,10 +766,13 @@ def _scheduler_command(
     thread: bool,
     schedule: tuple[ScheduleEntry, ...] | None = None,
 ) -> bool:
-    """``/scheduler``: run ``SchedulerPost`` (waits for each hour, posts unattended); True when every post went out.
+    """``/scheduler``: draft and save the posts with ``SchedulerPost`` (``run_scheduler`` publishes them).
+
+    Returns:
+        True when every post was saved (dry run: validated).
 
     Raises:
-        MediaGuruError: Nothing could be scheduled (no ``scheduler`` setting, bad number of days); nothing was sent.
+        MediaGuruError: Nothing could be scheduled (no ``scheduler`` setting, bad number of days); nothing was saved.
     """  # ruff: ignore[docstring-extraneous-exception]
     from mediaguru.pipelines.scheduler import ScheduledPost, ScheduledResult, SchedulerPost  # noqa: PLC0415
 
@@ -786,8 +789,7 @@ def _scheduler_command(
     out.print(table)
     if not (dry_run or yes):
         try:
-            question = f"Publish these {len(plan)} posts unattended, waiting for each hour? (Ctrl+C stops)"
-            if not typer.confirm(question):
+            if not typer.confirm(f"Draft and save these {len(plan)} posts for run_scheduler to publish?"):
                 out.print("nothing scheduled")
                 return True
         except typer.Abort:  # no answer (input closed, Ctrl+C): nothing was confirmed, so nothing runs
@@ -796,91 +798,64 @@ def _scheduler_command(
 
     total = len(plan)
     position = {id(item): i for i, item in enumerate(plan, 1)}
-    started: dict[int, float] = {}
+    live: list[Any] = []  # the spinner shown while a post is drafted (so a long LLM run never looks frozen)
 
     def tag(item: ScheduledPost) -> str:
         return f"[{position.get(id(item), '?')}/{total}]"
 
-    live: list[Any] = []  # the spinner currently shown (so a long wait or a long LLM run never looks frozen)
-
-    def spin(text: str) -> None:
-        if live:
-            live.pop().stop()
-        if not err.is_terminal:  # no animation in logs or pipes: the printed lines are enough
-            return
-        status = out.status(text, spinner="dots")
-        status.start()
-        live.append(status)
-
-    def waiting(item: ScheduledPost) -> None:
-        if dry_run:
-            out.print(
-                f"[cyan]{tag(item)} validating[/cyan] {item.when:%Y-%m-%d %H:%M} {escape(item.post)}", highlight=False
-            )
-            return
-        remaining = max(item.when - datetime.now(), timedelta(0))  # noqa: DTZ005
-        out.print(
-            f"[cyan]{tag(item)} waiting for {item.when:%Y-%m-%d %H:%M}[/cyan] "
-            f"(in {str(remaining).split('.')[0]}) {escape(item.post)}",
-            highlight=False,
-        )
-
-    def ticking(item: ScheduledPost, left: timedelta) -> None:
-        spin(f"[cyan]{tag(item)} waiting for {item.when:%H:%M}, {str(left).split('.')[0]} left (Ctrl+C cancels)[/cyan]")
-
     def starting(item: ScheduledPost) -> None:
-        started[id(item)] = time.monotonic()
-        verb = "validating" if dry_run else "time reached, running"
-        out.print(f"[cyan]{tag(item)} {verb}[/cyan] {escape(item.post)} (drafting, publishing...)", highlight=False)
-        spin(f"[cyan]{tag(item)} {escape(item.post)}: drafting and publishing, this can take a minute...[/cyan]")
+        verb = "validating" if dry_run else "drafting"
+        out.print(f"[cyan]{tag(item)} {verb} {item.when:%Y-%m-%d %H:%M}[/cyan] {escape(item.post)}", highlight=False)
+        if err.is_terminal:  # no animation in logs or pipes: the printed lines are enough
+            status = out.status(f"[cyan]{tag(item)} {escape(item.post)}: drafting, this can take a minute...[/cyan]")
+            status.start()
+            live.append(status)
 
     def done(result: ScheduledResult) -> None:
-        if live:
+        while live:
             live.pop().stop()
-        took = time.monotonic() - started.pop(id(result.item), time.monotonic())
         item = result.item
-        if result.error or result.run is None:
-            err.print(
-                f"[red]{tag(item)} {escape(item.post)} failed: {escape(result.error or 'no result')}[/red]",
+        if result.error:
+            err.print(f"[red]{tag(item)} {escape(item.post)} failed: {escape(result.error)}[/red]", highlight=False)
+            return
+        if result.saved is not None:
+            saved = result.saved
+            _show_drafts(list(saved.drafts))
+            out.print(
+                f"[green]{tag(item)}[/green] {escape(saved.subject)}: saved {saved.when:%Y-%m-%d %H:%M}, "
+                f"image {'yes' if saved.has_image else 'no'}",
                 highlight=False,
             )
-            return
-        _show_drafts(result.run.drafts)
-        answers = [(d, r) for d, rs in result.run.results for r in rs]
-        for draft, r in answers:
-            _print_result(draft, r)
-        good = sum(r.ok for _, r in answers)
-        color = "green" if result.ok else "red"
-        out.print(
-            f"[{color}]{tag(item)} {escape(item.post)}: {good}/{len(answers)} platform post(s) OK "
-            f"in {took:.1f}s[/{color}]",
-            highlight=False,
-        )
+        else:
+            _show_drafts([d for d, _ in result.results])
+            answers = [(d, r) for d, rs in result.results for r in rs]
+            for draft, r in answers:
+                _print_result(draft, r)
+            color = "green" if result.ok else "red"
+            good = sum(r.ok for _, r in answers)
+            out.print(
+                f"[{color}]{tag(item)} {escape(item.post)}: {good}/{len(answers)} platform post(s) OK[/{color}]",
+                highlight=False,
+            )
         if result.warning:
             err.print(f"[yellow]warning: {escape(result.warning)}[/yellow]", highlight=False)
 
     try:
         run = asyncio.run(
-            service.arun(
-                days,
-                plan=plan,
-                dry_run=dry_run,
-                thread=thread,
-                on_wait=waiting,
-                on_start=starting,
-                on_tick=ticking,
-                on_result=done,
-            )
+            service.arun(days, plan=plan, dry_run=dry_run, thread=thread, on_start=starting, on_result=done)
         )
     except KeyboardInterrupt:
         while live:
             live.pop().stop()
-        err.print(
-            "[yellow]scheduler stopped: the posts not yet due were cancelled "
-            "(one that was being sent at that moment may have gone out)[/yellow]"
-        )
+        err.print("[yellow]scheduler stopped: the posts already saved stay saved, the others were not drafted[/yellow]")
         return False
-    out.print(f"scheduler finished: {sum(r.ok for r in run.results)}/{len(run.plan)} posts OK")
+    if dry_run:
+        out.print(
+            f"scheduler finished: {sum(r.ok for r in run.results)}/{len(run.plan)} posts OK (dry run, nothing saved)"
+        )
+    else:
+        saved = sum(r.saved is not None for r in run.results)
+        out.print(f"{saved} posts saved; start run_scheduler to publish them")
     return run.ok
 
 
@@ -1056,7 +1031,7 @@ def scheduler(
     ],
     *,
     dry_run: DryOpt = False,
-    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before publishing unattended.")] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Do not ask before drafting and saving.")] = False,
     thread: Annotated[bool, typer.Option("--thread", help="Draft the X posts as threads.")] = False,
     input_file: Annotated[
         Path | None,
@@ -1068,11 +1043,11 @@ def scheduler(
         ),
     ] = None,
 ) -> None:
-    """Post what the `scheduler` setting (or --input FILE) lists, at its hours, for DAYS days, today included.
+    """Draft and save what the `scheduler` setting (or --input FILE) lists, at its hours, for DAYS days, today included.
 
-    Waits in the foreground for each hour and posts unattended (Ctrl+C cancels what has not run).
+    Nothing waits: every post is drafted now and saved with its time; `run_scheduler` publishes it when it is due.
 
-    --dry-run does not wait and sends nothing. Hours already past today are skipped. Not the `schedule` post queue.
+    --dry-run saves nothing and only validates. Hours already past today are skipped. Not the `schedule` post queue.
     """
     schedule = _read_schedule(input_file) if input_file else None
     _exit_for(_scheduler_command(_mg(ctx), days=days, dry_run=dry_run, yes=yes, thread=thread, schedule=schedule))

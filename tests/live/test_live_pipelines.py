@@ -305,7 +305,7 @@ async def test_live_resume_web_page_dry_run(both_platforms: MediaGuru) -> None:
 
 
 async def test_live_scheduler_dry_run(both_platforms: MediaGuru, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``/scheduler dry 1``: a /common_topic and an /arxiv entry run at once through the real pipelines, reviewed."""
+    """``/scheduler dry 1``: a /common_topic and an /arxiv entry are drafted at once by the real pipelines, reviewed."""
     entries = (ScheduleEntry(time(23, 58), "/common_topic"), ScheduleEntry(time(23, 59), "/arxiv"))
     mg = MediaGuru(dataclasses.replace(both_platforms.settings, scheduler=entries), store=both_platforms.store)
     topic_chats, arxiv_chats = Recorder(), Recorder()
@@ -314,12 +314,10 @@ async def test_live_scheduler_dry_run(both_platforms: MediaGuru, monkeypatch: py
     today = date.today()
     clock = datetime.combine(today, time(0, 1))  # before both entries, whatever the real time is
 
-    async def never_sleep(seconds: float) -> None:  # noqa: RUF029  (must be awaitable)
-        raise AssertionError(f"a dry run must not wait ({seconds} s)")
-
     blacklist = ArxivResumePost(mg).blacklist
     before = blacklist.ids()
-    scheduler = SchedulerPost(mg, now=lambda: clock, sleep=never_sleep)
+    scheduler = SchedulerPost(mg, now=lambda: clock)
+    pending = scheduler.store.pending()
     run = await scheduler.arun(1, dry_run=True)
 
     assert [(p.when, p.post) for p in run.plan] == [
@@ -329,17 +327,15 @@ async def test_live_scheduler_dry_run(both_platforms: MediaGuru, monkeypatch: py
     assert len(run.results) == 2
     assert run.ok
     assert [r.item.post for r in run.results] == ["/common_topic", "/arxiv"]
-    topic, article = (r.run for r in run.results)
-    assert all(r.error is None and r.ok for r in run.results), [r.error for r in run.results]
-    assert isinstance(topic, CommonTopicRun)
-    assert isinstance(article, ArxivRun)
-    assert topic.topic in TOPICS
-    check_drafts(topic.drafts, mg)
-    check_dry_results(topic)
+    assert all(r.error is None and r.ok and r.saved is None for r in run.results), [r.error for r in run.results]
+    assert scheduler.store.pending() == pending  # a dry run saves nothing
+    topic, article = run.results
+    topic_drafts = [d for d, _ in topic.results]
+    check_drafts(topic_drafts, mg)
     check_proofreader(topic_chats, mg)
-    assert article.article.id
-    assert article.article.id not in before
-    check_drafts(article.drafts, mg, link=article.article.pdf_url)
-    check_dry_results(article)
+    article_drafts = [d for d, _ in article.results]
+    check_drafts(article_drafts, mg)
     check_proofreader(arxiv_chats, mg)
+    answers = [r for result in run.results for _, rs in result.results for r in rs]
+    assert all(r.ok and r.dry_run and not r.id and not r.url for r in answers)
     assert blacklist.ids() == before  # a dry run never blacklists

@@ -9,13 +9,14 @@ faked, so a wiring bug between the chat layer and the pipelines (``ArxivResumePo
   summaries) and is wired in wherever ``default_chat`` is bound (``pyllmrouter.create_chat`` itself raises);
 * the web is :class:`FakeWeb`, an ``httpx.MockTransport`` with the arXiv API, PDFs, pages, Google Drive and X oEmbed;
 * the platforms are :class:`StubMG`, which records every ``post``/``thread`` call (dry-run pre-flights included);
-* the scheduler gets a :class:`FakeClock` whose ``sleep`` only moves the clock (nothing really waits).
+* the scheduler gets a :class:`FakeClock` (it never waits: it saves the posts under ``<data_dir>/scheduled``).
 
 Nothing here touches the network or sleeps.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -31,11 +32,15 @@ from typer.testing import CliRunner, Result
 
 from mediaguru import cli
 from mediaguru.config import Settings
+from mediaguru.drafting import Draft
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.models import PostResult, Report
 from mediaguru.pipelines import scheduler as scheduler_module
 from mediaguru.pipelines.arxiv import ArxivResumePost, Blacklist
+from mediaguru.pipelines.common_topic import CommonTopicPost
 from mediaguru.pipelines.link_resume import LinkResumePost
+from mediaguru.pipelines.scheduled_runner import run_due
+from mediaguru.scheduled_posts import SavedPost, ScheduledStore
 from tests.pipelines.test_arxiv import entry, feed, minimal_pdf
 
 runner = CliRunner(env={"COLUMNS": "200"})
@@ -456,21 +461,13 @@ class StubMG:
 
 
 class FakeClock:
-    """``now`` and an asynchronous ``sleep`` that only moves ``current`` (nothing really waits)."""
+    """``now`` for the scheduler: a moment the test sets (nothing waits, so it never moves by itself)."""
 
     def __init__(self, start: datetime = START) -> None:
         self.current = start
-        self.sleeps: list[float] = []
-        self.interrupt_after: int | None = None  # raise KeyboardInterrupt on this many-th sleep (1 = the first)  # noqa: E501
 
     def now(self) -> datetime:
         return self.current
-
-    async def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        if self.interrupt_after is not None and len(self.sleeps) >= self.interrupt_after:
-            raise KeyboardInterrupt
-        self.current = datetime.fromtimestamp(self.current.timestamp() + seconds)
 
 
 class Bench:
@@ -499,7 +496,7 @@ class Bench:
 
         class ClockedScheduler(real):  # type: ignore[valid-type, misc]
             def __init__(self, mg: Any, **kw: Any) -> None:
-                super().__init__(mg, now=clock.now, sleep=clock.sleep, **kw)
+                super().__init__(mg, now=clock.now, **kw)
 
         monkeypatch.setattr(scheduler_module, "SchedulerPost", ClockedScheduler)
 
@@ -512,6 +509,14 @@ class Bench:
         """(Re)write the configuration file; see :func:`write_config`."""
         self.config = write_config(self.root, **options)
         return self.config
+
+    def store(self) -> ScheduledStore:
+        """The store the scheduler saves into (``<data_dir>/scheduled``)."""
+        return ScheduledStore(self.root / "data")
+
+    def saved(self) -> list[SavedPost]:
+        """The saved posts still waiting, in time order."""
+        return self.store().pending()
 
     @property
     def blacklist_path(self) -> Path:  # noqa: D102
@@ -1612,19 +1617,24 @@ def schedule(*pairs: tuple[str, str]) -> str:
     return json.dumps([{"hour": hour, "post": post} for hour, post in pairs])
 
 
-def test_scheduler_dry_validates_every_entry_without_waiting_or_sending(bench: Bench) -> None:
+def last_part(draft: Draft) -> str:
+    """The text of a single post, or the last tweet of a thread (where the link and the hashtags go)."""
+    return draft.parts[-1] if draft.parts else draft.text
+
+
+def test_scheduler_dry_validates_every_entry_without_saving_or_sending(bench: Bench) -> None:
     res = ok(bench.chat("/scheduler dry 2"))
-    assert bench.clock.sleeps == []
     assert bench.clock.current == START
     assert bench.mg.sent == []
     assert len(bench.mg.dry) == 16  # 2 days x (4 posts of /common_topic + 4 of /arxiv)
+    assert bench.saved() == []
     assert not bench.blacklist_path.exists()
     text = squash(res)
     assert "4 scheduled post(s)" in text
     for due, post in (("12-10 07:00", "/common_topic"), ("12-10 19:00", "/arxiv"), ("12-11 07:00", "/common_topic")):
         assert f"validating 2026-{due} {post}" in text
-    assert "scheduler finished: 4/4 posts OK" in text
-    assert "Publish these" not in text
+    assert "scheduler finished: 4/4 posts OK (dry run, nothing saved)" in text
+    assert "Draft and save these" not in text
 
 
 def test_scheduler_dry_never_asks_so_nothing_is_swallowed(bench: Bench) -> None:
@@ -1639,43 +1649,45 @@ def test_scheduler_table_lists_the_plan_in_time_order(bench: Bench) -> None:
     assert order == sorted(order)
 
 
-def test_scheduler_waits_for_each_hour_and_runs_the_right_pipeline(bench: Bench) -> None:
+def test_scheduler_saves_each_post_with_its_hour_and_publishes_nothing(bench: Bench) -> None:
     res = ok(bench.chat("/scheduler 2", yes=True))
-    assert [c.at for c in bench.mg.sent[::4]] == [at(10, 7), at(10, 19), at(11, 7), at(11, 19)]
-    assert len(bench.mg.sent) == 16
-    texts = bench.mg.texts()
-    assert all("about market risk" in t for t in texts[:4])
-    assert all(link_block(t, PDF_LINK.format(FIRST)) for t in texts[4:8])
-    assert all("about market risk" in t for t in texts[8:12])
-    assert all(link_block(t, PDF_LINK.format(SECOND)) for t in texts[12:])  # day 2 skips the paper of day 1
-    assert bench.blacklisted() == [FIRST, SECOND]
-    assert "scheduler finished: 4/4 posts OK" in res.output
+    assert bench.mg.calls == []  # not even a dry-run pre-flight: run_scheduler publishes later
+    saved = bench.saved()
+    assert [p.when for p in saved] == [at(10, 7), at(10, 19), at(11, 7), at(11, 19)]
+    assert all(len(p.drafts) == 4 for p in saved)
+    assert all("about market risk" in last_part(d) for p in saved[::2] for d in p.drafts)
+    assert all(link_block(last_part(d), PDF_LINK.format(FIRST)) for d in saved[1].drafts)
+    assert all(link_block(last_part(d), PDF_LINK.format(SECOND)) for d in saved[3].drafts)  # day 1's paper is taken
+    assert [p.subject for p in saved[::2]] == ["market risk", "market risk"]
+    assert bench.blacklisted() == [FIRST, SECOND]  # blacklisted as soon as saved
+    text = squash(res)
+    assert "market risk: saved 2026-12-10 07:00, image no" in text
+    assert "4 posts saved; start run_scheduler to publish them" in text
 
 
-def test_scheduler_sleeps_in_short_steps_until_the_last_hour(bench: Bench) -> None:
+def test_scheduler_never_waits(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def never(seconds: float) -> None:  # ruff: ignore[unused-async]
+        raise AssertionError(f"the scheduler must not wait ({seconds} s)")
+
+    monkeypatch.setattr(asyncio, "sleep", never)
     ok(bench.chat("/scheduler 2", yes=True))
-    assert max(bench.clock.sleeps) <= 30
-    assert sum(bench.clock.sleeps) == 37 * 3600  # 06:00 -> 19:00 the next day
-    assert bench.clock.current == at(11, 19)
+    assert len(bench.saved()) == 4
+    assert bench.clock.current == START
 
 
-def test_scheduler_nothing_is_sent_before_its_hour(bench: Bench) -> None:
-    bench.clock.interrupt_after = 100  # 50 minutes after 06:00, still before 07:00
-    res = bench.chat("/scheduler 1", yes=True)
-    assert bench.mg.calls == []
-    assert res.exit_code == 1
-    assert bench.clock.current < at(10, 7)
-
-
-def test_scheduler_every_real_send_is_preceded_by_its_dry_run_preflight(bench: Bench) -> None:
+def test_scheduler_saved_posts_are_published_by_run_scheduler_with_a_pre_flight(bench: Bench) -> None:
     ok(bench.chat("/scheduler 1", yes=True))
-    assert [c.dry_run for c in bench.mg.calls] == ([True] * 4 + [False] * 4) * 2
+    done = asyncio.run(run_due(bench.mg, bench.store(), now=lambda: at(10, 7)))  # type: ignore[arg-type]
+    assert [r.ok for r in done] == [True]
+    assert [c.dry_run for c in bench.mg.calls] == [True] * 4 + [False] * 4
+    assert all("about market risk" in t for t in bench.mg.texts())
+    assert [p.when for p in bench.saved()] == [at(10, 19)]  # the /arxiv post is not due yet
 
 
 def test_scheduler_asks_once_and_runs_unattended_after_a_yes(bench: Bench) -> None:
     res = ok(bench.chat("/scheduler 1", "y"))
-    assert "Publish these 2 posts unattended, waiting for each hour? (Ctrl+C stops)" in squash(res)
-    assert len(bench.mg.sent) == 8
+    assert "Draft and save these 2 posts for run_scheduler to publish?" in squash(res)
+    assert len(bench.saved()) == 2
     assert len(bench.llm.instructions) == 2  # neither pipeline asked for a confirmation of its own
 
 
@@ -1683,7 +1695,7 @@ def test_scheduler_a_no_schedules_nothing(bench: Bench) -> None:
     res = ok(bench.chat("/scheduler 1", "n"))
     assert "nothing scheduled" in res.output
     assert bench.mg.calls == []
-    assert bench.clock.sleeps == []
+    assert bench.saved() == []
     assert bench.llm.chats == []
 
 
@@ -1692,13 +1704,13 @@ def test_scheduler_confirmation_cut_short_by_the_end_of_input_runs_nothing(bench
     assert res.exit_code == 1
     assert "nothing scheduled: no confirmation" in res.output
     assert bench.mg.calls == []
-    assert bench.clock.sleeps == []
+    assert bench.saved() == []
 
 
 def test_scheduler_yes_flag_skips_the_question(bench: Bench) -> None:
     res = ok(bench.chat("/scheduler 1", yes=True))
-    assert "Publish these" not in res.output
-    assert len(bench.mg.sent) == 8
+    assert "Draft and save these" not in res.output
+    assert len(bench.saved()) == 2
 
 
 def test_scheduler_skips_the_hours_already_passed_today(bench: Bench) -> None:
@@ -1707,9 +1719,9 @@ def test_scheduler_skips_the_hours_already_passed_today(bench: Bench) -> None:
     text = squash(res)
     assert "1 scheduled post(s)" in text
     assert "2026-12-10 07:00" not in text
-    assert [c.at for c in bench.mg.sent] == [at(10, 19)] * 4
-    assert all(link_block(t, PDF_LINK.format(FIRST)) for t in bench.mg.texts())
-    assert sum(bench.clock.sleeps) == 11 * 3600
+    (saved,) = bench.saved()
+    assert saved.when == at(10, 19)
+    assert all(link_block(last_part(d), PDF_LINK.format(FIRST)) for d in saved.drafts)
 
 
 def test_scheduler_an_hour_that_is_exactly_now_counts_as_passed(bench: Bench) -> None:
@@ -1723,7 +1735,7 @@ def test_scheduler_nothing_left_today_is_not_an_error(bench: Bench) -> None:
     res = ok(bench.chat("/scheduler 1", "/help"))
     assert "nothing to schedule: every hour of the scheduler has already passed today" in squash(res)
     assert bench.mg.calls == []
-    assert bench.clock.sleeps == []
+    assert bench.saved() == []
     assert bench.llm.instructions == []  # /help was a command, not an answer
 
 
@@ -1738,14 +1750,13 @@ def test_scheduler_two_days_when_today_is_over_runs_only_tomorrow(bench: Bench) 
     assert "2026-12-10 19:00" not in text
 
 
-def test_scheduler_midnight_hour_waits_the_few_seconds_left(bench: Bench) -> None:
+def test_scheduler_midnight_hour_is_tomorrow(bench: Bench) -> None:
     bench.configure(scheduler=schedule(("00:00", "/common_topic")))
     bench.clock.current = datetime(2026, 12, 10, 23, 59, 45)  # noqa: DTZ001
     res = ok(bench.chat("/scheduler 1", yes=True))
     assert "nothing to schedule" in squash(res)
-    res = ok(bench.chat("/scheduler 2", yes=True))
-    assert bench.clock.sleeps == [15.0]
-    assert [c.at for c in bench.mg.sent] == [at(11, 0)] * 4
+    ok(bench.chat("/scheduler 2", yes=True))
+    assert [p.when for p in bench.saved()] == [at(11, 0)]
 
 
 def test_scheduler_one_failing_post_does_not_stop_the_rest_and_the_exit_code_is_1(bench: Bench) -> None:
@@ -1753,28 +1764,18 @@ def test_scheduler_one_failing_post_does_not_stop_the_rest_and_the_exit_code_is_
     bench.web.papers = [FIRST]  # the second /arxiv finds nothing new
     res = bench.chat("/scheduler 2", yes=True)
     assert res.exit_code == 1
-    assert len(bench.mg.sent) == 12  # arxiv, common_topic, (failed arxiv), common_topic
     assert "/arxiv failed: no new arXiv q-fin paper to post" in errs(res)
-    assert "scheduler finished: 3/4 posts OK" in res.output
-    assert [c.at for c in bench.mg.sent[::4]] == [at(10, 7), at(10, 19), at(11, 19)]
-    assert all("about market risk" in t for t in bench.mg.texts()[-4:])
+    assert "3 posts saved; start run_scheduler to publish them" in squash(res)
+    saved = bench.saved()
+    assert [p.when for p in saved] == [at(10, 7), at(10, 19), at(11, 19)]
+    assert all("about market risk" in last_part(d) for d in saved[-1].drafts)
 
 
-def test_scheduler_a_platform_that_refuses_makes_the_post_fail_but_not_the_schedule(bench: Bench) -> None:
-    bench.mg.fail = {"x"}
-    res = bench.chat("/scheduler 1", yes=True)
-    assert res.exit_code == 1
-    assert "scheduler finished: 0/2 posts OK" in res.output
-    assert res.output.count("FAILED") == 4
-    assert len(bench.mg.sent) == 8  # the second post still ran
-    assert bench.blacklisted() == [FIRST]  # LinkedIn accepted the paper
-
-
-def test_scheduler_an_arxiv_post_every_platform_refuses_is_not_blacklisted(bench: Bench) -> None:
-    bench.mg.fail = {"x", "linkedin"}
-    res = bench.chat("/scheduler 1", yes=True)
-    assert res.exit_code == 1
-    assert not bench.blacklist_path.exists()
+def test_scheduler_blacklists_the_paper_when_it_is_saved_whatever_the_platforms_say(bench: Bench) -> None:
+    bench.mg.fail = {"x", "linkedin"}  # irrelevant: nothing is sent while scheduling
+    ok(bench.chat("/scheduler 1", yes=True))
+    assert bench.mg.calls == []
+    assert bench.blacklisted() == [FIRST]
 
 
 def test_scheduler_an_unavailable_model_fails_every_post_but_runs_them_all(bench: Bench) -> None:
@@ -1790,35 +1791,30 @@ def test_scheduler_an_unavailable_model_fails_every_post_but_runs_them_all(bench
 def test_scheduler_a_crash_inside_one_post_is_reported_and_the_schedule_goes_on(
     bench: Bench, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def crash(_self: ArxivResumePost, **_: object) -> None:  # ruff: ignore[unused-async]
+    async def crash(_self: ArxivResumePost, *_: object) -> None:  # ruff: ignore[unused-async]
         raise RuntimeError("bug in arxiv")
 
-    monkeypatch.setattr(ArxivResumePost, "arun", crash)
+    monkeypatch.setattr(ArxivResumePost, "prepare", crash)
     res = bench.chat("/scheduler 2", yes=True)
     assert res.exit_code == 1
     assert errs(res).count("RuntimeError: bug in arxiv") == 2
-    assert len(bench.mg.sent) == 8  # both /common_topic posts went out
-    assert "scheduler finished: 2/4 posts OK" in res.output
+    assert [p.subject for p in bench.saved()] == ["market risk", "market risk"]  # both /common_topic posts were saved
+    assert "2 posts saved; start run_scheduler to publish them" in squash(res)
 
 
-def test_scheduler_ctrl_c_while_waiting_stops_it_cleanly(bench: Bench) -> None:
-    bench.clock.interrupt_after = 3
+def test_scheduler_ctrl_c_stops_it_and_keeps_what_was_saved(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def interrupted(_self: ArxivResumePost, *_: object) -> None:  # ruff: ignore[unused-async]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ArxivResumePost, "prepare", interrupted)
     res = bench.chat("/scheduler 2", "/help", yes=True)
     assert res.exit_code == 1
-    assert "scheduler stopped: the posts not yet due were cancelled" in errs(res)
-    assert "scheduler finished" not in res.output
+    assert "scheduler stopped: the posts already saved stay saved" in errs(res)
+    assert "posts saved;" not in res.output
+    assert [p.when for p in bench.saved()] == [at(10, 7)]
+    assert not bench.blacklist_path.exists()  # the /arxiv post never got drafted
     assert bench.mg.calls == []
     assert res.output.count("/scheduler [dry] DAYS") == 2  # the chat survived: /help answered
-
-
-def test_scheduler_ctrl_c_keeps_the_posts_that_already_went_out(bench: Bench) -> None:
-    bench.clock.interrupt_after = 121  # the 120 sleeps up to 07:00, then the first one towards 19:00
-    res = bench.chat("/scheduler 1", yes=True)
-    assert res.exit_code == 1
-    assert len(bench.mg.sent) == 4
-    assert all("about market risk" in t for t in bench.mg.texts())
-    assert not bench.blacklist_path.exists()  # the /arxiv post never ran
-    assert "scheduler stopped" in errs(res)
 
 
 @pytest.mark.parametrize("args", ["abc", "-1", "1.5", "", "dry", "1 2", "dry dry 1", "1 dry dry", "٣", "+1", "1e1"])
@@ -1826,7 +1822,7 @@ def test_scheduler_bad_days_is_a_usage_line(bench: Bench, args: str) -> None:
     res = ok(bench.chat(f"/scheduler {args}"))
     assert "usage: /scheduler [dry] DAYS" in errs(res)
     assert bench.mg.calls == []
-    assert bench.clock.sleeps == []
+    assert bench.saved() == []
     assert bench.llm.chats == []
 
 
@@ -1879,18 +1875,18 @@ def test_scheduler_an_invalid_setting_is_a_configuration_error_before_the_chat_s
 def test_scheduler_runs_the_pipelines_of_the_entries_in_the_order_of_their_hours(bench: Bench) -> None:
     bench.configure(scheduler=schedule(("19:00", "/common_topic"), ("07:00", "/arxiv"), ("12:00", "/common_topic")))
     ok(bench.chat("/scheduler 1", yes=True))
-    texts = bench.mg.texts()
-    assert [c.at for c in bench.mg.sent[::4]] == [at(10, 7), at(10, 12), at(10, 19)]
-    assert all(link_block(t, PDF_LINK.format(FIRST)) for t in texts[:4])
-    assert all("about market risk" in t for t in texts[4:])
+    saved = bench.saved()
+    assert [p.when for p in saved] == [at(10, 7), at(10, 12), at(10, 19)]
+    assert all(link_block(last_part(d), PDF_LINK.format(FIRST)) for d in saved[0].drafts)
+    assert all("about market risk" in last_part(d) for p in saved[1:] for d in p.drafts)
     assert bench.llm.menus == [list(ARXIV_IDS)]
 
 
 def test_scheduler_two_entries_at_the_same_hour_both_run(bench: Bench) -> None:
     bench.configure(scheduler=schedule(("07:00", "/common_topic"), ("07:00", "/common_topic")))
     res = ok(bench.chat("/scheduler 1", yes=True))
-    assert len(bench.mg.sent) == 8
-    assert "scheduler finished: 2/2 posts OK" in res.output
+    assert [p.when for p in bench.saved()] == [at(10, 7), at(10, 7)]
+    assert "2 posts saved; start run_scheduler to publish them" in res.output
 
 
 def test_scheduler_follows_the_thread_toggle_for_common_topic_only(bench: Bench) -> None:
@@ -1922,8 +1918,9 @@ def test_scheduler_proofreader_reviews_every_scheduled_post(bench: Bench) -> Non
     bench.llm.findings = "1. Needs a caveat."
     ok(bench.chat("/scheduler 1", yes=True))
     assert len(bench.llm.of("reviewer")) == 4  # two platforms x two posts
-    assert all(t.startswith("Revised Post") for t in bench.mg.texts())
-    assert all(link_block(t, PDF_LINK.format(FIRST)) for t in bench.mg.texts()[4:])
+    saved = bench.saved()
+    assert all(last_part(d).startswith("Revised Post") for p in saved for d in p.drafts)
+    assert all(link_block(last_part(d), PDF_LINK.format(FIRST)) for d in saved[1].drafts)
 
 
 def test_scheduler_one_client_serves_the_whole_chat_session(bench: Bench) -> None:
@@ -1939,7 +1936,7 @@ def test_command_dry_run_validates_every_post_and_exits_0(bench: Bench) -> None:
     assert res.exit_code == 0, res.output
     assert len(bench.mg.dry) == 8
     assert bench.mg.sent == []
-    assert bench.clock.sleeps == []
+    assert bench.saved() == []
     assert "scheduler finished: 2/2 posts OK" in res.output
     assert bench.made == 1
 
@@ -1983,47 +1980,49 @@ def test_command_days_range_is_in_the_message(bench: Bench) -> None:
 
 
 @pytest.mark.parametrize("flag", ["--yes", "-y"])
-def test_command_yes_runs_unattended_without_asking(bench: Bench, flag: str) -> None:
+def test_command_yes_saves_without_asking(bench: Bench, flag: str) -> None:
     res = bench.tool("1", flag)
     assert res.exit_code == 0, res.output
-    assert len(bench.mg.sent) == 8
-    assert [c.at for c in bench.mg.sent[::4]] == [at(10, 7), at(10, 19)]
-    assert "Publish these" not in res.output
+    assert bench.mg.calls == []
+    assert [p.when for p in bench.saved()] == [at(10, 7), at(10, 19)]
+    assert "Draft and save these" not in res.output
     assert bench.blacklisted() == [FIRST]
 
 
-def test_command_asks_before_publishing_and_a_no_stops(bench: Bench) -> None:
+def test_command_asks_before_saving_and_a_no_stops(bench: Bench) -> None:
     res = bench.tool("1", text="n\n")
     assert res.exit_code == 0
-    assert "Publish these 2 posts unattended" in squash(res)
+    assert "Draft and save these 2 posts for run_scheduler to publish?" in squash(res)
     assert "nothing scheduled" in res.output
     assert bench.mg.calls == []
-    assert bench.clock.sleeps == []
+    assert bench.saved() == []
 
 
-def test_command_a_yes_publishes(bench: Bench) -> None:
+def test_command_a_yes_saves(bench: Bench) -> None:
     res = bench.tool("1", text="y\n")
     assert res.exit_code == 0, res.output
-    assert len(bench.mg.sent) == 8
+    assert len(bench.saved()) == 2
 
 
-def test_command_with_the_input_ended_at_the_question_publishes_nothing(bench: Bench) -> None:
+def test_command_with_the_input_ended_at_the_question_saves_nothing(bench: Bench) -> None:
     res = bench.tool("1", text="")
     assert res.exit_code == 1  # nothing was confirmed: a script must see that nothing ran
     assert "nothing scheduled: no confirmation" in res.output
     assert bench.mg.calls == []
+    assert bench.saved() == []
 
 
 def test_command_thread_flag_drafts_common_topic_as_a_thread(bench: Bench) -> None:
     res = bench.tool("1", "--yes", "--thread")
     assert res.exit_code == 0, res.output
-    assert [c.kind for c in bench.mg.sent] == ["post", "thread", "post", "thread", "post", "post", "post", "post"]
-    assert [len(c.parts) for c in threads(bench)] == [3, 3]
+    drafts = [d for p in bench.saved() for d in p.drafts]
+    assert [d.thread for d in drafts] == [False, True, False, True, False, False, False, False]
+    assert [len(d.parts) for d in drafts if d.thread] == [3, 3]
 
 
 def test_command_without_thread_flag_is_single_posts(bench: Bench) -> None:
     bench.tool("1", "--yes")
-    assert threads(bench) == []
+    assert not any(d.thread for p in bench.saved() for d in p.drafts)
 
 
 def test_command_dry_run_with_thread(bench: Bench) -> None:
@@ -2032,29 +2031,26 @@ def test_command_dry_run_with_thread(bench: Bench) -> None:
     assert len([c for c in bench.mg.dry if c.kind == "thread"]) == 2
 
 
-def test_command_failed_post_exits_1(bench: Bench) -> None:
-    bench.mg.fail = {"x"}
-    res = bench.tool("1", "--yes")
-    assert res.exit_code == 1
-    assert "scheduler finished: 0/2 posts OK" in res.output
-
-
 def test_command_one_failing_post_does_not_stop_the_others(bench: Bench) -> None:
     bench.configure(scheduler=schedule(("07:00", "/arxiv"), ("19:00", "/common_topic")))
     bench.web.papers = []  # the paper search finds nothing
     res = bench.tool("1", "--yes")
     assert res.exit_code == 1
     assert "/arxiv failed" in errs(res)
-    assert len(bench.mg.sent) == 4
-    assert "scheduler finished: 1/2 posts OK" in res.output
+    assert [p.when for p in bench.saved()] == [at(10, 19)]
+    assert "1 posts saved; start run_scheduler to publish them" in res.output
 
 
-def test_command_ctrl_c_exits_1_with_a_message(bench: Bench) -> None:
-    bench.clock.interrupt_after = 2
+def test_command_ctrl_c_exits_1_with_a_message(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def interrupted(*_: object, **__: object) -> None:  # ruff: ignore[unused-async]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(CommonTopicPost, "prepare", interrupted)
     res = bench.tool("1", "--yes")
     assert res.exit_code == 1
     assert "scheduler stopped" in errs(res)
     assert bench.mg.calls == []
+    assert bench.saved() == []
 
 
 def test_command_nothing_left_today_exits_0(bench: Bench) -> None:
@@ -2094,7 +2090,7 @@ def test_command_help_documents_days_and_the_flags() -> None:
     res = runner.invoke(cli.app, ["scheduler", "--help"])
     text = squash(res)
     assert res.exit_code == 0
-    for needle in ("DAYS", "--dry-run", "--yes", "--thread", "today included"):
+    for needle in ("DAYS", "--dry-run", "--yes", "--thread", "today included", "run_scheduler"):
         assert needle in text
 
 
@@ -2141,9 +2137,10 @@ def test_backslash_arxiv_publishes_and_blacklists(bench: Bench) -> None:
     assert bench.blacklisted() == [FIRST]
 
 
-def test_backslash_common_topic_and_scheduler_publish(bench: Bench) -> None:
+def test_backslash_common_topic_publishes_and_scheduler_saves(bench: Bench) -> None:
     ok(bench.chat("\\common_topic", "\\scheduler 1", yes=True))
-    assert len(bench.mg.sent) == 12
+    assert len(bench.mg.sent) == 4
+    assert len(bench.saved()) == 2
 
 
 def test_backslash_post_and_dry_and_help_and_quit(bench: Bench) -> None:

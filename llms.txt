@@ -45,6 +45,7 @@ Images: a post carries either a file or a pyllmrouter-generated image (`post --g
 - [src/mediaguru/scheduler.py](src/mediaguru/scheduler.py): `Scheduler`: JSON-file queue of future one-off posts (`mediaguru schedule add|list|cancel|run`); not the daily scheduler below
 - [src/mediaguru/history.py](src/mediaguru/history.py): append-only JSONL publish log
 - [src/mediaguru/scheduled_posts.py](src/mediaguru/scheduled_posts.py): `ScheduledStore` / `SavedPost`: scheduled posts saved on disk (`<data_dir>/scheduled/<id>.json`, claimed by rename to `.running`, outcome in `done/`)
+- [src/mediaguru/pipelines/scheduled_runner.py](src/mediaguru/pipelines/scheduled_runner.py): `run_due()` / `run_forever()`: publish the saved scheduled posts that are due (claim, publish, finish; a failed post is recorded, never retried)
 - [src/mediaguru/drafting.py](src/mediaguru/drafting.py): `DraftSession`, `Draft`, prompts, reply parser, limit retry, proofreader round, `place_links()` / `trim_url()` (pyllmrouter, lazy)
 - [src/mediaguru/pipelines/arxiv.py](src/mediaguru/pipelines/arxiv.py): `ArxivResumePost`: arXiv q-fin search, LLM selection, PDF download, summary, posts, publish, blacklist (`/arxiv` in chat and in the scheduler; no CLI command of its own)
 - [src/mediaguru/pipelines/common_topic.py](src/mediaguru/pipelines/common_topic.py): `CommonTopicPost`: random `[llm] common_topics` topic, drafted and published (`/common_topic` in chat and in the scheduler; no CLI command of its own)

@@ -1,7 +1,8 @@
 # Copy to ./config.toml or ~/.mediaguru/config.toml. NO secrets here: they are environment variables.
-data_dir = "~/.mediaguru"              # tokens.json, queue.json, history.jsonl, images/, arxiv/, arxiv_blacklist.json
+data_dir = "~/.mediaguru"              # tokens.json, queue.json, history.jsonl, images/, scheduled/, arxiv/, arxiv_blacklist.json
 platforms = ["x", "linkedin"]          # default targets of `mediaguru post`
-# scheduler: what `/scheduler DAYS` (in `mediaguru chat`) and `mediaguru scheduler DAYS` post every day, unattended.
+# scheduler: what `/scheduler DAYS` (in `mediaguru chat`) and `mediaguru scheduler DAYS` draft and SAVE for every day. The hours are saved with
+# each post, not waited for: `mediaguru run_scheduler` publishes a saved post when its hour comes (`mediaguru scheduled_list` shows what waits).
 # One JSON string (not a TOML array): a list of {"hour": "H:MM" or "HH:MM", "post": a chat command: "/write SUBJECT", "/arxiv [LINK]", "/resume LINK", "/common_topic [trend]"} objects, hours in
 # local time. Put it here (before the first [section]) or inside [llm], not both. It is commented out: to use it, uncomment ALL the lines
 # below (remove the leading "# "). `mediaguru scheduler DAYS --input FILE` reads the same JSON from a file instead.

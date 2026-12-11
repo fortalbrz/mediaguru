@@ -21,7 +21,7 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 - **Simple**: `post()` / `await apost()`; per-platform results as plain values, never a half-raised batch.
 - **Safe by default**: secrets only in environment variables, tokens stored outside your repo, servers bind loopback, `--dry-run` everywhere.
 - **Lightweight**: core needs only `httpx`, `typer`, `rich`. API/MCP servers are optional extras.
-- **Social-media toolbox**: Markdown → Unicode styling, X thread splitting with exact character weighting, scheduling queue, daily scheduler, publish history, delete, account status.
+- **Social-media toolbox**: Markdown → Unicode styling, X thread splitting with exact character weighting, scheduling queue, daily scheduler (posts saved on disk, published when due), publish history, delete, account status.
 
 > Platform rules change. [docs/api-reference.md](docs/api-reference.md) records what was verified against the official
 > docs (and what was **not**). X is pay-per-use: check current prices before automating.
@@ -142,7 +142,7 @@ version = "202611"
 [llm]                                  # LLM drafting, see "Draft posts with an LLM"
 languages = ["pt-BR", "en-US"]
 x_tier = "free"                        # "free", "pro" or "premium"
-# scheduler = """...JSON..."""         # `/scheduler DAYS`, see "Scheduled posts" (top level or here)
+# scheduler = """...JSON..."""         # `/scheduler DAYS` saves these posts for later, see "Scheduled posts" (top level or here)
 ```
 
 Environment variables:
@@ -225,7 +225,9 @@ mediaguru post TEXT [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--vi
                     [--file PATH] [--markdown|--plain] [--dry-run] [--generate-image PROMPT]
 mediaguru thread TEXT            # split a long text into an X thread
 mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X posts and publishes them on request
-mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # post what the `scheduler` setting (or the JSON FILE, instead of it) lists, at its hours, for DAYS days (1-31)
+mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # draft and SAVE what the `scheduler` setting (or the JSON FILE, instead of it) lists, at its hours, for DAYS days (1-31)
+mediaguru scheduled_list         # the saved posts that wait: when, subject, image (--json: id, when, subject, image)
+mediaguru run_scheduler [--once] # publish the saved posts when their time comes (checks every 10 minutes, Ctrl+C stops)
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
 mediaguru status                 # colour-coded authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID
@@ -245,10 +247,10 @@ image providers are usable. It exits 1 on errors; `--fix` repairs what it can (u
 `mediaguru --version` prints the version from `pyproject.toml`.
 
 `--json` and `--config` are **root options**: write `mediaguru --json post "Hi" --plain` or
-`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history` style commands only (the ones that print a report or a list), not to `chat` or `scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler." Markdown is converted by default;
+`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history`, `scheduled_list` style commands only (the ones that print a report or a list), not to `chat`, `scheduler` or `run_scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler." Markdown is converted by default;
 `--plain` sends the text as typed. `schedule add` queues one job per distinct platform text. `mediaguru scheduler` is a different
-feature (daily generated posts, see [Scheduled posts](#scheduled-posts-scheduler-mediaguru-scheduler)); `arxiv`, `resume` and
-`common_topic` have no command of their own: they are chat commands (and `/arxiv` / `/common_topic` can be scheduled).
+feature (generated posts saved on disk and published by `run_scheduler`, see [Scheduled posts](#scheduled-posts-scheduler-schedule-scheduled_list-run_scheduler)); `arxiv`, `resume` and
+`common_topic` have no command of their own: they are chat commands (and can be scheduled).
 
 Exit codes: `0` success · `1` at least one platform failed · `2` bad arguments, configuration, authorization or validation.
 `schedule run --once` fits cron / Windows Task Scheduler. A due job is first claimed as `running`; if the process
@@ -278,20 +280,20 @@ professional LinkedIn post and an informal X post, both with plenty of emoji; `/
 |---|---|
 | `/write SUBJECT` | write the posts about SUBJECT (one per platform and language); `/write make it shorter` revises them |
 | `/post [x\|linkedin] [lang ...]` | publish the drafts (all, or only those matching the filters, e.g. `/post x pt-BR`) after a confirmation (`--yes` skips it) |
+| `/schedule [x\|linkedin] [lang ...] HH:MM` | save the drafts (all, or only those matching the filters) to publish at HH:MM (24 h, local; tomorrow if it has passed); nothing is sent now, [`run_scheduler`](#scheduled-posts-scheduler-schedule-scheduled_list-run_scheduler) publishes it |
 | `/dry [x\|linkedin] [lang ...]` | validate against the platforms, send nothing |
 | `/thread [on\|off]` | draft the X post as a thread (`x_thread_prompt`) instead of one post (`x_prompt`); without argument it toggles |
 | `/image PATH \| gen [prompt] \| off` | attach a file or a generated image (see [Images](#images)) |
 | `/arxiv [dry] [LINK]` | [arXiv paper](#arxiv-paper-of-the-day-arxiv): the paper you link, or one it finds |
 | `/resume [dry] URI` | [summarize any link](#link-summary-resume) and post it with the original link |
 | `/common_topic [dry] [trend]` | [post about a random topic](#random-topic-post-common_topic) of `common_topics`; with `trend`, about what is trending on it now (web search) |
-| `/scheduler [dry] DAYS` | [post on a daily schedule](#scheduled-posts-scheduler-mediaguru-scheduler) for DAYS days; waits and posts unattended |
+| `/scheduler [dry] DAYS` | [draft and save the daily schedule](#scheduled-posts-scheduler-schedule-scheduled_list-run_scheduler) for DAYS days now; `run_scheduler` publishes it |
 | `/help`, `/quit` (`/exit`) | show this list; leave the chat |
 
 A leading backslash works too (`\arxiv` = `/arxiv`, easier to type on Windows). Every post is published by itself to its
 own platform and a failure never stops the others. **Nothing is published without your say-so**: a chat draft goes out
 only on `/post`, and the pipelines (`/arxiv`, `/resume`, `/common_topic`) show what they wrote and ask first (`mediaguru chat --yes`
-skips every confirmation: `/post`, the pipelines and `/scheduler`). `/scheduler` is the exception: you confirm the whole plan once and its posts then go out
-unattended. Wherever a post carries a link, the link is placed once, at the end, just before the trailing hashtags (on the last tweet of a thread; a tweet that was only the link or its `2/` number is dropped). A closing `)` that belongs to the link (Wikipedia style) is kept; trailing punctuation, markdown and quotes are removed.
+skips every confirmation: `/post`, the pipelines and `/scheduler`). Answering `n` to "Publish N posts?" (`/post`, `/common_topic`, `/arxiv`, `/resume`, `/github`) offers to save the posts for later: type an `HH:MM` (same as `/schedule`) or press Enter to drop them. Scheduled posts are published later by `mediaguru run_scheduler`, without asking again. Wherever a post carries a link, the link is placed once, at the end, just before the trailing hashtags (on the last tweet of a thread; a tweet that was only the link or its `2/` number is dropped). A closing `)` that belongs to the link (Wikipedia style) is kept; trailing punctuation, markdown and quotes are removed.
 
 Settings in the `[llm]` section of `config.toml`:
 
@@ -356,7 +358,7 @@ The same drafting is available as `POST /draft` (REST) and `draft_post` (MCP); t
 ### arXiv paper of the day (`/arxiv`)
 
 Inside `mediaguru chat`, `/arxiv` runs the `ArxivResumePost` pipeline (needs `pip install "mediaguru[arxiv]"`; it is only
-a chat command, there is no `mediaguru arxiv`, but it can be a [scheduler](#scheduled-posts-scheduler-mediaguru-scheduler) entry):
+a chat command, there is no `mediaguru arxiv`, but it can be a [scheduler](#scheduled-posts-scheduler-schedule-scheduled_list-run_scheduler) entry):
 
 1. searches the newest quantitative-finance papers on [arXiv q-fin](https://arxiv.org/archive/q-fin);
 2. the LLM picks the one that matters most to a quantitative researcher on a trading desk (trading, derivatives
@@ -385,7 +387,7 @@ common_topics = "market risk;portfolio construction;trading psychology"
 
 Inside `mediaguru chat`, `/common_topic` picks one at random, drafts one post per platform and language about it (honouring
 `/thread`), shows them and asks before publishing (`--yes` skips it); `/common_topic dry` only validates. `/common_topic trend` (combinable: `/common_topic dry trend`) first asks the LLM to web-search the most trending subject on the picked topic (shown before the posts) and writes about that; it needs a provider with web search (the Claude, Gemini and Anthropic backends search natively, the others get DuckDuckGo results). A scheduled entry can use it as `/common_topic trend`. It is a chat
-command only (there is no `mediaguru common-topic`), though `/common_topic` can be a [scheduler](#scheduled-posts-scheduler-mediaguru-scheduler) entry. It does not remember what it posted, so a topic can repeat. `common_topics` may also be a TOML list of strings.
+command only (there is no `mediaguru common-topic`), though `/common_topic` can be a [scheduler](#scheduled-posts-scheduler-schedule-scheduled_list-run_scheduler) entry. It does not remember what it posted, so a topic can repeat. `common_topics` may also be a TOML list of strings.
 
 ### Link summary (`/resume`)
 
@@ -419,11 +421,14 @@ cannot close the prompt fences; a page built by JavaScript contributes its meta 
 again. For example `/resume https://x.com/HuggingModels/status/2129668957653410064`. The proofreader
 applies as to every draft.
 
-### Scheduled posts (`/scheduler`, `mediaguru scheduler`)
+### Scheduled posts (`/scheduler`, `/schedule`, `scheduled_list`, `run_scheduler`)
+
+Scheduling **only saves**. Nothing waits for an hour: the posts are drafted now and stored on disk with the time they are due,
+and a separate command, `mediaguru run_scheduler`, publishes each one when its time comes.
 
 Put the daily posting plan in `config.toml` as the `scheduler` key: one **JSON string** (not a TOML array) listing, for
 each entry, the local `hour` (`"HH:MM"`) and the `post` command to run, which is any of these chat commands, with its argument: `/write SUBJECT`, `/arxiv [LINK]`, `/resume LINK`, `/common_topic` or
-`/common_topic trend` (with `[llm] image = true`, each scheduled post gets one generated image attached to all its platform and language versions, the first tweet of an X thread; if the image cannot be made the post goes out without it, and `--dry-run` makes none). It goes at the
+`/common_topic trend` (with `[llm] image = true`, each scheduled post gets one generated image attached to all its platform and language versions, the first tweet of an X thread; if the image cannot be made the post is saved without it, and `--dry-run` makes none). It goes at the
 top level, before the first `[section]` (or inside `[llm]`, not both):
 
 ```toml
@@ -437,42 +442,75 @@ scheduler = """
 """
 ```
 
-Then ask for the next N days, in the chat or from the shell:
+Then save the next N days, in the chat or from the shell, and start the publisher:
 
 ```text
 you > /scheduler 3            # chat: the next 3 days, today included   (/scheduler dry 3 only validates)
-$ mediaguru scheduler 3 [--dry-run] [--yes] [--thread] [--input|-i FILE]   # the same from the shell; DAYS is 1 to 31
+you > /schedule x en-US 14:30 # chat: save the current drafts (here only X, en-US) for 14:30
+$ mediaguru scheduler 3 [--dry-run] [--yes] [--thread] [--input|-i FILE]   # the same as /scheduler from the shell; DAYS is 1 to 31
+$ mediaguru scheduled_list    # what is waiting
+$ mediaguru run_scheduler     # publish the saved posts when due; leave it running (or `--once` from cron)
 ```
+
+Four ways to save a post, all into `<data_dir>/scheduled/`:
+
+- `/scheduler [dry] DAYS` and `mediaguru scheduler DAYS`: every entry of the `scheduler` setting for each of the next DAYS days,
+  **today included** (`1` = today only); entries of today whose hour has passed are skipped. Times are the machine's local time.
+  All the LLM and image calls happen now, not spread over the days.
+- `/schedule [x|linkedin] [lang ...] HH:MM` in the chat: the drafts of the last `/write` (or those matching the filters) for the next
+  HH:MM (today if still ahead, otherwise tomorrow). Not a publish: nothing is sent.
+- Answering an `HH:MM` to the "Publish N posts?" question of `/post` (the `/write` drafts), `/common_topic`, `/arxiv`, `/resume` and `/github`
+  (after `n` it asks `Schedule N posts? [HH:MM]`; anything that is not a valid time saves nothing).
+- The web chat (`mediaguru serve app`) has `/scheduler [dry] DAYS` too: it confirms with `/post`, saves in the background and `/stop` stops it
+  (`/dry` after `/scheduler` validates only).
+
+What is saved: **every text version** (platform x language, the parts of an X thread), the subject, the image (a private copy) and
+its alt text. A saved `/arxiv` paper or `/github` repository is blacklisted **when saved**, so a later entry does not pick it again.
+
+**`mediaguru scheduler DAYS`** options:
 
 - **`--input FILE`** (shell only; `/scheduler` in the chat has no file option): a JSON file in the same format as the `scheduler` setting, used
   **instead of** it. An unreadable file, invalid JSON or entry, or an empty list is one error line and exit 2.
-- **What is scheduled**: every entry for each of the next DAYS days, **today included** (`1` = today only). Entries of
-  today whose hour has already passed are skipped. Times are the machine's local time.
-- **How it runs**: in the foreground. It prints the plan, asks **once** (`Publish these N posts unattended, waiting for
-  each hour? (Ctrl+C stops)`; `--yes` skips the question) and then waits (in 30 s steps, so a suspended machine or a clock
-  change is noticed) for each hour in turn. At each hour it runs the pipeline of that entry
-  (`CommonTopicPost` or `ArxivResumePost`) **without asking anything**: the confirmation you gave up front is the only one.
-  `/arxiv` picks a new paper by itself and blacklists it as usual.
-- **One failure never stops the rest**: a post that fails (no LLM, no new paper, a platform rejecting it) is reported and
-  the next one still runs. The final line says `scheduler finished: n/m posts OK`; the exit code is 1 when a post failed.
-- **Late posts are skipped**: a post more than 30 minutes late (a suspended machine, a long previous run) is reported as `missed` and never
-  posted stale (a dry run ignores this). After an `/arxiv` post whose blacklist could not be saved, the remaining `/arxiv` posts are skipped (they
-  would pick the same paper) and the result counts as not OK. An error in the progress display is logged and never ends the schedule.
-- **Checked up front**: the plan is refused (`ConfigError`) when a command cannot run: `/common_topic` without `common_topics`, or `/arxiv`
-  without the `arxiv` extra (defusedxml and pypdf). If the confirmation question gets no answer (input closed, Ctrl+C) it prints `nothing scheduled: no
-  confirmation (use --yes to run unattended)` and exits 1; answering `n` exits 0. In the chat, DAYS is at most 4 digits, else the usage line is shown.
-- **Nothing is stored.** The schedule lives in the running process, so Ctrl+C, closing the terminal or leaving the chat
-  cancels everything that has not run yet (a post being prepared at that moment is interrupted too; one that was being sent at that moment may have gone out). Keep the terminal
-  open (or run it in `tmux`/`screen`).
-- **Dry run** (`dry` / `--dry-run`): no waiting and nothing sent: every planned post is run at once up to the platforms'
-  own validation, one after the other. It still calls the LLM for each of them (DAYS x entries runs) but blacklists nothing.
+- **`--dry-run`** (`dry` in the chat): nothing is saved or blacklisted; each post is still drafted (one LLM run per post) and validated
+  against the platforms, one after the other.
+- **`--yes`** skips the one up-front question (`Draft and save these N posts for run_scheduler to publish?`; no answer, i.e. input closed or Ctrl+C,
+  prints `nothing scheduled: no confirmation ...` and exits 1; `n` exits 0).
 - **`--thread`** (or `/thread on` in the chat) drafts the X posts of the `/common_topic` entries as threads; `/arxiv`
   decides by itself (a thread when the X limit is below `[arxiv] summary_chars`).
-- It needs `mediaguru[llm]` (and `mediaguru[arxiv]` for `/arxiv` entries: PDF reading and defusedxml). Without a `scheduler` key (unless `--input` is given) there is nothing to run (`ConfigError`); a malformed one is rejected when the configuration
-  is loaded, by every command. DAYS outside 1 to 31 is rejected (exit 2 on the CLI, a red line in the chat).
+- One failing post never stops the rest: it is reported and the next one is drafted. The last line says
+  `N posts saved; start run_scheduler to publish them` (a dry run: `scheduler finished: n/m posts OK (dry run, nothing saved)`); the exit code is 1
+  when a post could not be saved (or on Ctrl+C: the posts already saved stay saved). If the blacklist of an `/arxiv` post could not be
+  written, the remaining `/arxiv` entries without a link are skipped (they would pick the same paper).
+- The plan is refused (`ConfigError`, exit 2) when a command cannot run: `/common_topic` without `common_topics`, or `/arxiv`
+  without the `arxiv` extra (defusedxml and pypdf). Without a `scheduler` key (unless `--input` is given) there is nothing to run
+  (`ConfigError`); DAYS outside 1 to 31 is rejected (exit 2 on the CLI, a red line in the chat; in the chat DAYS is at most 4 digits).
+  It needs `mediaguru[llm]`.
 
-This is **not** `mediaguru schedule add|list|cancel|run`: that is a queue of one-off posts you typed in advance; the
-scheduler writes and publishes its posts by itself, at the hours you configured.
+**`mediaguru scheduled_list`** prints the waiting posts in chronological order: when, subject, image (`yes`/`no`); `no scheduled posts`
+when there are none. `--json` (a root option: `mediaguru --json scheduled_list`) prints a list of `{id, when, subject, image}`.
+
+**`mediaguru run_scheduler [--once]`** checks the disk every 10 minutes and publishes every saved post whose time is **earlier than now**,
+oldest first. A post that is overdue (the runner was not running, the machine slept) is still published, never dropped. It prints one
+`OK` / `FAILED` line per post. `--once` runs one round and exits (`1` when a post failed or only partly went out): this fits cron / Windows
+Task Scheduler. Without it the command runs until Ctrl+C. It publishes without asking: the confirmation was given when the post was saved.
+It needs the platforms authorized, not the LLM.
+
+On disk, under `<data_dir>/scheduled/`:
+
+| Path | Meaning |
+|---|---|
+| `<id>.json` | a post that waits (when, subject, all the drafts, image name, alt, created) |
+| `<id>.running` | the post is being published; a runner claims it by renaming the file, so two runners never publish the same post |
+| `done/<id>.json` | finished: the post plus `ok`, one result per platform and when it finished |
+| `images/<id>.<ext>` | the saved copy of the image |
+
+A claimed post is **never published twice**: a failed or partly failed post is recorded in `done/` and not retried (check `done/` and the
+history, then re-save by hand if it did not go out). A `.running` file left by a crash is not picked up again. If the saved image is gone the post is published without it
+(a warning is shown). Nothing is lost when the terminal closes: unlike a waiting process, the saved posts stay on disk until a
+`run_scheduler` runs.
+
+This is **not** `mediaguru schedule add|list|cancel|run`: that is a separate queue of one-off posts you typed in advance (`queue.json`,
+unchanged); the scheduler generates its posts by itself, at the hours you configured, and stores them in `scheduled/`.
 
 ## REST API
 

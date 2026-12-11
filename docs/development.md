@@ -45,7 +45,7 @@ positional parameters (use keyword-only `*`).
 | Unit | `tests/` (pipelines in `tests/pipelines/`) | default `uv run pytest` | offline; inject `httpx.MockTransport`; `tmp_path` for the data dir; coverage ≥ 90 % |
 | Live | `tests/live/`, `@pytest.mark.live` | `uv run pytest -m live --no-cov -s tests/live` | real accounts, opt-in |
 
-LLM drafting tests inject a fake chat (`DraftSession(settings, chat_factory=...)` or monkeypatch `mediaguru.drafting.default_chat`); no test calls a real LLM. The pipeline tests (`tests/pipelines/`) also use `httpx.MockTransport` for arXiv, the pages and X's oEmbed, and never sleep: `SchedulerPost` takes injectable `now` and `sleep` (a fake clock that the fake sleep advances) and `runners` (fake pipelines).
+LLM drafting tests inject a fake chat (`DraftSession(settings, chat_factory=...)` or monkeypatch `mediaguru.drafting.default_chat`); no test calls a real LLM. The pipeline tests (`tests/pipelines/`) also use `httpx.MockTransport` for arXiv, the pages and X's oEmbed, and never sleep: `SchedulerPost` takes injectable `now`, `store` (a `ScheduledStore` on `tmp_path`) and `runners` (fake pipelines) and only saves; `run_due` / `run_forever` (`pipelines/scheduled_runner.py`) take `now` and `sleep` (a fake clock that the fake sleep advances) and `rounds`.
 
 Tests clear every `pyllmrouter`/credential variable per test (`ISOLATED_PREFIXES` in `conftest.py`): importing `pyllmrouter` loads `./.env` into `os.environ`, which would otherwise leak into later tests.
 

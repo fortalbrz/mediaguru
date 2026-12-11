@@ -43,7 +43,7 @@ Settings: immutable; Settings.load(path=None, env=None); fields host, port, publ
   x_scopes, linkedin_scopes, linkedin_version, max_retries, media_dir, languages, llm_provider, llm_model, linkedin_prompt,
   proofreader, proofreader_prompt, common_topics, scheduler, arxiv_categories, arxiv_topics, arxiv_candidates, arxiv_summary_chars, x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
 Constants in mediaguru.config: PLATFORMS=("x","linkedin"), LINKEDIN_LIMIT=3000, X_LIMITS={"free":280,"pro":4000 ,"premium":25000},
-  SCHEDULER_POSTS=("/common_topic","/arxiv"), ScheduleEntry(hour: datetime.time, post: str) (an item of Settings.scheduler)
+  SCHEDULER_COMMANDS=("/write","/arxiv","/resume","/common_topic","/github"), ScheduleEntry(hour: datetime.time, post: str) (an item of Settings.scheduler)
 
 Drafting and images (need mediaguru[llm]; never publish):
 from mediaguru.drafting import DraftSession, Draft, draft, ensure_valid, build_system, parse_reply, default_chat
@@ -61,7 +61,9 @@ Pipelines (extra `llm`; `arxiv` adds pypdf + defusedxml; started from the chat, 
 from mediaguru.pipelines.arxiv import ArxivResumePost        # /arxiv
 from mediaguru.pipelines.link_resume import LinkResumePost   # /resume
 from mediaguru.pipelines.common_topic import CommonTopicPost # /common_topic
-from mediaguru.pipelines.scheduler import SchedulerPost      # /scheduler, `mediaguru scheduler`
+from mediaguru.pipelines.scheduler import SchedulerPost      # /scheduler, `mediaguru scheduler`: drafts and SAVES, publishes nothing
+from mediaguru.scheduled_posts import ScheduledStore, SavedPost   # the posts saved on disk (<scheduled_posts>)
+from mediaguru.pipelines.scheduled_runner import run_due, run_forever   # publish the due saved posts (`mediaguru run_scheduler`)
 from mediaguru.pipelines.publishing import publish_drafts, ensure_link, strip_links   # shared by the pipelines
 from mediaguru.pipelines.web import Page, fetch_page, fetch, pdf_text, html_text, decode, drive_download_url, USER_AGENT   # shared web reading
 </public_api>
@@ -95,18 +97,20 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
             [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT]   (media and generate-image are exclusive)
   thread TEXT                              split a long text into an X thread
   preview TEXT                             formatted text, weighted length and problems per platform, no network
-  chat [--yes|-y]                          LLM chat: free text is plain conversation (NEVER drafts or starts a pipeline); /write SUBJECT drafts posts; publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler):
+  chat [--yes|-y]                          LLM chat: free text is plain conversation (NEVER drafts or starts a pipeline); /write SUBJECT drafts posts; publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler; answering an HH:MM to "Publish N posts?" saves the posts for later instead):
         /write SUBJECT                     draft (or revise) the posts about SUBJECT (DraftSession)
         /post [x|linkedin] [lang ...]  publish (confirmation unless --yes)   /dry  validate only
+        /schedule [x|linkedin] [lang ...] HH:MM   SAVE the selected drafts to <data_dir>/scheduled/ for the next HH:MM (24h, local; tomorrow if already past); sends nothing: `run_scheduler` publishes them (<scheduled_posts>)
         /common_topic [dry] [trend]        post about a random [llm] common_topics topic (CommonTopicPost, below)
         /arxiv [dry] [LINK]                run the ArxivResumePost pipeline (below); `dry` validates only; LINK = an arXiv pdf/abs link to process
         /resume [dry] URI                  run the LinkResumePost pipeline (below); URI is required (http(s) page, PDF, Drive file or X post)
-        /scheduler [dry] DAYS              run the SchedulerPost pipeline (<scheduler_pipeline>): post what the `scheduler` setting lists for the next DAYS days; waits, UNATTENDED
+        /github [dry] URI | trend [SUBJECT;...]   post a GitHub repository summary (GithubPost)
+        /scheduler [dry] DAYS              run the SchedulerPost pipeline (<scheduler_pipeline>): DRAFT and SAVE what the `scheduler` setting lists for the next DAYS days now; `run_scheduler` publishes it
         /thread [on|off]                   draft the X post as a thread (x_thread_prompt) instead of one post (x_prompt)
         /image PATH | gen [prompt] | off   attach a file or a generated image   /help   /quit (or /exit)
         a leading backslash works too (\arxiv = /arxiv); invalid arguments print "usage: ..." and run nothing; an unknown command prints a hint
-  scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]   the same as /scheduler in chat (DAYS 1..31, today included; waits in the foreground and posts what the
-                                           `scheduler` setting lists, unattended; --input FILE = a JSON file in the same format, used INSTEAD of the setting; unreadable file,
+  scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]   the same as /scheduler in chat (DAYS 1..31, today included; drafts and SAVES what the
+                                           `scheduler` setting lists, nothing waits and nothing is published; --input FILE = a JSON file in the same format, used INSTEAD of the setting; unreadable file,
                                            invalid JSON/entry or an empty list = one error line, exit 2; /scheduler in chat has no file option): see <scheduler_pipeline>. NOT `schedule`, the queue below
   status                                   authorization + account per platform, mediaguru/pyllmrouter versions,
                                            LLM provider/model and image provider/model
@@ -114,14 +118,19 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
   history [-n 20]
   schedule add TEXT --at "2026-12-25 09:00" [--media ...] [--to ...] [--markdown|--plain]     (the queue of one-off future posts)
   schedule list [--status S] | schedule cancel ID | schedule run [--once] [--interval 30]
-  scheduled_list | run_scheduler [--once]     (commands "scheduled list" and "run scheduler"; posts saved on disk by the chat; run_scheduler checks every 10 minutes and publishes the due ones)
+  scheduled_list                           the saved posts that wait, soonest first: table When (YYYY-MM-DD HH:MM) / Subject / Image (yes|no), or "no scheduled posts"; exit 0.
+                                           With the root --json: a list of {"id", "when" (ISO), "subject", "image" (bool)} ("[]" when none). See <scheduled_posts>
+  run_scheduler [--once]                   publish the saved posts whose time is earlier than now, oldest first, UNATTENDED (no confirmation: saving was it); without --once:
+                                           checks the disk every 10 minutes ("checking every 10 minutes (Ctrl+C stops)") until Ctrl+C ("stopped", exit 0); --once: one round, then exit
+                                           (0 when every post went out or nothing was due, 1 when one failed or only partly went out). One "OK|FAILED  SUBJECT  (platforms)" line per post. Needs
+                                           the platforms authorized, not the LLM. Commands are registered with underscores: `scheduled_list`, `run_scheduler`
   serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
   config show (also: mediaguru/pyllmrouter versions, LLM and image provider/model) | config init [--path config.toml]         (init never overwrites)
   init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the
                                            review), [llm] options; backups *.bak-<timestamp>; asks before saving
   doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
                                            server host/API key, .env git-ignore, pyllmrouter providers; exit 1 on errors
-`--json` machine-readable output (post/status/history style commands only, NOT chat or scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler." `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
+`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule, serve, chat (LLM drafts and pipelines), scheduler." `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
 </cli>
 
 <rest_api>
@@ -149,8 +158,8 @@ Tools (never raise for expected problems: they return {"ok": false, "error": ...
 Lookup: --config, $MEDIAGURU_CONFIG, ./config.toml, <MEDIAGURU_HOME>/config.toml (default ~/.mediaguru). Missing file = defaults.
 data_dir, platforms = ["x","linkedin"]
 scheduler   JSON string, top level (before any [section]) or inside [llm], not both: [{"hour": "07:00", "post": "/common_topic"}, ...] (see <scheduler_pipeline>)
-data_dir holds: tokens.json, queue.json (schedule queue), history.jsonl, images/ (generated pictures; unless [server] media_dir is set), arxiv/ (<id>.pdf,
-  <id>.summary.txt), arxiv_blacklist.json
+data_dir holds: tokens.json, queue.json (schedule queue), history.jsonl, images/ (generated pictures; unless [server] media_dir is set), scheduled/ (posts saved for
+  run_scheduler, see <scheduled_posts>), arxiv/ (<id>.pdf, <id>.summary.txt), arxiv_blacklist.json
 [server] host port public_url media_dir          redirect URIs = <public_url>/x/auth and <public_url>/linkedin/auth
 [http] timeout max_retries
 [x] scopes   [linkedin] version scopes
@@ -212,7 +221,7 @@ Drafting: DraftSession.adraft(instruction) -> one LLM call returns ===LINKEDIN[:
 Images: path OR prompt, never both. Generation happens before the platform preflight; failure raises ConfigError and nothing is
   published. Files are saved in [server] media_dir or <data_dir>/images; alt text defaults to the prompt (<= 300 characters).
 Scheduling (the `schedule` queue, scheduler.py): JSON-file queue; a due job is claimed as `running` first and is never re-posted automatically: a job left `running`
-  by a crash is marked `failed` by the next `schedule run` once it is older than an hour. The daily pipeline schedule is a different feature: <scheduler_pipeline>.
+  by a crash is marked `failed` by the next `schedule run` once it is older than an hour. Scheduled posts saved on disk are a different feature: <scheduled_posts>, <scheduler_pipeline>.
 Link placement: Drafting moves every link of a draft to the end of the post, on its own line(s), before the trailing hashtags (place_links); the pipelines
   additionally call ensure_link(draft, url, settings=, drop=) (mediaguru.pipelines.publishing) which guarantees their own link EXACTLY once (on the last tweet of a
   thread), after removing duplicates and the `drop` links (strip_links), then re-measures and re-validates the draft.
@@ -287,49 +296,61 @@ PostResult for that draft and never aborts the others.
 </common_topic_pipeline>
 
 <scheduler_pipeline>
-Class mediaguru.pipelines.scheduler.SchedulerPost(mg, *, schedule=None, runners=None, now=datetime.now, sleep=asyncio.sleep) (runners/now/sleep are injected by tests).
+Class mediaguru.pipelines.scheduler.SchedulerPost(mg, *, schedule=None, runners=None, now=datetime.now, store=None) (runners/now/store are injected by tests). It DRAFTS and SAVES; it never publishes and never waits.
 `schedule=` is a sequence of ScheduleEntry replacing Settings.scheduler (the CLI --input file gives one, parsed by the public config.parse_schedule); entries are always run in time-of-day order.
-Started by `/scheduler [dry] DAYS` in `mediaguru chat` and by the CLI command `mediaguru scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]`
-(no REST route, no MCP tool). It is NOT the `mediaguru schedule add|list|cancel|run` queue (scheduler.py: a JSON file of one-off
-posts typed in advance, drained by `schedule run`): this pipeline writes and publishes its posts by itself, at the hours it is configured for.
+Started by `/scheduler [dry] DAYS` in `mediaguru chat` (and in the web chat: confirmed with /post, saved in the background, /stop stops it, `/dry` after it validates only) and by the CLI command
+`mediaguru scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]` (no REST route, no MCP tool). It is NOT the `mediaguru schedule add|list|cancel|run` queue (scheduler.py: a JSON file of one-off
+posts typed in advance, `queue.json`, unchanged): this pipeline generates its posts by itself, at the hours it is configured for, and stores them in <scheduled_posts>.
 Configuration: the key `scheduler`, at the TOP LEVEL of config.toml (before the first [section]) or inside [llm] (both = ConfigError).
 It is a JSON STRING (not a TOML array; use a multi-line """ string or a '...' literal string, with no TOML comments inside):
   scheduler = """
   [{"hour": "07:00", "post": "/common_topic"}, {"hour": "16:00", "post": "/common_topic"}, {"hour": "19:00", "post": "/arxiv"}]
   """
-Each entry has exactly the keys "hour" ("H:MM" or "HH:MM", 00:00-23:59, local time of the machine) and "post" (one of mediaguru.config.SCHEDULER_POSTS:
-"/common_topic" or "/arxiv"). Settings.load() validates it and keeps it as Settings.scheduler: tuple[ScheduleEntry(hour: datetime.time, post: str)]
+Each entry has exactly the keys "hour" ("H:MM" or "HH:MM", 00:00-23:59, local time of the machine) and "post" (a chat command line starting with one of mediaguru.config.SCHEDULER_COMMANDS:
+"/write SUBJECT", "/arxiv [LINK]", "/resume LINK", "/common_topic [trend]" or "/github URI | trend [SUBJECT;...]"). Settings.load() validates it and keeps it as Settings.scheduler: tuple[ScheduleEntry(hour: datetime.time, post: str)]
 sorted by hour; invalid JSON, a wrong shape, a bad hour or an unknown post raise ConfigError for EVERY command, not only the scheduler.
 Unset/empty = no schedule: running the scheduler then raises ConfigError ("nothing to schedule"), unless --input FILE (CLI) gives one.
 plan() also refuses up front (ConfigError) a schedule whose commands cannot run: /common_topic without [llm] common_topics, /arxiv without the arxiv extra (defusedxml and pypdf).
 Semantics: plan(days) = every entry for each of the next `days` days, TODAY INCLUDED (days=1: today only), except today's entries whose hour is
 not after now (<= now: already passed, skipped); ordered by day then hour. days must be a whole number from 1 to MAX_DAYS=31 (a bool is refused):
 ValidationError otherwise (the CLI argument is range-checked by Typer: exit 2; in chat a red line, `/scheduler [dry] DAYS` accepts at most 4 digits, else the usage line).
-arun(days, *, plan=None, dry_run, thread, on_wait, on_result) takes the plan already shown to the user (plan=), so the confirmed plan is the one that runs, and runs it in the FOREGROUND: for each post it waits until its time (sleeping at most
-WAKE_SECONDS=30 s per step and re-reading the clock, so a suspended machine or a clock change is noticed: a post that fell due meanwhile runs at once),
-then runs its pipeline UNATTENDED, i.e. WITHOUT any confirmation: /common_topic -> CommonTopicPost(mg).arun(dry_run, thread) (random topic from
-[llm] common_topics), /arxiv -> ArxivResumePost(mg).arun(dry_run) (searches, selects and blacklists as usual; the thread flag does not apply to it:
-its X post is a thread only when the X limit is below [arxiv] summary_chars). One failing post never stops the schedule: a MediaGuruError becomes
-ScheduledResult(error=...), any other exception is logged and becomes error="Type: message"; a post some platform rejected has a run whose results are not ok.
-A post more than GRACE (30 minutes) late when its turn comes (suspended machine, long previous run) is SKIPPED, reported as error "missed: ..." and never posted stale (dry runs ignore this). After an /arxiv
-post whose blacklist could not be saved (ArxivRun.warning) the remaining /arxiv posts are skipped ("skipped: the blacklist could not be saved...") and that result is not OK. Errors raised by the
-on_wait/on_result display callbacks are logged, never end the schedule.
-Results: ScheduledPost(when, post); ScheduledResult(item, run, error) .ok; SchedulerRun(plan, results) .ok (every planned post went out; an empty plan is ok).
-Cancellation (asyncio.CancelledError, KeyboardInterrupt) propagates; the posts already done were reported to on_result.
-Dry run (`dry`, `--dry-run`): no waiting and nothing sent: every planned post is validated at once, one after the other (a real LLM run each, so
-DAYS x entries of them; nothing is blacklisted). A post that is being prepared or sent when Ctrl+C arrives is interrupted too.
-Nothing is persisted: the schedule lives in the running process, so closing the chat or the terminal (or Ctrl+C) cancels everything that has not run;
-the terminal is busy until the last hour. Run it in a terminal that stays open (or inside tmux/screen/a service); for one-off future posts use `schedule`.
+arun(days, *, plan=None, dry_run, thread, on_start, on_result) takes the plan already shown to the user (plan=), so the confirmed plan is the one that runs, and drafts every post NOW, one after the other (so all the LLM and image
+calls happen at once): the runner of each command returns Prepared(subject, drafts, after_save) from the pipeline's prepare() WITHOUT any confirmation (/write -> DraftSession, /common_topic -> CommonTopicPost,
+/resume -> LinkResumePost, /github -> GithubPost, /arxiv -> ArxivResumePost; the thread flag does not apply to /arxiv, whose X post is a thread only when the X limit is below [arxiv] summary_chars). When [llm] image is on, one
+image is generated for the post (a failure = saved without it). The post is then saved with ScheduledStore.add(when, subject, drafts, image=, alt=). after_save (/arxiv and /github: add the paper or repository to the
+blacklist) runs once the post is saved, so a later entry does not pick it again; if it fails the post stays saved, ScheduledResult.warning is set and the result is not OK, and the remaining /arxiv entries without a link are skipped
+("skipped: the blacklist could not be saved..."). One failing post never stops the schedule: a MediaGuruError becomes ScheduledResult(error=...), any other exception is logged and becomes error="Type: message".
+Results: ScheduledPost(when, post); ScheduledResult(item, saved, results, error, warning) .ok (saved, or on a dry run every platform validated it, and no warning); SchedulerRun(plan, results) .ok (every planned post saved; an empty plan is ok).
+Errors raised by the on_start/on_result display callbacks are logged, never end the schedule. Cancellation (asyncio.CancelledError, KeyboardInterrupt) propagates; the posts already saved stay saved.
+Dry run (`dry`, `--dry-run`): nothing is saved, sent or blacklisted: every planned post is drafted and validated against the platforms, one after the other (a real LLM run each, so DAYS x entries of them).
 CLI/chat flow (cli._scheduler_command): plan -> "nothing to schedule: every hour of the scheduler has already passed today" (exit 0) when empty ->
-table of the planned posts -> ONE up-front confirmation "Publish these N posts unattended, waiting for each hour? (Ctrl+C stops)" (skipped by --dry-run/dry
-and by --yes/-y; chat --yes also skips it; declined with "n" = "nothing scheduled", exit 0; no answer at all (input closed, Ctrl+C) = "nothing scheduled: no confirmation (use --yes to run unattended)", exit 1) -> per post "waiting for YYYY-MM-DD HH:MM /post" ("validating" in a dry run),
-the drafts and an OK/FAILED line per platform (or "<post> failed: <error>") -> "scheduler finished: n/m posts OK". Chat: the `/thread on` mode is applied to
-/common_topic entries; the CLI uses --thread for the same. Exit code 1 when a post failed or on Ctrl+C ("scheduler stopped: the posts not yet due were cancelled (one that was being sent at that moment may have gone out)"),
+table of the planned posts -> ONE up-front confirmation "Draft and save these N posts for run_scheduler to publish?" (skipped by --dry-run/dry and by --yes/-y; chat --yes also skips it; declined with "n" =
+"nothing scheduled", exit 0; no answer at all (input closed, Ctrl+C) = "nothing scheduled: no confirmation (use --yes to run unattended)", exit 1) -> per post "[i/N] drafting YYYY-MM-DD HH:MM /post" ("validating" in a dry run),
+the drafts and a "saved YYYY-MM-DD HH:MM, image yes|no" line (or "<post> failed: <error>") -> "N posts saved; start run_scheduler to publish them" (dry run: "scheduler finished: n/m posts OK (dry run, nothing saved)").
+Chat: the `/thread on` mode is applied to /common_topic entries; the CLI uses --thread for the same. Exit code 1 when a post failed or on Ctrl+C ("scheduler stopped: the posts already saved stay saved, the others were not drafted"),
 2 for a configuration/validation error (no schedule, DAYS out of range), 0 otherwise. In chat a configuration/validation error is one red line and the session
 goes on; a failed post or Ctrl+C makes the exit code of the whole chat session 1.
-The plan shown for confirmation is passed to arun(plan=), so it is the one that runs (an entry whose hour passes while the prompt is open is then run late, or skipped as missed beyond GRACE).
-Errors: ConfigError (no `scheduler`, LLM/arXiv unavailable inside a post), ValidationError (days out of range).
+Cost: `/scheduler 7` makes all its LLM and image calls at once, not spread over the week.
 </scheduler_pipeline>
+
+<scheduled_posts>
+Saving paths (all write through ScheduledStore, nothing is sent): (1) `/scheduler [dry] DAYS` and `mediaguru scheduler DAYS` (<scheduler_pipeline>); (2) `/schedule [x|linkedin] [lang ...] HH:MM` in the chat: the selected drafts
+of the current session (with the attached image) for the next HH:MM, today if still ahead, otherwise tomorrow (invalid time: "usage: /schedule [x|linkedin] [lang ...] HH:MM (for example 14:30)"; flagged over-limit drafts are refused as by /post);
+(3) answering "n" to "Publish N posts (a LinkedIn, b X)?" of /post, /common_topic, /arxiv, /resume, /github asks "Schedule N posts? [HH:MM]": a valid HH:MM saves them (an /arxiv or /github post is blacklisted when saved), anything else
+(empty, invalid, Ctrl+C) saves nothing and sends nothing. Saved: EVERY text version (platform x language, the parts of an X thread), the subject (the /write argument, the topic, the title or repository name), the image (a private copy) and its alt text.
+Store: mediaguru.scheduled_posts.ScheduledStore(data_dir) under <data_dir>/scheduled/; SavedPost(id, when, subject, drafts, image, alt, created) .has_image; add(when, subject, drafts, *, image=None, alt=None) -> SavedPost
+(ValidationError when drafts is empty), pending() (oldest `when` first, ties by creation; unreadable files are logged and skipped), due(now) (when <= now), claim(post) -> bool, finish(post, *, ok, results). `when` is naive local time.
+Layout under <data_dir>/scheduled/:
+  <id>.json          waiting: {id, when (ISO), subject, drafts [...], image (file name or null), alt, created}; <id> = YYYYMMDDTHHMMSS-<8 hex>; written atomically (temp file, then rename)
+  <id>.running       claimed by a runner (the file is RENAMED from .json: atomic, so two runners never publish the same post)
+  done/<id>.json     finished: the post plus ok, results (one PostResult.to_dict() per platform and draft), finished
+  images/<id>.<ext>  the saved copy of the image
+Publishing: mediaguru.pipelines.scheduled_runner.run_due(mg, store, *, now=datetime.now) -> list[DueResult(post, results, error, warning)] .ok: for every due post, oldest first: claim, publish_drafts(mg, drafts, image=PostImage(path, alt))
+(the same publisher as /post: every platform and language on its own, a failure never stops the others; a saved image that is gone = published without it, with a warning), finish. A MediaGuruError or any other exception becomes
+DueResult.error. Rule: a post is due when its time is EARLIER THAN OR EQUAL TO now; an overdue post (runner down, machine asleep) is still published, never dropped. A claimed post is NEVER published twice: a failed or partly failed post is
+recorded in done/ (ok false) and not retried, a `.running` left by a crash is not picked up again (at-most-once: a duplicate public post is worse than a missed one); check done/ and the history, re-save by hand if it did not go out.
+run_forever(mg, store, *, interval=CHECK_SECONDS=600.0, now, sleep, on_round, rounds=None): run_due every 10 minutes until cancelled; a failing round is logged and the loop goes on. CLI: `mediaguru run_scheduler [--once]`, `mediaguru scheduled_list`.
+</scheduled_posts>
 
 <invariants>
 Platforms are stateless and pure (client, token, post passed in); no module-level mutable state.
@@ -337,7 +358,7 @@ Core imports never need fastapi, fastmcp, waitress or pyllmrouter.
 Secrets only from env; tokens only in tokens.json; error text never contains tokens, secrets or request headers.
 Default tests are offline (httpx.MockTransport, fake chats); live tests are @pytest.mark.live and opt-in.
 notes/ is private: never read, list, grep or reference it.
-Scheduler posts are published without confirmation (by design: the single confirmation is up front); every other pipeline asks first unless `--yes`.
+The scheduler never publishes: it saves drafts (one up-front confirmation, or none with --yes); `run_scheduler` publishes the saved posts without asking again (by design: saving was the confirmation). Every other pipeline asks first unless `--yes`, and answering an HH:MM to that question saves the posts instead.
 Redirect URI = <public_url>/<platform>/auth unless X/LINKEDIN_AUTHORIZED_REDIRECT_URL is set.
 </invariants>
 

@@ -219,6 +219,12 @@ class SchedulerPost:
 
             return await LinkResumePost(mg).arun(argument, dry_run=dry_run, thread=thread, with_image=with_image)
 
+        async def github(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001
+            from mediaguru.pipelines.github import GithubPost, parse_target  # noqa: PLC0415
+
+            trend, target = parse_target(argument)
+            return await GithubPost(mg).arun(target, trend=trend, dry_run=dry_run, thread=thread, with_image=with_image)
+
         async def arxiv(dry_run: bool, thread: bool) -> Any:  # noqa: ARG001, FBT001
             try:
                 from mediaguru.pipelines.arxiv import ArxivResumePost  # noqa: PLC0415
@@ -227,11 +233,17 @@ class SchedulerPost:
 
             return await ArxivResumePost(mg).arun(link=argument or None, dry_run=dry_run, with_image=with_image)
 
-        return {"/write": write, "/common_topic": common_topic, "/resume": resume, "/arxiv": arxiv}[command]
+        return {"/write": write, "/common_topic": common_topic, "/resume": resume, "/arxiv": arxiv, "/github": github}[
+            command
+        ]
 
-    async def _wait_until(self, when: datetime) -> None:
-        """Sleep until ``when`` (in short steps, so a clock change or a suspended machine is noticed)."""
+    async def _wait_until(self, when: datetime, tick: Callable[[timedelta], None] | None = None) -> None:
+        """Sleep until ``when`` (in short steps, so a clock change or a suspended machine is noticed).
+
+        ``tick`` receives the time left before each step (progress display; its errors are logged, not raised).
+        """
         while (remaining := (when - self._now()).total_seconds()) > 0:
+            self._notify(tick, timedelta(seconds=remaining))
             await self._sleep(min(remaining, WAKE_SECONDS))
 
     async def run_one(self, item: ScheduledPost, *, dry_run: bool = False, thread: bool = False) -> ScheduledResult:
@@ -263,6 +275,8 @@ class SchedulerPost:
         thread: bool = False,
         on_wait: Callable[[ScheduledPost], None] | None = None,
         on_result: Callable[[ScheduledResult], None] | None = None,
+        on_start: Callable[[ScheduledPost], None] | None = None,
+        on_tick: Callable[[ScheduledPost, timedelta], None] | None = None,
     ) -> SchedulerRun:
         """Plan ``days`` days and run each post at its time (immediately, one after the other, when ``dry_run``).
 
@@ -278,6 +292,9 @@ class SchedulerPost:
             thread: Draft the X posts as threads.
             on_wait: Called before waiting for a post (progress display); an exception in it is logged, not raised.
             on_result: Called after each post (progress display); an exception in it is logged, not raised.
+            on_start: Called when a post's time has come, just before its pipeline runs (progress display); an
+                exception in it is logged, not raised.
+            on_tick: Called every few seconds while waiting for a post, with the time left (progress display).
 
         Returns:
             The plan and what happened to each post. On cancellation (``asyncio.CancelledError``,
@@ -294,7 +311,7 @@ class SchedulerPost:
         for item in todo:
             self._notify(on_wait, item)
             if not dry_run:
-                await self._wait_until(item.when)
+                await self._wait_until(item.when, None if on_tick is None else lambda left, i=item: on_tick(i, left))
             late = self._now() - item.when
             if item.command in blocked and not split_post(item.post)[1]:
                 result = ScheduledResult(
@@ -303,6 +320,7 @@ class SchedulerPost:
             elif not dry_run and late > GRACE:
                 result = ScheduledResult(item, error=f"missed: it was due {item.when:%H:%M}, {late} ago; not posted")
             else:
+                self._notify(on_start, item)
                 result = await self.run_one(item, dry_run=dry_run, thread=thread)
             if item.command == "/arxiv" and result.warning:
                 blocked.add("/arxiv")

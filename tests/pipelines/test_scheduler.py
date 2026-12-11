@@ -202,9 +202,11 @@ async def test_each_post_waits_for_its_time_and_runs_in_order(tmp_path: Path) ->
     svc, clock, calls = make(tmp_path)
     waits: list[ScheduledPost] = []
     done: list[ScheduledResult] = []
-    run = await svc.arun(1, on_wait=waits.append, on_result=done.append)
+    started: list[ScheduledPost] = []
+    run = await svc.arun(1, on_wait=waits.append, on_result=done.append, on_start=started.append)
     assert [c[0] for c in calls] == ["/common_topic", "/arxiv"]
     assert waits == run.plan
+    assert started == run.plan
     assert [r.item for r in done] == run.plan
     assert run.ok
     assert clock.current >= datetime(2026, 12, 10, 19, 0)  # it really waited until the last time

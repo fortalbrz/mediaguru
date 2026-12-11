@@ -35,6 +35,7 @@ from mediaguru.client import MediaGuru
 from mediaguru.config import LINKEDIN_LIMIT, PLATFORMS, Settings
 from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import MediaGuruError
+from mediaguru.images import IMAGE_RULES
 from mediaguru.models import PostResult
 from mediaguru.pipelines.publishing import PostImage, try_make_image
 from mediaguru.server import routes
@@ -275,7 +276,7 @@ class Chat:
             prompt = (
                 rest.strip()
                 or s.drafts_session.image_prompt
-                or f"An eye-catching illustration for a social media post about: {s.last}. No text in the image."
+                or f"An illustration for a social media post about: {s.last}. {IMAGE_RULES}"
             )
             await self.make_image(s, prompt)
         else:

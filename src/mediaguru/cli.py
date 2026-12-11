@@ -14,9 +14,11 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
+import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, TypeVar
 
@@ -45,6 +47,7 @@ from mediaguru.config import (
 from mediaguru.diagnose import Finding, diagnose as run_diagnose, has_errors, llm_info, probe_llm
 from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
+from mediaguru.images import IMAGE_RULES
 from mediaguru.models import PostResult, Report, Visibility
 from mediaguru.pipelines.publishing import PostImage, try_make_image
 
@@ -206,7 +209,22 @@ def _exit_for(ok: bool) -> None:
 # ---------------------------------------------------------------------- chat
 
 CHAT_WORDS = frozenset(
-    {"post", "dry", "write", "arxiv", "resume", "common_topic", "scheduler", "thread", "image", "help", "quit", "exit"}
+    {
+        "post",
+        "schedule",
+        "dry",
+        "write",
+        "arxiv",
+        "resume",
+        "github",
+        "common_topic",
+        "scheduler",
+        "thread",
+        "image",
+        "help",
+        "quit",
+        "exit",
+    }
 )
 
 
@@ -227,12 +245,20 @@ CHAT_COMMANDS = (
         "/post [x|linkedin] [lang ...]",
         "publish the drafts (all, or only those matching the filters) after confirmation",
     ),
+    (
+        "/schedule [x|linkedin] [lang ...] HH:MM",
+        "like /post, but waits and publishes at HH:MM (24h, local; tomorrow if already past); Ctrl+C cancels",
+    ),
     ("/dry [x|linkedin] [lang ...]", "validate against the platforms, send nothing"),
     (
         "/arxiv [dry] [LINK]",
         "summarize and publish a paper: the arXiv or PDF LINK you give (Google Drive too), else one it finds",
     ),
     ("/resume [dry] URI", "read the page, PDF or X post at URI, summarize it and post it with the original link"),
+    (
+        "/github [dry] URI | trend [SUBJECT;...]",
+        "post a GitHub repository summary (from its README), its link and 2 to 4 hashtags; trend: a new popular one",
+    ),
     (
         "/scheduler [dry] DAYS",
         "post what the scheduler setting lists at its hours for DAYS days (today included); waits, unattended",
@@ -361,7 +387,7 @@ def _image_command(mg: MediaGuru, session: DraftSession, image: _ChatImage, arg:
         prompt = (
             rest.strip()
             or session.image_prompt
-            or (f"An eye-catching illustration for a social media post about: {last}. No text in the image.")
+            or (f"An illustration for a social media post about: {last}. {IMAGE_RULES}")
         )
         image.path, image.alt = _make_image(mg.settings, prompt)
     else:
@@ -373,10 +399,75 @@ def _image_command(mg: MediaGuru, session: DraftSession, image: _ChatImage, arg:
         out.print(f"image: {path}", highlight=False)
 
 
-def _publish_drafts(  # noqa: PLR0913
-    mg: MediaGuru, drafts: list[Draft], tokens: list[str], *, dry_run: bool, yes: bool, image: _ChatImage
+_TIME_RE = re.compile(r"(\d{1,2}):(\d{2})")
+
+
+def _schedule_args(tokens: list[str], now: datetime | None = None) -> tuple[list[str], datetime] | None:
+    """Arguments of ``/schedule [x|linkedin] [lang ...] HH:MM``: ``(filters, when)``, or None when invalid.
+
+    ``when`` is the next local occurrence of HH:MM: today when it is still ahead, otherwise tomorrow.
+    """
+    if not tokens or not (m := _TIME_RE.fullmatch(tokens[-1])) or not tokens[-1].isascii():
+        return None
+    hour, minute = int(m[1]), int(m[2])
+    if hour > 23 or minute > 59:  # noqa: PLR2004
+        return None
+    current = now or datetime.now()  # noqa: DTZ005
+    when = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if when <= current:
+        when += timedelta(days=1)
+    return tokens[:-1], when
+
+
+def _wait_until(when: datetime) -> None:
+    """Block until ``when`` (short sleeps, so a suspended machine or a clock change is noticed)."""
+    while (remaining := (when - datetime.now()).total_seconds()) > 0:  # noqa: DTZ005
+        time.sleep(min(remaining, 30.0))
+
+
+def _wait_for_slot(at: datetime, count: int) -> bool:
+    """Announce and wait for ``at``; False (nothing to send) when Ctrl+C cancels the wait."""
+    out.print(f"[cyan]waiting for {at:%Y-%m-%d %H:%M}[/cyan] to publish {count} post(s) (Ctrl+C cancels)")
+    try:
+        _wait_until(at)
+    except KeyboardInterrupt:
+        err.print("[yellow]scheduled post cancelled: nothing was sent[/yellow]")
+        return False
+    out.print("[cyan]time reached, publishing...[/cyan]")
+    return True
+
+
+def _confirm_or_schedule(count: int, linkedin: int) -> bool:
+    """Ask "Publish N posts?"; on no, ask for an HH:MM to publish at instead (anything else ends the command).
+
+    Returns:
+        True when the posts should go out now: confirmed, or scheduled and the time has been reached.
+    """
+    counts = f"{count} posts ({linkedin} LinkedIn, {count - linkedin} X)"
+    try:
+        if typer.confirm(f"Publish {counts}?"):
+            return True
+        answer = typer.prompt(f"Schedule {counts}? [HH:MM]", default="", show_default=False).strip()
+    except typer.Abort:
+        return False
+    parsed = _schedule_args([answer]) if answer else None
+    return parsed is not None and _wait_for_slot(parsed[1], count)
+
+
+def _publish_drafts(  # noqa: PLR0911, PLR0912, PLR0913
+    mg: MediaGuru,
+    drafts: list[Draft],
+    tokens: list[str],
+    *,
+    dry_run: bool,
+    yes: bool,
+    image: _ChatImage,
+    at: datetime | None = None,
 ) -> bool:
-    """Publish (or validate) the selected drafts, one post each; True when nothing failed."""
+    """Publish (or validate) the selected drafts, one post each; True when nothing failed.
+
+    With ``at`` the confirmed posts wait in the foreground until that time (Ctrl+C cancels them).
+    """
     if not drafts:
         out.print("[yellow]nothing drafted yet: describe the post first[/yellow]")
         return True
@@ -390,12 +481,18 @@ def _publish_drafts(  # noqa: PLR0913
         err.print("[red]nothing sent: ask the LLM to shorten those posts first[/red]")
         return True
     li = sum(d.platform == "linkedin" for d in chosen)
-    if not (dry_run or yes):
+    if at and not dry_run:
+        when = f"{at:%Y-%m-%d %H:%M}"
+        question = f"Publish {len(chosen)} posts ({li} LinkedIn, {len(chosen) - li} X) at {when}?"
         try:
-            if not typer.confirm(f"Publish {len(chosen)} posts ({li} LinkedIn, {len(chosen) - li} X)?"):
+            if not (yes or typer.confirm(question)):
                 return True
         except typer.Abort:
             return True
+        if not _wait_for_slot(at, len(chosen)):
+            return False
+    elif not (dry_run or yes) and not _confirm_or_schedule(len(chosen), li):
+        return True
     ok = True
     for d in chosen:
         extra: dict[str, Any] = {"alt": image.alt} if image.path and image.alt else {}
@@ -448,13 +545,7 @@ def _confirmer(*, yes: bool) -> Callable[[Any], bool]:
 
     def confirm(run: Any) -> bool:
         li = sum(d.platform == "linkedin" for d in run.drafts)
-        question = f"Publish {len(run.drafts)} posts ({li} LinkedIn, {len(run.drafts) - li} X)?"
-        if yes:
-            return True
-        try:
-            return typer.confirm(question)
-        except typer.Abort:
-            return False
+        return yes or _confirm_or_schedule(len(run.drafts), li)
 
     return confirm
 
@@ -591,6 +682,72 @@ def _resume_command(mg: MediaGuru, *, link: str, dry_run: bool, yes: bool, threa
     return ok
 
 
+def _github_args(text: str) -> tuple[bool, bool, str] | None:
+    """Arguments of ``/github [dry] URI`` and ``/github [dry] trend [SUBJECT[;SUBJECT...]]``.
+
+    Returns:
+        ``(dry_run, trend, target)``, or None when invalid (no URI, or more than one word after a URI).
+    """
+    word, _, rest = text.strip().partition(" ")
+    dry = word.lower() == "dry"
+    body = rest.strip() if dry else text.strip()
+    from mediaguru.pipelines.github import parse_target  # noqa: PLC0415
+
+    trend, target = parse_target(body)
+    if not trend and (not target or " " in target):
+        return None
+    return dry, trend, target
+
+
+def _github_command(mg: MediaGuru, *, target: str, trend: bool, dry_run: bool, yes: bool, thread: bool) -> bool:
+    """``/github``: run the ``GithubPost`` pipeline; True when nothing failed.
+
+    Raises:
+        MediaGuruError: Nothing could be prepared (bad address, nothing new, no README, no LLM...); nothing was sent.
+    """  # ruff: ignore[docstring-extraneous-exception]
+    from mediaguru.pipelines.github import GithubPost, GithubRun  # noqa: PLC0415
+
+    service = GithubPost(mg)
+
+    async def go() -> GithubRun:
+        with out.status("[cyan]reading the repository, writing the posts...[/cyan]", spinner="dots"):
+            prepared = await service.prepare(target, trend=trend, thread=thread)
+        repo = prepared.repo
+        out.print(
+            Panel(
+                Text.assemble(
+                    (repo.full_name, "bold"),
+                    f"\n{repo.link}",
+                    (f"\n{repo.stars} stars" + (f", {repo.language}" if repo.language else ""), "italic"),
+                    (f"\nsubject: {prepared.subject}" if prepared.subject else ""),
+                ),
+                title="github",
+                title_align="left",
+                border_style="magenta",
+            )
+        )
+        out.print(
+            Panel(Text(prepared.summary), title=f"summary ({len(prepared.summary)} characters)", title_align="left")
+        )
+        _show_drafts(prepared.drafts)
+        image = await _auto_image(mg.settings, prepared.drafts, dry_run=dry_run)
+        return await service.publish(prepared, dry_run=dry_run, confirm=_confirmer(yes=yes), image=image)
+
+    run = asyncio.run(go())
+    ok = True
+    for draft, results in run.results:
+        for r in results:
+            ok = ok and r.ok
+            _print_result(draft, r)
+    if run.warning:
+        err.print(f"[yellow]warning: {escape(run.warning)}[/yellow]", highlight=False)
+    if run.published and not run.warning:
+        out.print(f"[green]{escape(run.repo.full_name)} added to the blacklist[/green]", highlight=False)
+    elif not run.results:
+        out.print("nothing sent")
+    return ok
+
+
 def _scheduler_args(tokens: list[str]) -> tuple[bool, int] | None:
     """Arguments of ``/scheduler [dry] DAYS``: ``(dry_run, days)``, or None when invalid."""
     dry = [t for t in tokens if t.lower() == "dry"]
@@ -637,26 +794,87 @@ def _scheduler_command(
             err.print("[yellow]nothing scheduled: no confirmation (use --yes to run unattended)[/yellow]")
             return False
 
+    total = len(plan)
+    position = {id(item): i for i, item in enumerate(plan, 1)}
+    started: dict[int, float] = {}
+
+    def tag(item: ScheduledPost) -> str:
+        return f"[{position.get(id(item), '?')}/{total}]"
+
+    live: list[Any] = []  # the spinner currently shown (so a long wait or a long LLM run never looks frozen)
+
+    def spin(text: str) -> None:
+        if live:
+            live.pop().stop()
+        if not err.is_terminal:  # no animation in logs or pipes: the printed lines are enough
+            return
+        status = out.status(text, spinner="dots")
+        status.start()
+        live.append(status)
+
     def waiting(item: ScheduledPost) -> None:
-        verb = "validating" if dry_run else "waiting for"
-        out.print(f"[cyan]{verb} {item.when:%Y-%m-%d %H:%M}[/cyan] {escape(item.post)}", highlight=False)
+        if dry_run:
+            out.print(
+                f"[cyan]{tag(item)} validating[/cyan] {item.when:%Y-%m-%d %H:%M} {escape(item.post)}", highlight=False
+            )
+            return
+        remaining = max(item.when - datetime.now(), timedelta(0))  # noqa: DTZ005
+        out.print(
+            f"[cyan]{tag(item)} waiting for {item.when:%Y-%m-%d %H:%M}[/cyan] "
+            f"(in {str(remaining).split('.')[0]}) {escape(item.post)}",
+            highlight=False,
+        )
+
+    def ticking(item: ScheduledPost, left: timedelta) -> None:
+        spin(f"[cyan]{tag(item)} waiting for {item.when:%H:%M}, {str(left).split('.')[0]} left (Ctrl+C cancels)[/cyan]")
+
+    def starting(item: ScheduledPost) -> None:
+        started[id(item)] = time.monotonic()
+        verb = "validating" if dry_run else "time reached, running"
+        out.print(f"[cyan]{tag(item)} {verb}[/cyan] {escape(item.post)} (drafting, publishing...)", highlight=False)
+        spin(f"[cyan]{tag(item)} {escape(item.post)}: drafting and publishing, this can take a minute...[/cyan]")
 
     def done(result: ScheduledResult) -> None:
+        if live:
+            live.pop().stop()
+        took = time.monotonic() - started.pop(id(result.item), time.monotonic())
+        item = result.item
         if result.error or result.run is None:
-            err.print(f"[red]{escape(result.item.post)} failed: {escape(result.error or 'no result')}[/red]")
+            err.print(
+                f"[red]{tag(item)} {escape(item.post)} failed: {escape(result.error or 'no result')}[/red]",
+                highlight=False,
+            )
             return
         _show_drafts(result.run.drafts)
-        for draft, answers in result.run.results:
-            for r in answers:
-                _print_result(draft, r)
+        answers = [(d, r) for d, rs in result.run.results for r in rs]
+        for draft, r in answers:
+            _print_result(draft, r)
+        good = sum(r.ok for _, r in answers)
+        color = "green" if result.ok else "red"
+        out.print(
+            f"[{color}]{tag(item)} {escape(item.post)}: {good}/{len(answers)} platform post(s) OK "
+            f"in {took:.1f}s[/{color}]",
+            highlight=False,
+        )
         if result.warning:
             err.print(f"[yellow]warning: {escape(result.warning)}[/yellow]", highlight=False)
 
     try:
         run = asyncio.run(
-            service.arun(days, plan=plan, dry_run=dry_run, thread=thread, on_wait=waiting, on_result=done)
+            service.arun(
+                days,
+                plan=plan,
+                dry_run=dry_run,
+                thread=thread,
+                on_wait=waiting,
+                on_start=starting,
+                on_tick=ticking,
+                on_result=done,
+            )
         )
     except KeyboardInterrupt:
+        while live:
+            live.pop().stop()
         err.print(
             "[yellow]scheduler stopped: the posts not yet due were cancelled "
             "(one that was being sent at that moment may have gone out)[/yellow]"
@@ -714,6 +932,13 @@ def chat(  # ruff: ignore[too-many-branches]
                         _error(exc)
             elif cmd in {"/post", "/dry"}:
                 all_ok = _publish_drafts(mg, drafts, tokens, dry_run=cmd == "/dry", yes=yes, image=image) and all_ok
+            elif cmd == "/schedule":
+                if (when := _schedule_args(tokens)) is None:
+                    err.print("[red]usage: /schedule \\[x|linkedin] \\[lang ...] HH:MM (for example 14:30)[/red]")
+                else:
+                    all_ok = (
+                        _publish_drafts(mg, drafts, when[0], dry_run=False, yes=yes, image=image, at=when[1]) and all_ok
+                    )
             elif cmd in {"/arxiv", "/resume", "/common_topic"} and (parsed := _pipeline_args(cmd, tokens)) is None:
                 usage = {"/arxiv": " \\[dry] \\[LINK]", "/resume": " \\[dry] URI"}.get(cmd, " \\[dry] \\[trend]")
                 err.print(f"[red]usage: {escape(cmd)}{usage}[/red]")
@@ -729,6 +954,17 @@ def chat(  # ruff: ignore[too-many-branches]
                     all_ok = _resume_command(mg, link=link or "", dry_run=dry, yes=yes, thread=thread_mode) and all_ok
                 except MediaGuruError as exc:
                     _error(exc)
+            elif cmd == "/github":
+                if (gh := _github_args(line.partition(" ")[2])) is None:
+                    err.print("[red]usage: /github \\[dry] URI  |  /github \\[dry] trend \\[SUBJECT;SUBJECT...][/red]")
+                else:
+                    try:
+                        all_ok = (
+                            _github_command(mg, target=gh[2], trend=gh[1], dry_run=gh[0], yes=yes, thread=thread_mode)
+                            and all_ok
+                        )
+                    except MediaGuruError as exc:
+                        _error(exc)
             elif cmd == "/scheduler":
                 if (sched := _scheduler_args(tokens)) is None:
                     err.print("[red]usage: /scheduler \\[dry] DAYS[/red]")

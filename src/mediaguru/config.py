@@ -53,7 +53,13 @@ X_LIMITS = {
 _ARXIV_CATEGORY_RE = re.compile(r"^q-fin\.[A-Z]{2}$")
 _LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")  # BCP-47 subset: "pt", "pt-BR"
 _HOUR_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")  # "7:05", "07:05", "19:00"
-SCHEDULER_COMMANDS = ("/write", "/arxiv", "/resume", "/common_topic")  # the chat commands a ``scheduler`` entry can run
+SCHEDULER_COMMANDS = (
+    "/write",
+    "/arxiv",
+    "/resume",
+    "/common_topic",
+    "/github",
+)  # the chat commands a ``scheduler`` entry can run
 
 
 def split_post(post: str) -> tuple[str, str]:
@@ -69,7 +75,7 @@ def split_post(post: str) -> tuple[str, str]:
     return command, argument.strip()
 
 
-def _post_problem(post: str) -> str | None:
+def _post_problem(post: str) -> str | None:  # noqa: PLR0911
     """Why ``post`` is not a runnable chat command line (None when it is)."""
     command, argument = split_post(post)
     if command not in SCHEDULER_COMMANDS:
@@ -78,6 +84,8 @@ def _post_problem(post: str) -> str | None:
         return '"/write" needs a subject: "/write market risk"'
     if command == "/resume" and (not argument or " " in argument):
         return '"/resume" needs one link: "/resume https://example.com/page"'
+    if command == "/github" and not (argument.lower().startswith("trend") or (argument and " " not in argument)):
+        return '"/github" needs one repository link or "trend [SUBJECT;SUBJECT]": "/github trend quant finance"'
     if command == "/arxiv" and " " in argument:
         return '"/arxiv" takes at most one arXiv link: "/arxiv https://arxiv.org/abs/2401.00001"'
     if command == "/common_topic" and argument not in {"", "trend"}:
@@ -141,7 +149,7 @@ EXAMPLE_TOML = """\
 data_dir = "~/.mediaguru"          # tokens.json, queue.json, history.jsonl
 platforms = ["x", "linkedin"]      # default targets of `mediaguru post`
 # `scheduler`: what `/scheduler DAYS` (chat) and `mediaguru scheduler DAYS` post every day, at local times, unattended.
-# A JSON list; "post" is a chat command: "/write SUBJECT", "/arxiv [LINK]", "/resume LINK", "/common_topic [trend]".
+# A JSON list; "post" is a chat command: "/write SUBJECT", "/arxiv [LINK]", "/resume LINK", "/common_topic [trend]", "/github URI|trend [SUBJECTS]".
 # Uncomment all three lines:
 # scheduler = \"\"\"
 # [{"hour": "07:00", "post": "/common_topic"}, {"hour": "19:00", "post": "/arxiv"}]

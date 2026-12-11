@@ -1791,10 +1791,30 @@ def scheduled_list(ctx: typer.Context) -> None:
     if not posts:
         out.print("no scheduled posts")
         return
-    table = Table("When", "Subject", "Image")
+    out.print(_scheduled_table(posts))
+
+
+def _scheduled_table(posts: list[Any]) -> Table:
+    """A rounded, coloured table of saved posts: overdue times red, upcoming cyan, images green."""
+    now = datetime.now()  # noqa: DTZ005 - saved times are naive local times
+    table = Table(
+        title="Scheduled posts",
+        title_style="bold magenta",
+        caption=f"{len(posts)} waiting",
+        caption_style="dim",
+        box=box.ROUNDED,
+        border_style="bright_black",
+        header_style="bold cyan",
+        row_styles=["", "on grey11"],
+    )
+    table.add_column("When", no_wrap=True)
+    table.add_column("Subject", style="bold white", overflow="fold", ratio=1)
+    table.add_column("Image", justify="center", no_wrap=True)
     for p in posts:
-        table.add_row(f"{p.when:%Y-%m-%d %H:%M}", Text(p.subject), "yes" if p.has_image else "no")
-    out.print(table)
+        style = "bold red" if p.when < now else "cyan"
+        image = Text("yes", style="bold green") if p.has_image else Text("no", style="dim")
+        table.add_row(Text(f"{p.when:%Y-%m-%d %H:%M}", style=style), Text(p.subject), image)
+    return table
 
 
 def _warn_stale(store: Any) -> None:

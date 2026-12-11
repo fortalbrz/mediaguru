@@ -148,7 +148,7 @@ EXAMPLE_TOML = """\
 # NO secrets here: X_CLIENT_ID/_SECRET and LINKEDIN_CLIENT_ID/_SECRET are environment variables.
 data_dir = "~/.mediaguru"          # tokens.json, queue.json, history.jsonl
 platforms = ["x", "linkedin"]      # default targets of `mediaguru post`
-# `scheduler`: what `/scheduler DAYS` (chat) and `mediaguru scheduler DAYS` post every day, at local times, unattended.
+# `scheduler`: what `/scheduler DAYS` (chat) and `mediaguru scheduler DAYS` draft and save for every day, at local times; `mediaguru run_scheduler` publishes them.
 # A JSON list; "post" is a chat command: "/write SUBJECT", "/arxiv [LINK]", "/resume LINK", "/common_topic [trend]", "/github URI|trend [SUBJECTS]".
 # Uncomment all three lines:
 # scheduler = \"\"\"

@@ -12,9 +12,18 @@ from typing import Any
 import pytest
 
 from mediaguru.config import ScheduleEntry, Settings, parse_schedule
+from mediaguru.drafting import Draft
 from mediaguru.errors import ConfigError, ValidationError
-from mediaguru.models import PostResult
-from mediaguru.pipelines.scheduler import MAX_DAYS, ScheduledPost, ScheduledResult, SchedulerPost, SchedulerRun
+from mediaguru.pipelines.publishing import PostImage
+from mediaguru.pipelines.scheduler import (
+    MAX_DAYS,
+    Prepared,
+    ScheduledPost,
+    ScheduledResult,
+    SchedulerPost,
+    SchedulerRun,
+)
+from mediaguru.scheduled_posts import ScheduledStore
 from tests.pipelines.test_arxiv import StubMG
 
 SCHEDULE = [
@@ -34,51 +43,41 @@ DEFAULT = entries(("07:00", "/common_topic"), ("16:00", "/common_topic"), ("19:0
 TREND = entries(("07:00", "/common_topic"), ("16:00", "/common_topic trend"), ("19:00", "/arxiv"))
 
 
-class Clock:
-    """A clock that only moves when the service sleeps."""
-
-    def __init__(self, now: datetime = NOW) -> None:
-        self.current = now
-        self.sleeps: list[float] = []
-
-    def now(self) -> datetime:
-        return self.current
-
-    async def sleep(self, seconds: float) -> None:
-        self.sleeps.append(seconds)
-        self.current = datetime.fromtimestamp(self.current.timestamp() + seconds)
-
-
-def ok_run(*, dry_run: bool = False) -> Any:
-    """What a pipeline returns when its single post went out."""
-    return SimpleNamespace(results=[(None, [PostResult("x", ok=True, dry_run=dry_run)])])
-
-
-def failed_run() -> Any:
-    return SimpleNamespace(results=[(None, [PostResult("x", ok=False, error="boom")])])
+def drafts_about(subject: str) -> list[Draft]:
+    """One LinkedIn and one X draft about ``subject``."""
+    return [
+        Draft("linkedin", "en-US", f"li {subject}", 10, 3000),
+        Draft("x", "en-US", f"x {subject}", 5, 280),
+    ]
 
 
 def make(
-    tmp_path: Path, schedule: tuple[ScheduleEntry, ...] = DEFAULT, *, now: datetime = NOW, runners: Any = None
-) -> tuple[SchedulerPost, Clock, list[tuple[str, bool, bool]]]:
-    clock = Clock(now)
-    calls: list[tuple[str, bool, bool]] = []
+    tmp_path: Path,
+    schedule: tuple[ScheduleEntry, ...] = DEFAULT,
+    *,
+    now: datetime = NOW,
+    runners: Any = None,
+    **settings: Any,
+) -> tuple[SchedulerPost, ScheduledStore, list[tuple[str, bool]]]:
+    """A service with fake runners (``(command, thread)`` recorded in ``calls``), a fixed clock and a real store."""
+    calls: list[tuple[str, bool]] = []
 
     def runner(name: str) -> Any:
-        async def run(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001  # ruff: ignore[unused-async]
-            calls.append((name, dry_run, thread))
-            return ok_run(dry_run=dry_run)
+        async def run(thread: bool) -> Prepared:  # noqa: FBT001  # ruff: ignore[unused-async]
+            calls.append((name, thread))
+            return Prepared(f"subject of {name}", drafts_about(name))
 
         return run
 
-    mg = StubMG(Settings(env={}, data_dir=tmp_path, scheduler=schedule))  # type: ignore[arg-type]
+    mg = StubMG(Settings(env={}, data_dir=tmp_path, scheduler=schedule, **settings))  # type: ignore[arg-type]
+    store = ScheduledStore(tmp_path)
     svc = SchedulerPost(
         mg,  # type: ignore[arg-type]
         runners=runners or {"/common_topic": runner("/common_topic"), "/arxiv": runner("/arxiv")},
-        now=clock.now,
-        sleep=clock.sleep,
+        now=lambda: now,
+        store=store,
     )
-    return svc, clock, calls
+    return svc, store, calls
 
 
 # -- configuration ----------------------------------------------------------------------------------------------
@@ -195,115 +194,224 @@ def test_plan_without_a_schedule_explains_the_setting(tmp_path: Path) -> None:
         svc.plan(1)
 
 
-# -- run --------------------------------------------------------------------------------------------------------
+# -- run: draft and save now, never wait, never publish ----------------------------------------------------------
 
 
-async def test_each_post_waits_for_its_time_and_runs_in_order(tmp_path: Path) -> None:
-    svc, clock, calls = make(tmp_path)
-    waits: list[ScheduledPost] = []
-    done: list[ScheduledResult] = []
+def stub(svc: SchedulerPost) -> Any:
+    """The fake client of a service (records every ``apost`` / ``apost_thread``)."""
+    return svc.mg
+
+
+async def test_arun_saves_one_post_per_plan_item_and_publishes_nothing(tmp_path: Path) -> None:
+    svc, store, calls = make(tmp_path)
     started: list[ScheduledPost] = []
-    run = await svc.arun(1, on_wait=waits.append, on_result=done.append, on_start=started.append)
-    assert [c[0] for c in calls] == ["/common_topic", "/arxiv"]
-    assert waits == run.plan
+    done: list[ScheduledResult] = []
+    run = await svc.arun(2, thread=True, on_start=started.append, on_result=done.append)
+    expected = ["/common_topic", "/arxiv", "/common_topic", "/common_topic", "/arxiv"]
+    assert [c[0] for c in calls] == [p.command for p in run.plan] == expected
+    assert all(thread for _, thread in calls)
+    assert stub(svc).posts == []
+    assert stub(svc).threads == []
+    saved = store.pending()
+    assert [(s.when, s.subject) for s in saved] == [(p.when, f"subject of {p.command}") for p in run.plan]
+    assert [list(s.drafts) for s in saved] == [drafts_about(p.command) for p in run.plan]
+    assert [r.saved.id for r in run.results if r.saved] == [s.id for s in saved]
+    assert all(not s.has_image for s in saved)
+    assert all(r.results == [] and r.error is None and r.warning is None for r in run.results)
     assert started == run.plan
     assert [r.item for r in done] == run.plan
     assert run.ok
-    assert clock.current >= datetime(2026, 12, 10, 19, 0)  # it really waited until the last time
-    assert max(clock.sleeps) <= 30.0  # in short steps
-    assert [c[1:] for c in calls] == [(False, False), (False, False)]
 
 
-async def test_a_dry_run_does_not_wait_and_validates_only(tmp_path: Path) -> None:
-    svc, clock, calls = make(tmp_path)
-    run = await svc.arun(2, dry_run=True, thread=True)
-    assert len(calls) == len(run.plan) == 2 + 3
-    assert all(c[1:] == (True, True) for c in calls)
-    assert clock.sleeps == []
+async def test_arun_does_not_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def never(seconds: float) -> None:  # ruff: ignore[unused-async]
+        raise AssertionError(f"the scheduler must not wait ({seconds} s)")
+
+    monkeypatch.setattr(asyncio, "sleep", never)
+    svc, store, calls = make(tmp_path)  # the clock never advances: the posts are days away
+    run = await svc.arun(3)
+    assert len(calls) == len(run.plan) == 2 + 3 + 3
+    assert len(store.pending()) == 8
+    assert max(p.when for p in run.plan) > NOW
     assert run.ok
 
 
-async def test_a_post_a_little_late_still_runs_at_once(tmp_path: Path) -> None:
-    svc, clock, calls = make(tmp_path, entries(("13:00", "/arxiv"), ("13:05", "/common_topic")))
+@pytest.mark.parametrize("made", [True, False])
+async def test_image_is_saved_when_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, made: bool) -> None:
+    picture = tmp_path / "made.png"
+    picture.write_bytes(b"\x89PNG fake")
+    asked: list[list[Draft]] = []
 
-    async def run_long(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001  # ruff: ignore[unused-async]
-        calls.append(("/arxiv", dry_run, thread))
-        clock.current = datetime(2026, 12, 10, 13, 20)  # the first post took 20 minutes
-        return ok_run()
+    async def fake_image(settings: object, drafts: list[Draft]) -> PostImage | None:  # noqa: ARG001  # ruff: ignore[unused-async]
+        asked.append(list(drafts))
+        return PostImage(picture, "a chart") if made else None  # None: it could not be made (try_make_image logs it)
 
-    svc._runners = {"/arxiv": run_long, "/common_topic": svc._runners["/common_topic"]}  # type: ignore[index]
+    monkeypatch.setattr("mediaguru.pipelines.publishing.try_make_image", fake_image)
+    svc, store, _ = make(tmp_path, entries(("18:00", "/arxiv")), create_image=True)
     run = await svc.arun(1)
-    assert [c[0] for c in calls] == ["/arxiv", "/common_topic"]
+    (saved,) = store.pending()
+    assert asked == [drafts_about("/arxiv")]
+    assert saved.has_image is made
+    assert saved.alt == ("a chart" if made else None)
+    if made:
+        assert saved.image is not None
+        assert saved.image.read_bytes() == b"\x89PNG fake"
+    assert run.ok  # no image is not a failure
+
+
+async def test_no_image_is_made_when_the_setting_is_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def never(*_: object) -> None:  # ruff: ignore[unused-async]
+        raise AssertionError("no image was asked for")
+
+    monkeypatch.setattr("mediaguru.pipelines.publishing.try_make_image", never)
+    svc, store, _ = make(tmp_path, entries(("18:00", "/arxiv")))
+    assert (await svc.arun(1)).ok
+    assert not store.pending()[0].has_image
+
+
+async def test_dry_run_saves_nothing_and_validates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def never(*_: object) -> None:  # ruff: ignore[unused-async]
+        raise AssertionError("a dry run makes no image")
+
+    monkeypatch.setattr("mediaguru.pipelines.publishing.try_make_image", never)
+    blacklisted: list[str] = []
+
+    async def arxiv(thread: bool) -> Prepared:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
+        return Prepared("paper", drafts_about("paper"), lambda: blacklisted.append("paper"))
+
+    svc, store, _ = make(tmp_path, entries(("18:00", "/arxiv")), runners={"/arxiv": arxiv}, create_image=True)
+    run = await svc.arun(2, dry_run=True)
+    assert store.pending() == []
+    assert not (tmp_path / "scheduled").exists()
+    assert blacklisted == []  # nothing saved, so nothing blacklisted
+    assert [r.saved for r in run.results] == [None, None]
+    for result in run.results:
+        assert [d for d, _ in result.results] == drafts_about("paper")
+        assert all(r.ok and r.dry_run for _, answers in result.results for r in answers)
+    assert stub(svc).posts
+    assert all(dry for _, _, dry in stub(svc).posts)
     assert run.ok
-    assert clock.current == datetime(2026, 12, 10, 13, 20)  # no waiting for a post that is already due
 
 
-async def test_a_post_hours_late_is_skipped_and_reported(tmp_path: Path) -> None:
-    svc, clock, calls = make(tmp_path, entries(("13:00", "/arxiv"), ("13:05", "/common_topic"), ("20:00", "/arxiv")))
-
-    async def run_long(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001  # ruff: ignore[unused-async]
-        calls.append(("/arxiv", dry_run, thread))
-        clock.current = datetime(2026, 12, 10, 18, 0)  # the machine slept for hours
-        return ok_run()
-
-    svc._runners = {"/arxiv": run_long, "/common_topic": svc._runners["/common_topic"]}  # type: ignore[index]
-    run = await svc.arun(1)
-    assert [c[0] for c in calls] == ["/arxiv", "/arxiv"]  # 13:05 was not posted stale
-    assert run.results[1].error is not None
-    assert run.results[1].error.startswith("missed")
+async def test_a_dry_run_a_platform_refuses_is_not_ok(tmp_path: Path) -> None:
+    svc, store, _ = make(tmp_path, entries(("18:00", "/arxiv")))
+    stub(svc).fail = {"x"}
+    run = await svc.arun(1, dry_run=True)
+    assert run.results[0].error is None
+    assert not run.results[0].ok
     assert not run.ok
+    assert store.pending() == []
 
 
-async def test_a_dry_run_ignores_lateness(tmp_path: Path) -> None:
-    svc, _, calls = make(tmp_path, entries(("13:00", "/arxiv")), now=datetime(2026, 12, 10, 12, 0))
-    svc._now = lambda: datetime(2026, 12, 10, 23, 0)
-    svc._schedule = entries(("23:30", "/arxiv"))
-    run = await svc.arun(1, dry_run=True)
-    assert len(calls) == 1
-    assert run.ok
+async def test_failing_runner_is_reported_and_the_rest_saved(tmp_path: Path) -> None:
+    async def bad(thread: bool) -> Prepared:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
+        raise ValidationError("x/en-US: too long")
 
+    async def crash(thread: bool) -> Prepared:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
+        raise RuntimeError("bug")
 
-async def test_after_a_blacklist_warning_the_other_arxiv_posts_are_skipped(tmp_path: Path) -> None:
-    async def warned(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
-        run = ok_run()
-        run.warning = "cannot write the blacklist"
-        return run
+    async def fine(thread: bool) -> Prepared:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
+        return Prepared("fine", drafts_about("fine"))
 
-    svc, _, _ = make(
+    svc, store, _ = make(
         tmp_path,
-        entries(("13:00", "/arxiv"), ("14:00", "/common_topic"), ("15:00", "/arxiv")),
-        runners={"/arxiv": warned, "/common_topic": _fine},
+        entries(("13:00", "/arxiv"), ("14:00", "/common_topic")),
+        runners={"/arxiv": bad, "/common_topic": fine},
     )
-    run = await svc.arun(1, dry_run=True)
-    assert [r.item.post for r in run.results] == ["/arxiv", "/common_topic", "/arxiv"]
-    assert run.results[0].warning == "cannot write the blacklist"
+    run = await svc.arun(1)
+    assert [r.error for r in run.results] == ["x/en-US: too long", None]
+    assert run.results[0].saved is None
     assert not run.results[0].ok
     assert run.results[1].ok
-    assert "blacklist" in (run.results[2].error or "")
+    assert [s.subject for s in store.pending()] == ["fine"]
+    assert not run.ok
+    svc, _, _ = make(tmp_path, entries(("13:00", "/arxiv")), runners={"/arxiv": crash})
+    assert (await svc.arun(1)).results[0].error == "RuntimeError: bug"
+
+
+async def test_a_store_that_cannot_write_is_an_error_and_the_rest_go_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, store, _ = make(tmp_path)
+    real = store.add
+    tries: list[str] = []
+
+    def fails_once(*args: Any, **kw: Any) -> Any:
+        tries.append("add")
+        if len(tries) == 1:
+            raise OSError("disk full")
+        return real(*args, **kw)
+
+    monkeypatch.setattr(store, "add", fails_once)
+    run = await svc.arun(1)
+    assert run.results[0].error == "OSError: disk full"
+    assert run.results[1].saved is not None
+    assert [s.when for s in store.pending()] == [run.plan[1].when]
     assert not run.ok
 
 
-async def _fine(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
-    return ok_run()
+async def test_after_save_failure_is_a_warning(tmp_path: Path) -> None:
+    saves: list[str] = []
+
+    async def arxiv(thread: bool) -> Prepared:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
+        def blacklist() -> None:
+            saves.append("blacklist")
+            raise ConfigError("cannot write the arXiv blacklist")
+
+        return Prepared("paper", drafts_about("paper"), blacklist)
+
+    async def topic(thread: bool) -> Prepared:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
+        return Prepared("topic", drafts_about("topic"), lambda: saves.append("topic"))
+
+    svc, store, _ = make(
+        tmp_path,
+        entries(
+            ("13:00", "/arxiv"),
+            ("14:00", "/common_topic"),
+            ("15:00", "/arxiv"),
+            ("16:00", "/arxiv https://arxiv.org/abs/2401.00001"),
+        ),
+        runners={"/arxiv": arxiv, "/common_topic": topic},
+    )
+    run = await svc.arun(1)
+    first, second, third, fourth = run.results
+    assert first.saved is not None
+    assert first.warning == "cannot write the arXiv blacklist"
+    assert not first.ok
+    assert second.ok
+    assert third.saved is None
+    assert "blacklist" in (third.error or "")  # it would pick the same paper again
+    assert fourth.saved is not None  # an explicit link is not a pick: it still runs
+    assert saves == ["blacklist", "topic", "blacklist"]
+    assert [s.subject for s in store.pending()] == ["paper", "topic", "paper"]
+    assert not run.ok
+
+
+def test_an_empty_result_is_not_ok() -> None:
+    item = ScheduledPost(NOW, "/arxiv")
+    assert not ScheduledResult(item).ok
+    assert not ScheduledResult(item, results=[]).ok
 
 
 async def test_the_confirmed_plan_is_the_plan_that_runs(tmp_path: Path) -> None:
-    svc, clock, calls = make(tmp_path, entries(("12:35", "/arxiv"), ("19:00", "/common_topic")))
+    svc, store, calls = make(tmp_path, entries(("12:35", "/arxiv"), ("19:00", "/common_topic")))
     shown = svc.plan(1)
-    clock.current = datetime(2026, 12, 10, 12, 36)  # the user took a while to answer
+    svc._now = lambda: datetime(2026, 12, 10, 12, 36)  # the user took a while to answer
     run = await svc.arun(1, plan=shown)
     assert run.plan == shown
-    assert [c[0] for c in calls] == ["/arxiv", "/common_topic"]  # the 12:35 post was shown, so it runs (within grace)
+    assert [c[0] for c in calls] == ["/arxiv", "/common_topic"]
+    assert [s.when for s in store.pending()] == [p.when for p in shown]
 
 
 async def test_a_display_callback_that_raises_does_not_end_the_schedule(tmp_path: Path) -> None:
-    svc, _, calls = make(tmp_path)
+    svc, store, calls = make(tmp_path)
 
     def boom(_item: object) -> None:
         raise RuntimeError("terminal gone")
 
-    run = await svc.arun(1, dry_run=True, on_wait=boom, on_result=boom)
+    run = await svc.arun(1, on_start=boom, on_result=boom)
     assert len(calls) == len(run.plan) == 2
+    assert len(store.pending()) == 2
     assert run.ok
 
 
@@ -330,66 +438,35 @@ def test_prerequisites_are_checked_before_anything_is_scheduled(
     assert SchedulerPost(mg, now=lambda: NOW).plan(1)  # type: ignore[arg-type]
 
 
-async def test_a_failing_post_does_not_stop_the_schedule(tmp_path: Path) -> None:
-    async def boom(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
-        raise ConfigError("no LLM")
-
-    async def crash(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
-        raise RuntimeError("bug")
-
-    async def fine(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
-        return ok_run()
-
-    svc, _, _ = make(tmp_path, runners={"/common_topic": boom, "/arxiv": fine})
-    run = await svc.arun(2, dry_run=True)
-    assert [r.error for r in run.results] == ["no LLM", None, "no LLM", "no LLM", None]
-    assert not run.ok
-    assert len(run.results) == len(run.plan)
-    svc, _, _ = make(tmp_path, runners={"/common_topic": crash, "/arxiv": fine})
-    run = await svc.arun(1, dry_run=True)
-    assert run.results[0].error == "RuntimeError: bug"
-    assert run.results[1].ok
-
-
-async def test_a_platform_failure_makes_the_result_not_ok(tmp_path: Path) -> None:
-    async def bad(dry_run: bool, thread: bool) -> Any:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
-        return failed_run()
-
-    svc, _, _ = make(tmp_path, entries(("18:00", "/arxiv")), runners={"/arxiv": bad})
-    run = await svc.arun(1, dry_run=True)
-    assert run.results[0].error is None
-    assert not run.results[0].ok
-    assert not run.ok
-
-
-def test_a_run_that_sent_nothing_is_not_ok() -> None:
-    item = ScheduledPost(NOW, "/arxiv")
-    assert not ScheduledResult(item, SimpleNamespace(results=[])).ok
-    assert not ScheduledResult(item).ok
+def test_the_default_store_is_under_the_data_dir(tmp_path: Path) -> None:
+    mg = StubMG(Settings(env={}, data_dir=tmp_path, scheduler=DEFAULT))  # type: ignore[arg-type]
+    svc = SchedulerPost(mg)  # type: ignore[arg-type]
+    svc.store.add(NOW, "s", drafts_about("s"))
+    assert len(list((tmp_path / "scheduled").glob("*.json"))) == 1
 
 
 async def test_an_empty_plan_is_a_successful_run(tmp_path: Path) -> None:
-    svc, _, calls = make(tmp_path, now=datetime(2026, 12, 10, 23, 59))
+    svc, store, calls = make(tmp_path, now=datetime(2026, 12, 10, 23, 59))
     run = await svc.arun(1)
     assert run == SchedulerRun([], [])
     assert run.ok
     assert calls == []
+    assert store.pending() == []
 
 
-async def test_cancelling_stops_the_schedule_and_keeps_what_was_reported(tmp_path: Path) -> None:
-    svc, clock, calls = make(tmp_path)
+async def test_cancelling_stops_the_schedule_and_keeps_what_was_saved(tmp_path: Path) -> None:
+    async def fine(thread: bool) -> Prepared:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
+        return Prepared("topic", drafts_about("topic"))
+
+    async def cancelled(thread: bool) -> Prepared:  # noqa: FBT001, ARG001  # ruff: ignore[unused-async]
+        raise asyncio.CancelledError
+
+    svc, store, _ = make(tmp_path, runners={"/common_topic": fine, "/arxiv": cancelled})
     done: list[ScheduledResult] = []
-
-    async def cancelling_sleep(seconds: float) -> None:
-        if calls:  # after the first post, the user presses Ctrl+C
-            raise asyncio.CancelledError
-        await clock.sleep(seconds)
-
-    svc._sleep = cancelling_sleep
     with pytest.raises(asyncio.CancelledError):
         await svc.arun(1, on_result=done.append)
     assert [d.item.post for d in done] == ["/common_topic"]
-    assert [c[0] for c in calls] == ["/common_topic"]
+    assert [s.subject for s in store.pending()] == ["topic"]
 
 
 def test_every_chat_command_is_a_valid_post() -> None:
@@ -405,77 +482,107 @@ def test_every_chat_command_is_a_valid_post() -> None:
     assert [e.post for e in parse_schedule(raw)] == [" ".join(p.split()) for p in posts]
 
 
+# -- the default runners ----------------------------------------------------------------------------------------
+
+
 @pytest.mark.parametrize("dry_run", [True, False])
-@pytest.mark.parametrize("image", [False, True])
-async def test_the_default_runners_call_the_real_pipelines(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, image: bool, dry_run: bool
+async def test_the_default_runners_prepare_with_the_real_pipelines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, dry_run: bool
 ) -> None:
     seen: list[tuple[Any, ...]] = []
+    blacklisted: list[str] = []
+
+    class Blacklist:
+        def add(self, item: Any) -> None:
+            blacklisted.append(item.name)
 
     class FakeTopic:
         def __init__(self, mg: object) -> None:
             pass
 
-        async def arun(self, *, dry_run: bool, thread: bool, trend: bool = False, with_image: bool = False) -> Any:
-            seen.append(("topic trend" if trend else "topic", dry_run, thread, with_image))
-            return ok_run(dry_run=dry_run)
+        async def prepare(self, *, thread: bool, trend: bool) -> Any:  # ruff: ignore[unused-async]
+            seen.append(("topic", thread, trend))
+            return SimpleNamespace(topic="risk", drafts=drafts_about("risk"))
 
     class FakeArxiv:
         def __init__(self, mg: object) -> None:
-            pass
+            self.blacklist = Blacklist()
 
-        async def arun(self, *, dry_run: bool, link: str | None = None, with_image: bool = False) -> Any:
-            seen.append(("arxiv", dry_run, link, with_image))
-            return ok_run(dry_run=dry_run)
+        async def prepare(self, link: str | None = None) -> Any:  # ruff: ignore[unused-async]
+            seen.append(("arxiv", link))
+            name = link or "picked"
+            return SimpleNamespace(article=SimpleNamespace(title=f"Paper {name}", name=name), drafts=drafts_about(name))
 
     class FakeResume:
         def __init__(self, mg: object) -> None:
             pass
 
-        async def arun(self, link: str, *, dry_run: bool, thread: bool, with_image: bool = False) -> Any:
-            seen.append(("resume", link, dry_run, thread, with_image))
-            return ok_run(dry_run=dry_run)
+        async def prepare(self, link: str, *, thread: bool) -> Any:  # ruff: ignore[unused-async]
+            seen.append(("resume", link, thread))
+            title = "" if link.endswith("/a") else "A page"
+            return SimpleNamespace(document=SimpleNamespace(title=title, link=link), drafts=drafts_about(link))
+
+    class FakeGithub:
+        def __init__(self, mg: object) -> None:
+            self.blacklist = Blacklist()
+
+        async def prepare(self, target: str, *, trend: bool, thread: bool) -> Any:  # ruff: ignore[unused-async]
+            seen.append(("github", target, trend, thread))
+            repo = SimpleNamespace(full_name="o/r" if not trend else "t/rend", name=f"repo {target}")
+            return SimpleNamespace(repo=repo, drafts=drafts_about(target))
 
     class FakeSession:
         def __init__(self, settings: object) -> None:
             pass
 
-        async def adraft(self, subject: str, *, thread: bool) -> list[Any]:
+        async def adraft(self, subject: str, *, thread: bool) -> list[Draft]:  # ruff: ignore[unused-async]
             seen.append(("write", subject, thread))
-            return []
-
-    async def fake_publish(mg: object, drafts: list[Any], *, dry_run: bool, image: object = None) -> list[Any]:
-        await asyncio.sleep(0)
-        seen.append(("published", image))
-        return ok_run(dry_run=dry_run).results
-
-    async def fake_image(settings: object, drafts: list[Any]) -> str:
-        await asyncio.sleep(0)
-        return "IMAGE"
+            return drafts_about(subject)
 
     monkeypatch.setattr("mediaguru.pipelines.common_topic.CommonTopicPost", FakeTopic)
     monkeypatch.setattr("mediaguru.pipelines.arxiv.ArxivResumePost", FakeArxiv)
     monkeypatch.setattr("mediaguru.pipelines.link_resume.LinkResumePost", FakeResume)
+    monkeypatch.setattr("mediaguru.pipelines.github.GithubPost", FakeGithub)
     monkeypatch.setattr("mediaguru.drafting.DraftSession", FakeSession)
-    monkeypatch.setattr("mediaguru.pipelines.publishing.publish_drafts", fake_publish)
-    monkeypatch.setattr("mediaguru.pipelines.publishing.try_make_image", fake_image)
     schedule = entries(
         ("13:00", "/common_topic trend"),
         ("14:00", "/arxiv"),
         ("15:00", "/arxiv https://arxiv.org/abs/2401.00001"),
         ("16:00", "/resume https://e.com/a"),
+        ("16:30", "/resume https://e.com/b"),
         ("17:00", "/write market risk"),
+        ("18:00", "/github https://github.com/o/r"),
+        ("19:00", "/github trend ai"),
     )
-    clock = Clock()
-    mg = StubMG(Settings(env={}, data_dir=tmp_path, scheduler=schedule, common_topics=("risk",), create_image=image))  # type: ignore[arg-type]
-    svc = SchedulerPost(mg, now=clock.now, sleep=clock.sleep)  # type: ignore[arg-type]
+    mg = StubMG(Settings(env={}, data_dir=tmp_path, scheduler=schedule, common_topics=("risk",)))  # type: ignore[arg-type]
+    svc = SchedulerPost(mg, now=lambda: NOW)  # type: ignore[arg-type]
     run = await svc.arun(1, dry_run=dry_run, thread=True)
     assert seen == [
-        ("topic trend", dry_run, True, image),
-        ("arxiv", dry_run, None, image),
-        ("arxiv", dry_run, "https://arxiv.org/abs/2401.00001", image),
-        ("resume", "https://e.com/a", dry_run, True, image),
+        ("topic", True, True),
+        ("arxiv", None),
+        ("arxiv", "https://arxiv.org/abs/2401.00001"),
+        ("resume", "https://e.com/a", True),
+        ("resume", "https://e.com/b", True),
         ("write", "market risk", True),
-        ("published", "IMAGE" if image and not dry_run else None),  # a dry run sends nothing, so it makes no image
+        ("github", "https://github.com/o/r", False, True),
+        ("github", "ai", True, True),
     ]
-    assert [r.error for r in run.results] == [None] * 5
+    assert [r.error for r in run.results] == [None] * 8
+    assert run.ok
+    assert not mg.sent
+    assert not mg.sent_threads
+    if dry_run:
+        assert svc.store.pending() == []
+        assert blacklisted == []
+        return
+    assert [p.subject for p in svc.store.pending()] == [
+        "risk",
+        "Paper picked",
+        "Paper https://arxiv.org/abs/2401.00001",
+        "https://e.com/a",  # no title: the link
+        "A page",
+        "market risk",
+        "o/r",
+        "t/rend",
+    ]
+    assert blacklisted == ["picked", "https://arxiv.org/abs/2401.00001", "repo https://github.com/o/r", "repo ai"]

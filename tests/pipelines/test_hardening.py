@@ -117,6 +117,6 @@ async def test_the_scheduler_runner_without_the_arxiv_extra_says_how_to_install_
     sys.modules["mediaguru.pipelines.arxiv"] = None  # type: ignore[assignment]
     try:
         with pytest.raises(ConfigError, match=r"mediaguru\[arxiv\]"):
-            await runner_(True, False)  # noqa: FBT003
+            await runner_(False)  # noqa: FBT003
     finally:
         sys.modules["mediaguru.pipelines.arxiv"] = saved  # type: ignore[assignment]

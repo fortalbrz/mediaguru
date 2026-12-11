@@ -47,7 +47,7 @@ def test_llms_full_mentions_every_cli_command() -> None:
         sub = group.typer_instance
         assert sub is not None
         names |= {c.name or getattr(c.callback, "__name__", "") for c in sub.registered_commands}
-    missing = [n for n in sorted(names) if n.replace("_", " ") not in FULL]
+    missing = [n for n in sorted(names) if n not in FULL and n.replace("_", " ") not in FULL]
     assert not missing, f"llms-full.txt misses CLI commands: {missing}"
 
 
@@ -94,3 +94,44 @@ def test_documented_errors_match_the_code() -> None:
     for name in ("MediaGuruError", "ConfigError", "AuthError", "ValidationError", "PlatformError"):
         assert name in FULL
         assert f"class {name}" in SOURCE
+
+
+NEW_COMMANDS = ("scheduled_list", "run_scheduler")
+NEW_MODULES = ("src/mediaguru/scheduled_posts.py", "src/mediaguru/pipelines/scheduled_runner.py")
+
+
+def test_scheduled_posts_commands_are_registered_and_documented() -> None:
+    names = {c.name or getattr(c.callback, "__name__", "") for c in cli.app.registered_commands}
+    for command in NEW_COMMANDS:
+        assert command in names, f"{command} is not registered in the CLI"
+        assert command in LLMS, f"llms.txt misses {command}"
+        assert command in FULL, f"llms-full.txt misses {command}"
+        assert command in README, f"README.md misses {command}"
+
+
+def test_scheduled_posts_modules_are_documented() -> None:
+    for module in (*NEW_MODULES, "src/mediaguru/pipelines/scheduler.py"):
+        assert (ROOT / module).is_file(), f"{module} no longer exists"
+        assert module in LLMS, f"llms.txt misses {module}"
+    for symbol in ("ScheduledStore", "SavedPost", "run_due", "run_forever", "SchedulerPost"):
+        assert symbol in FULL, f"llms-full.txt misses {symbol}"
+
+
+def test_the_quoted_root_help_is_the_real_one() -> None:
+    quoted = f'Root help: "{cli.app.info.help}"'
+    assert quoted in README
+    assert quoted in FULL
+
+
+def test_cancelling_a_saved_post_is_documented() -> None:
+    for doc in (README, FULL):
+        assert "mediaguru --json scheduled_list" in doc
+        assert "<data_dir>/scheduled/<id>.json" in doc
+        assert "rename it back to" in doc
+
+
+def test_docs_do_not_name_constants_that_are_gone() -> None:
+    assert "SCHEDULER_POSTS" not in SOURCE
+    assert "SCHEDULER_POSTS" not in LLMS
+    assert "SCHEDULER_POSTS" not in FULL
+    assert "SCHEDULER_COMMANDS" in FULL

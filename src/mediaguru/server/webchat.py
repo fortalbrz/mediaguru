@@ -59,7 +59,10 @@ HELP = (
         "/common_topic [dry] [trend]",
         "write about one of the configured common_topics (trend: what is trending on it, web search), then /post",
     ),
-    ("/scheduler [dry] DAYS", "post what the scheduler setting lists at its hours; waits, unattended"),
+    (
+        "/scheduler [dry] DAYS",
+        "draft and save now what the scheduler setting lists for DAYS days; run_scheduler posts it",
+    ),
     ("/thread [on|off]", "draft the X post as a thread"),
     ("/image PATH | gen [prompt] | off", "attach a file or a generated image to every post"),
     ("/help", "show this help"),
@@ -480,34 +483,72 @@ class Chat:
             return
         table = "| When | Post |\n|---|---|\n" + "\n".join(f"| {i.when:%Y-%m-%d %H:%M} | `{i.post}` |" for i in plan)
 
-        def waiting(item: ScheduledPost) -> None:
-            s.say("system", f"{'validating' if dry else 'waiting for'} {item.when:%Y-%m-%d %H:%M} `{item.post}`")
+        saved_so_far: list[ScheduledResult] = []
 
         def done(result: ScheduledResult) -> None:
-            if result.error or result.run is None:
-                s.say("error", f"`{result.item.post}` failed: {result.error or 'no result'}")
+            if result.saved is not None:
+                saved_so_far.append(result)
+            if result.error:
+                s.say("error", f"`{result.item.post}` failed: {result.error}")
                 return
-            s.say("assistant", f"**{result.item.post}** at {result.item.when:%H:%M}")
-            s.messages[-1]["drafts"] = [draft_view(d) for d in result.run.drafts]
-            self.results_message(s, result.run.results, warning=result.warning)
+            saved = result.saved
+            if saved is None:  # a dry run: the drafts and their validation
+                s.say("assistant", f"**{result.item.post}** at {result.item.when:%H:%M}")
+                s.messages[-1]["drafts"] = [draft_view(d) for d, _ in result.results]
+                self.results_message(s, result.results, warning=result.warning)
+                return
+            s.say(
+                "assistant", f"**{saved.subject}** saved for {saved.when:%Y-%m-%d %H:%M}; `run_scheduler` publishes it"
+            )
+            s.messages[-1]["drafts"] = [draft_view(d) for d in saved.drafts]
+            if result.warning:
+                s.say("error", f"warning: {result.warning}")
 
-        async def background() -> None:
+        async def background(dry_run: bool) -> None:  # noqa: FBT001
+            def starting(item: ScheduledPost) -> None:
+                verb = "validating" if dry_run else "drafting"
+                s.say("system", f"{verb} {item.when:%Y-%m-%d %H:%M} `{item.post}`")
+
             try:
-                run = await service.arun(days, plan=plan, dry_run=dry, thread=s.thread, on_wait=waiting, on_result=done)
-                s.say("assistant", f"scheduler finished: {sum(r.ok for r in run.results)}/{len(run.plan)} posts OK")
+                run = await service.arun(
+                    days, plan=plan, dry_run=dry_run, thread=s.thread, on_start=starting, on_result=done
+                )
             except asyncio.CancelledError:
-                s.say("system", "scheduler stopped: the posts not yet due were cancelled")
+                s.say("system", stopped(dry_run))
                 raise
             except MediaGuruError as exc:
                 s.say("error", str(exc))
+                return
+            if dry_run:
+                good = sum(r.ok for r in run.results)
+                s.say("assistant", f"scheduler finished: {good}/{len(run.plan)} posts OK (dry run, nothing saved)")
+            else:
+                count = sum(r.saved is not None for r in run.results)
+                s.say("assistant", f"scheduler finished: {count} posts saved; start `run_scheduler` to publish them")
 
-        async def start(dry_run: bool) -> None:  # noqa: ARG001, RUF029
-            task = asyncio.create_task(background())
+        def stopped(dry_run: bool) -> str:  # noqa: FBT001
+            if dry_run:
+                return "scheduler stopped (dry run, nothing saved)"
+            return (
+                f"scheduler stopped: the {len(saved_so_far)} posts already saved stay saved and `run_scheduler` "
+                "will still publish them; the others were not drafted"
+            )
+
+        async def start(dry_run: bool) -> None:  # noqa: RUF029
+            validate = dry or dry_run
+            task = asyncio.create_task(background(validate))
             s.background.add(task)
             task.add_done_callback(s.background.discard)
-            s.say("system", "scheduler started (unattended); send `/stop` to cancel")
+            if validate:
+                s.say("system", "scheduler started: validating the posts, nothing is saved; send `/stop` to stop it")
+            else:
+                s.say(
+                    "system",
+                    "scheduler started: drafting and saving the posts for `run_scheduler` to publish; "
+                    "send `/stop` to stop drafting the rest",
+                )
 
-        s.pending = Pending(f"Run these {len(plan)} posts unattended", start)
+        s.pending = Pending(f"Draft and save these {len(plan)} posts for run_scheduler to publish", start)
         s.say("assistant", f"**{len(plan)} scheduled post(s)**\n\n{table}", pending=s.pending.label)
         if dry:
             s.pending = None

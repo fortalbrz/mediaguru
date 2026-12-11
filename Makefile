@@ -59,6 +59,18 @@ auth-linkedin: ## Authorize the LinkedIn account (browser)
 status: ## Credentials / authorization / account per platform
 	$(RUN) mediaguru status
 
+scheduler: ## Schedule 7 days of posts
+	$(RUN) mediaguru scheduler 7 --yes
+
+run_scheduler: ## Publish the saved posts when their time comes
+	$(RUN) mediaguru scheduler
+
+scheduled_list: ## List the saved posts that are waiting, soonest first.
+	$(RUN) mediaguru scheduled_list
+
+history: ## Show recently published posts (newest first).
+	$(RUN) mediaguru history
+
 # ---- knowledge graph: always scope to src/ (never the repo root: notes/ is private) ----
 graph: ## Build the graphify knowledge graph of src/ (use the /graphify src skill for the full flow)
 	graphify update src

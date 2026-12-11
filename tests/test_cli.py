@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+import time
 import types
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -575,29 +577,111 @@ def test_schedule_args_invalid(tokens: list[str]) -> None:
     assert cli._schedule_args(tokens, datetime(2026, 12, 11, 10, 0)) is None
 
 
-def test_chat_schedule_waits_then_posts(monkeypatch: pytest.MonkeyPatch) -> None:
-    waited: list[datetime] = []
-    monkeypatch.setattr(cli, "_wait_until", waited.append)
-    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule x pt-BR 23:59\n/quit\n")
-    assert res.exit_code == 0
-    assert len(waited) == 1
-    assert chat_posts() == [("x pt", "x")]
+def _pending(tmp_path: Path) -> list[Any]:
+    """The posts saved for later under ``<data_dir>/scheduled`` (the tests' data dir is ``tmp_path``)."""
+    from mediaguru.scheduled_posts import ScheduledStore
+
+    return ScheduledStore(tmp_path).pending()
 
 
-def test_chat_schedule_cancelled_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    def interrupt(_: datetime) -> None:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(cli, "_wait_until", interrupt)
-    res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule 23:59\n/quit\n")
+def test_chat_schedule_saves_the_selection_and_sends_nothing(tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/schedule x pt-BR 23:59\n/quit\n")
+    assert res.exit_code == 0, res.output
     assert chat_posts() == []
-    assert "cancelled" in res.output
+    [post] = _pending(tmp_path)
+    assert [(d.platform, d.language, d.text) for d in post.drafts] == [("x", "pt-BR", "x pt")]
+    assert post.subject == "risk"
+    assert (post.when.hour, post.when.minute) == (23, 59)
+    assert f"saved for {post.when:%Y-%m-%d %H:%M}: risk" in res.output
+    assert "mediaguru run_scheduler must be running to publish it" in " ".join(res.output.split())
+    assert "Publish" not in res.output  # saving is not publishing: nothing to confirm
 
 
-def test_chat_schedule_bad_time_shows_usage() -> None:
+def test_chat_schedule_attaches_the_chat_image(tmp_path: Path) -> None:
+    pic = tmp_path / "pic.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\n")
+    res = runner.invoke(cli.app, ["chat"], input=f"/write risk\n/image {pic}\n/schedule 23:59\n/quit\n")
+    assert res.exit_code == 0, res.output
+    [post] = _pending(tmp_path)
+    assert post.has_image
+    assert post.alt is None
+    assert len(post.drafts) == 4
+
+
+def test_chat_schedule_before_any_draft_or_with_no_match_saves_nothing(tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/schedule 23:59\n/write risk\n/schedule es-ES 23:59\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "nothing drafted" in res.output
+    assert "no draft matches" in res.output
+    assert _pending(tmp_path) == []
+
+
+def test_chat_schedule_refuses_flagged_drafts(tmp_path: Path) -> None:
+    FakeSession.result = _drafts(bad=True)
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/schedule 23:59\n/quit\n")
+    assert "too long" in res.output
+    assert _pending(tmp_path) == []
+
+
+def test_schedule_subject_without_a_write_is_the_start_of_the_first_draft(tmp_path: Path) -> None:
+    drafts = [Draft("linkedin", None, "a" * 100, 100, 3000), Draft("x", None, "b", 1, 280)]
+    mg = FakeMG(Settings(env={}, data_dir=tmp_path))
+    at = datetime(2030, 1, 1, 9, 0)
+    assert cli._publish_drafts(mg, drafts, [], dry_run=False, yes=False, image=cli._ChatImage(), at=at) is True  # type: ignore[arg-type]
+    [post] = _pending(tmp_path)
+    assert post.subject == "a" * 80
+    assert post.when == at
+
+
+def test_schedule_subject_without_a_write_is_the_start_of_the_first_selected_draft(tmp_path: Path) -> None:
+    drafts = [Draft("linkedin", None, "a" * 100, 100, 3000), Draft("x", None, "b" * 100, 100, 280)]
+    mg = FakeMG(Settings(env={}, data_dir=tmp_path))
+    at = datetime(2030, 1, 1, 9, 0)
+    assert cli._publish_drafts(mg, drafts, ["x"], dry_run=False, yes=False, image=cli._ChatImage(), at=at) is True  # type: ignore[arg-type]
+    [post] = _pending(tmp_path)
+    assert post.subject == "b" * 80
+
+
+def test_chat_schedule_save_failure_is_one_red_line_and_the_chat_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mediaguru.scheduled_posts import ScheduledStore
+
+    def broken(*_a: object, **_k: object) -> None:
+        raise PermissionError("disk is read-only")
+
+    monkeypatch.setattr(ScheduledStore, "add", broken)
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/schedule 23:59\n/help\n/quit\n", catch_exceptions=False)
+    assert res.exit_code == 0, res.output
+    assert "cannot save the post: disk is read-only" in res.output
+    assert "/post [x|linkedin] [lang ...]" in res.output  # /help answered afterwards
+
+
+def test_schedule_invalid_time_still_prints_usage(tmp_path: Path) -> None:
     res = runner.invoke(cli.app, ["chat", "-y"], input="/write risk\n/schedule x\n/quit\n")
     assert "usage: /schedule" in res.output
     assert chat_posts() == []
+    assert _pending(tmp_path) == []
+
+
+def test_publish_prompt_hhmm_answer_saves(tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat"], input="/write risk\n/post x\nn\n09:00\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "Schedule 2 posts (0 LinkedIn, 2 X)? [HH:MM]" in res.output
+    assert chat_posts() == []
+    [post] = _pending(tmp_path)
+    assert [d.text for d in post.drafts] == ["x pt", "x en"]
+    assert (post.subject, post.when.hour, post.when.minute) == ("risk", 9, 0)
+    assert FakeSession.instructions == ["risk"]  # the answers were not taken as instructions
+
+
+@pytest.mark.parametrize("answer", ["later", "", "25:00"])
+def test_publish_prompt_non_time_answer_saves_nothing(tmp_path: Path, answer: str) -> None:
+    res = runner.invoke(cli.app, ["chat"], input=f"/write risk\n/post\nn\n{answer}\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert chat_posts() == []
+    assert _pending(tmp_path) == []
+    assert "saved for" not in res.output
 
 
 def test_chat_dry_validates_only() -> None:
@@ -1087,6 +1171,31 @@ def test_chat_common_topic_confirmation_can_be_declined(fake_topic: type[FakeCom
     assert "OK" not in res.output
 
 
+def test_pipeline_confirm_hhmm_saves_with_image(
+    fake_topic: type[FakeCommonTopic], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pic = tmp_path / "made.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    async def fake_image(settings: object, drafts: list[Draft]) -> PostImage | None:
+        await asyncio.sleep(0)
+        return PostImage(pic, "a chart")
+
+    monkeypatch.setattr(cli, "_settings", lambda _ctx: Settings(env={}, create_image=True, data_dir=tmp_path))
+    monkeypatch.setattr(cli, "try_make_image", fake_image)
+    res = runner.invoke(cli.app, ["chat"], input="/common_topic\nn\n09:00\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "OK" not in res.output  # nothing was published
+    [post] = _pending(tmp_path)
+    assert post.has_image
+    assert post.alt == "a chart"
+    assert post.subject == "market risk"
+    assert len(post.drafts) == 4
+    assert (post.when.hour, post.when.minute) == (9, 0)
+    assert f"saved for {post.when:%Y-%m-%d %H:%M}: market risk" in res.output
+    assert "nothing sent" not in res.output  # it was saved: "saved for" already says what happened
+
+
 def test_chat_common_topic_dry_never_asks(fake_topic: type[FakeCommonTopic]) -> None:
     res = runner.invoke(cli.app, ["chat"], input="/common_topic dry\n/quit\n")
     assert res.exit_code == 0, res.output
@@ -1334,6 +1443,52 @@ def test_chat_resume_confirmation_can_be_declined(fake_resume: type[FakeResume])
     assert "OK" not in res.output
 
 
+def test_chat_resume_hhmm_answer_saves_under_the_document_title(fake_resume: type[FakeResume], tmp_path: Path) -> None:
+    res = runner.invoke(cli.app, ["chat"], input=f"/resume {X_LINK}\nn\n18:15\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "OK" not in res.output
+    [post] = _pending(tmp_path)
+    assert (post.subject, post.when.hour, post.when.minute) == ("Quant models", 18, 15)
+    assert not post.has_image  # [llm] image is off
+    assert "nothing sent" not in res.output
+
+
+class FakeGithub:
+    """Stands in for ``GithubPost``: one scripted repository, publication only after the confirmation."""
+
+    blacklisted: ClassVar[list[str]] = []
+
+    def __init__(self, mg: object) -> None:
+        self.blacklist = types.SimpleNamespace(add=lambda repo: FakeGithub.blacklisted.append(repo.full_name))
+
+    async def prepare(self, target: str, *, trend: bool = False, thread: bool = False) -> object:  # ruff: ignore[unused-async]
+        from mediaguru.pipelines.github import GithubRun, Repo
+        from mediaguru.pipelines.link_resume import Document
+
+        repo = Repo("octo", "tool", stars=3)
+        return GithubRun(repo, Document(repo.link, "tool", "readme", "README"), "the summary", _drafts())
+
+    async def publish(  # ruff: ignore[unused-async]
+        self, run: Any, *, dry_run: bool = False, confirm: Callable[..., bool] | None = None, image: object = None
+    ) -> Any:
+        if not dry_run and confirm is not None and not confirm(run):
+            return run
+        raise AssertionError("nothing is published in these tests")
+
+
+@pytest.mark.parametrize(("answer", "said"), [("n\n", True), ("n\n10:30\n", False)])
+def test_chat_github_says_nothing_sent_only_when_nothing_was_saved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: str, said: bool
+) -> None:
+    FakeGithub.blacklisted = []
+    monkeypatch.setattr("mediaguru.pipelines.github.GithubPost", FakeGithub)
+    res = runner.invoke(cli.app, ["chat"], input=f"/github octo/tool\n{answer}/quit\n")
+    assert res.exit_code == 0, res.output
+    assert ("nothing sent" in res.output) is said
+    assert len(_pending(tmp_path)) == (0 if said else 1)
+    assert FakeGithub.blacklisted == ([] if said else ["octo/tool"])
+
+
 @pytest.mark.parametrize("line", [f"/resume dry {X_LINK}", f"/resume {X_LINK} dry", f"/resume {X_LINK} DRY"])
 def test_chat_resume_dry_never_asks(line: str, fake_resume: type[FakeResume]) -> None:
     res = runner.invoke(cli.app, ["chat"], input=f"{line}\n/quit\n")
@@ -1387,7 +1542,8 @@ class FakeSchedulerPost:
     plan_items: ClassVar[list[Any]] = []
     plan_error: Exception | None = None
     run_error: BaseException | None = None
-    outcome = "ok"  # "ok" | "error" | "failed" | "no-run"
+    outcome = "ok"  # "ok" (saved; dry run: valid) | "error" | "failed" (dry run: a platform refused) | "warning"
+    image = False
     plans: ClassVar[list[int]] = []
     runs: ClassVar[list[dict[str, Any]]] = []
 
@@ -1408,46 +1564,39 @@ class FakeSchedulerPost:
         plan: list[Any] | None = None,
         dry_run: bool = False,
         thread: bool = False,
-        on_wait: Callable[[Any], None] | None = None,
-        on_result: Callable[[Any], None] | None = None,
         on_start: Callable[[Any], None] | None = None,
-        on_tick: Callable[[Any, Any], None] | None = None,
+        on_result: Callable[[Any], None] | None = None,
     ) -> Any:
+        from datetime import datetime
+        from pathlib import Path
+
         from mediaguru.pipelines.scheduler import ScheduledResult, SchedulerRun
+        from mediaguru.scheduled_posts import SavedPost
 
         FakeSchedulerPost.runs.append({"days": days, "dry_run": dry_run, "thread": thread})
         plan = list(plan) if plan is not None else self.plan(days)
         results: list[Any] = []
-        for item in plan:
-            if on_wait:
-                on_wait(item)
+        for i, item in enumerate(plan):
             if on_start:
                 on_start(item)
             if FakeSchedulerPost.run_error:
                 raise FakeSchedulerPost.run_error
             outcome = FakeSchedulerPost.outcome
+            warning = "cannot write the arXiv blacklist" if outcome == "warning" else None
             if outcome == "error":
                 result = ScheduledResult(item, error="no new arXiv q-fin paper")
-            elif outcome == "no-run":
-                result = ScheduledResult(item)
-            else:
-                ok = outcome == "ok"
+            elif dry_run:
+                ok = outcome != "failed"
                 answers = [
-                    (
-                        d,
-                        [
-                            PostResult(
-                                d.platform,
-                                ok=ok,
-                                url="u" if ok else None,
-                                error=None if ok else "boom",
-                                dry_run=dry_run,
-                            )
-                        ],
-                    )
-                    for d in _drafts()
+                    (d, [PostResult(d.platform, ok=ok, error=None if ok else "boom", dry_run=True)]) for d in _drafts()
                 ]
-                result = ScheduledResult(item, types.SimpleNamespace(drafts=_drafts(), results=answers))
+                result = ScheduledResult(item, results=answers, warning=warning)
+            else:
+                image = Path(f"img{i}.png") if FakeSchedulerPost.image else None
+                saved = SavedPost(
+                    f"id{i}", item.when, f"subject of {item.post}", tuple(_drafts()), image, None, datetime(2030, 1, 1)
+                )
+                result = ScheduledResult(item, saved, warning=warning)
             results.append(result)
             if on_result:
                 on_result(result)
@@ -1468,6 +1617,7 @@ def fake_sched(monkeypatch: pytest.MonkeyPatch) -> type[FakeSchedulerPost]:
     FakeSchedulerPost.plan_items = _plan("/common_topic", "/arxiv")
     FakeSchedulerPost.plan_error = FakeSchedulerPost.run_error = None
     FakeSchedulerPost.outcome = "ok"
+    FakeSchedulerPost.image = False
     monkeypatch.setattr("mediaguru.pipelines.scheduler.SchedulerPost", FakeSchedulerPost)
     return FakeSchedulerPost
 
@@ -1536,19 +1686,21 @@ def test_chat_scheduler_shows_the_plan_and_runs_when_yes(fake_sched: type[FakeSc
     assert "2030-01-02 19:00" in res.output
     assert "/common_topic" in res.output
     assert "/arxiv" in res.output
-    assert "Publish these 2 posts" not in res.output
+    assert "Draft and save these" not in res.output
     assert fake_sched.runs == [{"days": 2, "dry_run": False, "thread": False}]
-    assert "waiting for 2030-01-02 07:00" in res.output
-    assert "waiting for 2030-01-02 19:00" in res.output
-    assert "li pt" in res.output
-    assert res.output.count("OK") == 8 + 2 + 1  # 2 runs x 4 results, 2 per-post summaries, "posts OK" at the end
-    assert "scheduler finished: 2/2 posts OK" in res.output
+    assert "drafting 2030-01-02 07:00" in res.output
+    assert "drafting 2030-01-02 19:00" in res.output
+    assert "li pt" in res.output  # the saved drafts are shown
+    assert "subject of /common_topic: saved 2030-01-02 07:00, image no" in res.output
+    assert "subject of /arxiv: saved 2030-01-02 19:00, image no" in res.output
+    assert "OK" not in res.output  # nothing was published
+    assert "2 posts saved; start run_scheduler to publish them" in res.output
 
 
 def test_chat_scheduler_asks_for_confirmation_and_runs_when_agreed(fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["chat"], input="/scheduler 2\ny\n/quit\n")
     assert res.exit_code == 0, res.output
-    assert "Publish these 2 posts unattended" in res.output
+    assert "Draft and save these 2 posts for run_scheduler to publish?" in res.output
     assert len(fake_sched.runs) == 1
     assert "nothing scheduled" not in res.output
 
@@ -1556,17 +1708,19 @@ def test_chat_scheduler_asks_for_confirmation_and_runs_when_agreed(fake_sched: t
 def test_chat_scheduler_confirmation_can_be_declined(fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["chat"], input="/scheduler 2\nn\n/quit\n")
     assert res.exit_code == 0, res.output
-    assert "Publish these 2 posts unattended" in res.output
+    assert "Draft and save these 2 posts for run_scheduler to publish?" in res.output
     assert "nothing scheduled" in res.output
     assert "2 scheduled post(s)" in res.output  # the plan was shown
     assert fake_sched.runs == []
-    assert "OK" not in res.output
+    assert "posts saved" not in res.output
 
 
 def test_chat_scheduler_end_of_input_at_the_question_declines(fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["chat"], input="/scheduler 2\n")
     assert res.exit_code == 1, res.output  # nothing was confirmed: not a success for a script that wanted posts
     assert "nothing scheduled: no confirmation" in res.output
+    assert "use --yes to skip the question" in res.output
+    assert "unattended" not in res.output
     assert fake_sched.runs == []
 
 
@@ -1574,10 +1728,12 @@ def test_chat_scheduler_end_of_input_at_the_question_declines(fake_sched: type[F
 def test_chat_scheduler_dry_never_asks(line: str, fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["chat"], input=f"{line}\n/quit\n")
     assert res.exit_code == 0, res.output
-    assert "Publish these" not in res.output
+    assert "Draft and save these" not in res.output
     assert "validating 2030-01-02 07:00" in res.output
-    assert "waiting for" not in res.output
+    assert "drafting 2030" not in res.output
     assert "dry-run" in res.output
+    assert "scheduler finished: 2/2 posts OK (dry run, nothing saved)" in res.output
+    assert "posts saved" not in res.output
     assert fake_sched.runs == [{"days": 2, "dry_run": True, "thread": False}]
 
 
@@ -1600,17 +1756,16 @@ def test_chat_scheduler_empty_plan_says_so_and_runs_nothing(fake_sched: type[Fak
     assert res.exit_code == 0, res.output
     assert "nothing to schedule" in res.output
     assert "already passed today" in res.output
-    assert "Publish these" not in res.output
+    assert "Draft and save these" not in res.output
     assert fake_sched.runs == []
 
 
-def test_chat_scheduler_failed_posts_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
+def test_chat_scheduler_invalid_posts_on_a_dry_run_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
     fake_sched.outcome = "failed"
-    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler dry 2\n/quit\n")
     assert res.exit_code == 1
     assert "FAILED" in res.output
-    assert "boom" in res.output
-    assert "scheduler finished: 0/2 posts OK" in res.output
+    assert "scheduler finished: 0/2 posts OK (dry run, nothing saved)" in res.output
 
 
 def test_chat_scheduler_pipeline_error_is_one_red_line_per_post_and_exits_1(
@@ -1622,16 +1777,22 @@ def test_chat_scheduler_pipeline_error_is_one_red_line_per_post_and_exits_1(
     assert res.output.count("/arxiv failed: no new arXiv q-fin paper") == 1
     assert res.output.count("/common_topic failed: no new arXiv q-fin paper") == 1
     assert "FAILED" not in res.output
-    assert "scheduler finished: 0/2 posts OK" in res.output
+    assert "0 posts saved; start run_scheduler to publish them" in res.output
 
 
-def test_chat_scheduler_post_without_a_run_or_an_error_is_reported_as_failed(
-    fake_sched: type[FakeSchedulerPost],
-) -> None:
-    fake_sched.outcome = "no-run"
-    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/quit\n")
+@pytest.mark.parametrize("line", ["/scheduler 2", "/scheduler dry 2"])
+def test_chat_scheduler_a_warning_is_shown_and_exits_1(line: str, fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.outcome = "warning"
+    res = runner.invoke(cli.app, ["chat", "-y"], input=f"{line}\n/quit\n")
     assert res.exit_code == 1
-    assert "failed: no result" in res.output
+    assert res.output.count("warning: cannot write the arXiv blacklist") == 2
+
+
+def test_chat_scheduler_shows_when_an_image_was_saved(fake_sched: type[FakeSchedulerPost]) -> None:
+    fake_sched.image = True
+    res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 1\n/quit\n")
+    assert res.exit_code == 0, res.output
+    assert "saved 2030-01-02 07:00, image yes" in res.output
 
 
 def test_chat_scheduler_markup_in_an_error_is_not_interpreted(
@@ -1658,8 +1819,8 @@ def test_chat_scheduler_ctrl_c_stops_it_and_exits_1(fake_sched: type[FakeSchedul
     res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 2\n/help\n/quit\n")
     assert res.exit_code == 1
     assert "scheduler stopped" in res.output
-    assert "not yet due were cancelled" in res.output
-    assert "scheduler finished" not in res.output
+    assert "the posts already saved stay saved" in res.output
+    assert "posts saved;" not in res.output
     assert "/scheduler [dry] DAYS" in res.output  # the chat went on (/help)
 
 
@@ -1679,13 +1840,13 @@ def test_chat_scheduler_plan_error_is_one_red_line_and_the_chat_goes_on(
 
 
 def test_chat_scheduler_failure_is_remembered_after_later_commands(fake_sched: type[FakeSchedulerPost]) -> None:
-    fake_sched.outcome = "failed"
+    fake_sched.outcome = "error"
     res = runner.invoke(cli.app, ["chat", "-y"], input="/scheduler 1\n/help\n/nope\n/quit\n")
     assert res.exit_code == 1
 
 
 def test_chat_scheduler_declined_or_empty_does_not_mask_an_earlier_failure(fake_sched: type[FakeSchedulerPost]) -> None:
-    fake_sched.outcome = "failed"
+    fake_sched.outcome = "error"
     res = runner.invoke(cli.app, ["chat"], input="/scheduler 1\ny\n/scheduler 1\nn\n/quit\n")
     assert res.exit_code == 1
 
@@ -1723,14 +1884,15 @@ def test_scheduler_command_help_describes_it() -> None:
     assert "--yes" in res.output
     assert "--thread" in res.output
     assert "DAYS" in res.output
+    assert "run_scheduler" in res.output
 
 
 def test_scheduler_command_runs_after_confirmation(fake_sched: type[FakeSchedulerPost]) -> None:
     res = runner.invoke(cli.app, ["scheduler", "2"], input="y\n")
     assert res.exit_code == 0, res.output
     assert "2 scheduled post(s)" in res.output
-    assert "Publish these 2 posts unattended" in res.output
-    assert "scheduler finished: 2/2 posts OK" in res.output
+    assert "Draft and save these 2 posts for run_scheduler to publish?" in res.output
+    assert "2 posts saved; start run_scheduler to publish them" in res.output
     assert fake_sched.runs == [{"days": 2, "dry_run": False, "thread": False}]
 
 
@@ -1745,16 +1907,17 @@ def test_scheduler_command_declined_sends_nothing_and_exits_0(fake_sched: type[F
 def test_scheduler_command_yes_skips_the_question(flag: str, fake_sched: type[FakeSchedulerPost]) -> None:
     res = run("scheduler", "3", flag)
     assert res.exit_code == 0, res.output
-    assert "Publish these" not in res.output
+    assert "Draft and save these" not in res.output
     assert fake_sched.runs == [{"days": 3, "dry_run": False, "thread": False}]
 
 
-def test_scheduler_command_dry_run_never_asks_and_does_not_wait(fake_sched: type[FakeSchedulerPost]) -> None:
+def test_scheduler_command_dry_run_never_asks_and_saves_nothing(fake_sched: type[FakeSchedulerPost]) -> None:
     res = run("scheduler", "2", "--dry-run")
     assert res.exit_code == 0, res.output
-    assert "Publish these" not in res.output
+    assert "Draft and save these" not in res.output
     assert "validating" in res.output
-    assert "waiting for" not in res.output
+    assert "posts saved" not in res.output
+    assert "nothing saved" in res.output
     assert "dry-run" in res.output
     assert fake_sched.runs == [{"days": 2, "dry_run": True, "thread": False}]
 
@@ -1794,9 +1957,9 @@ def test_scheduler_command_needs_the_days_argument(fake_sched: type[FakeSchedule
     assert fake_sched.instances == []
 
 
-def test_scheduler_command_failed_posts_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
+def test_scheduler_command_invalid_posts_on_a_dry_run_exit_1(fake_sched: type[FakeSchedulerPost]) -> None:
     fake_sched.outcome = "failed"
-    res = run("scheduler", "2", "-y")
+    res = run("scheduler", "2", "--dry-run")
     assert res.exit_code == 1
     assert "FAILED" in res.output
     assert "scheduler finished: 0/2 posts OK" in res.output
@@ -1869,3 +2032,197 @@ def test_chat_free_text_never_drafts(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_chat_write_needs_a_subject() -> None:
     res = runner.invoke(cli.app, ["chat"], input="/write\n/quit\n")
     assert "usage: /write SUBJECT" in res.output
+
+
+# -- scheduled_list and run_scheduler (posts saved on disk) ---------------------------------------------------
+
+
+class FakeAsyncMG(FakeMG):
+    """``FakeMG`` that can also publish through ``apost`` (what the on-disk runner calls)."""
+
+    async def apost(self, text: str, media: Any = None, **kw: Any) -> Report:
+        FakeMG.calls.append(("apost", (text, media), kw))
+        return Report(tuple(self._result(p, dry_run=kw.get("dry_run", False)) for p in kw["to"]))
+
+
+def _store(tmp_path: Path) -> Any:
+    from mediaguru.scheduled_posts import ScheduledStore  # noqa: PLC0415
+
+    return ScheduledStore(tmp_path)
+
+
+def _saved(tmp_path: Path, when: datetime, subject: str, *, image: Path | None = None) -> None:
+    _store(tmp_path).add(when, subject, [Draft("x", "en", f"text {subject}", 10, 280, ())], image=image, alt="alt")
+
+
+def test_scheduled_list_chronological_with_image_column(tmp_path: Path) -> None:
+    pic = tmp_path / "pic.png"
+    pic.write_bytes(b"png")
+    _saved(tmp_path, datetime(2099, 1, 3, 9, 0), "third [bold]")  # noqa: DTZ001
+    _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "first", image=pic)  # noqa: DTZ001
+    _saved(tmp_path, datetime(2099, 1, 2, 9, 0), "second")  # noqa: DTZ001
+    res = run("scheduled_list")
+    assert res.exit_code == 0
+    lines = [ln for ln in res.output.splitlines() if "2099-" in ln]
+    assert len(lines) == 3
+    for line, (subject, image) in zip(lines, [("first", "yes"), ("second", "no"), ("third [bold]", "no")], strict=True):
+        cells = [c.strip() for c in line.strip("│ ").split("│")]
+        assert cells[1:] == [subject, image]
+    assert "2099-01-01 09:00" in lines[0]
+
+
+def test_scheduled_list_empty() -> None:
+    res = run("scheduled_list")
+    assert res.exit_code == 0
+    assert "no scheduled posts" in res.output
+
+
+def test_scheduled_list_json(tmp_path: Path) -> None:
+    pic = tmp_path / "pic.png"
+    pic.write_bytes(b"png")
+    _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "first", image=pic)  # noqa: DTZ001
+    [row] = json.loads(run("--json", "scheduled_list").output)
+    assert set(row) == {"id", "when", "subject", "image"}
+    assert row["subject"] == "first"
+    assert row["image"] is True
+    assert row["when"].startswith("2099-01-01T09:00")
+
+
+def test_run_scheduler_once_publishes_due_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
+    _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "past one")  # noqa: DTZ001
+    _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "future one")  # noqa: DTZ001
+    res = run("run_scheduler", "--once")
+    assert res.exit_code == 0
+    assert "OK" in res.output
+    assert "past one" in res.output
+    assert [c[1][0] for c in FakeMG.calls if c[0] == "apost" and not c[2]["dry_run"]] == ["text past one"]
+    listing = run("scheduled_list").output
+    assert "future one" in listing
+    assert "past one" not in listing
+
+
+def test_run_scheduler_once_failure_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
+    FakeMG.fail = {"x"}
+    _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "doomed")  # noqa: DTZ001
+    res = run("run_scheduler", "--once")
+    assert res.exit_code == 1
+    assert "FAILED" in res.output
+
+
+def _orphan(tmp_path: Path, subject: str) -> Path:
+    """A post claimed two hours ago by a runner that died before finishing it."""
+    _saved(tmp_path, datetime(2000, 1, 1, 9, 0), subject)  # noqa: DTZ001
+    store = _store(tmp_path)
+    [post] = [p for p in store.pending() if p.subject == subject]
+    assert store.claim(post)
+    running = tmp_path / "scheduled" / f"{post.id}.running"
+    ago = time.time() - 2 * 3600
+    os.utime(running, (ago, ago))
+    return running
+
+
+def test_scheduled_list_warns_about_a_stale_running_file(tmp_path: Path) -> None:
+    running = _orphan(tmp_path, "orphan")
+    _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "waiting")  # noqa: DTZ001
+    res = run("scheduled_list")
+    assert res.exit_code == 0
+    assert "waiting" in res.stdout
+    warning = " ".join(res.stderr.split())
+    assert running.name in warning
+    assert "check the account" in warning
+    assert f"rename it back to {running.stem}.json" in warning
+    assert "orphan" not in res.stdout  # not listed as waiting
+
+
+def test_scheduled_list_json_stays_parseable_with_a_stale_running_file(tmp_path: Path) -> None:
+    running = _orphan(tmp_path, "orphan")
+    res = run("--json", "scheduled_list")
+    assert json.loads(res.stdout) == []
+    assert running.name in " ".join(res.stderr.split())
+
+
+def test_run_scheduler_once_warns_about_a_stale_running_file_and_does_not_publish_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
+    running = _orphan(tmp_path, "orphan")
+    res = run("run_scheduler", "--once")
+    assert res.exit_code == 0
+    assert running.name in " ".join(res.stderr.split())
+    assert [c for c in FakeMG.calls if c[0] == "apost"] == []
+    assert running.exists()
+
+
+def test_run_scheduler_loop_warns_about_stale_running_files_every_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    running = _orphan(tmp_path, "orphan")
+
+    async def fake_forever(_mg: object, _store: object, *, on_round: Any = None, **_kw: Any) -> None:  # ruff: ignore[unused-async]
+        on_round([])
+        on_round([])
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.run_forever", fake_forever)
+    res = run("run_scheduler")
+    assert " ".join(res.stderr.split()).count(running.name) == 2
+
+
+def test_run_scheduler_once_shows_each_failed_platform_with_its_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
+    FakeMG.fail = {"x"}
+    _store(tmp_path).add(
+        datetime(2000, 1, 1, 9, 0),  # noqa: DTZ001
+        "half",
+        [Draft("x", "en", "x text", 6, 280, ()), Draft("linkedin", "en", "li text", 7, 3000, ())],
+    )
+    res = run("run_scheduler", "--once")
+    assert res.exit_code == 1
+    out_ = " ".join(res.output.split())
+    assert "FAILED half (x, linkedin)" in out_
+    assert "x: boom" in out_
+    assert "linkedin: boom" not in out_
+
+
+def test_show_due_prints_the_error_and_the_warning_of_the_post(tmp_path: Path) -> None:
+    from mediaguru.pipelines.scheduled_runner import DueResult  # noqa: PLC0415
+
+    _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "s")  # noqa: DTZ001
+    [post] = _store(tmp_path).pending()
+    with cli.out.capture() as cap:
+        cli._show_due([DueResult(post, [], "no token", "image gone")])
+    text = cap.get()
+    assert "FAILED" in text
+    assert "no token" in text
+    assert "image gone" in text
+
+
+def test_root_and_schedule_help_point_to_the_saved_posts() -> None:
+    root = " ".join(run("--help").output.split())
+    assert "queue.json" in root
+    assert "scheduled_list" in root
+    assert "run_scheduler" in root
+    group = " ".join(run("schedule", "--help").output.split())
+    assert "queue.json" in group
+    assert "scheduled_list" in group
+    assert "run_scheduler" in group
+
+
+def test_run_scheduler_loop_uses_ten_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_forever(_mg: object, _store: object, *, interval: float, on_round: Any = None, **_kw: Any) -> None:  # ruff: ignore[unused-async]
+        seen["interval"] = interval
+        seen["on_round"] = on_round
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.run_forever", fake_forever)
+    res = run("run_scheduler")
+    assert res.exit_code == 0
+    assert seen["interval"] == pytest.approx(600.0)
+    assert "checking every 10 minutes" in res.output
+    assert "stopped" in res.output

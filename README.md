@@ -455,7 +455,9 @@ $ mediaguru run_scheduler     # publish the saved posts when due; leave it runni
 Four ways to save a post, all into `<data_dir>/scheduled/`:
 
 - `/scheduler [dry] DAYS` and `mediaguru scheduler DAYS`: every entry of the `scheduler` setting for each of the next DAYS days,
-  **today included** (`1` = today only); entries of today whose hour has passed are skipped. Times are the machine's local time.
+  **today included** (`1` = today only); entries of today whose hour has passed are skipped. New posts are **appended**: nothing is planned at or before the time of the
+  last post already waiting on disk (see `scheduled_list`), so running it again continues after that post (the days are counted from its
+  day, or from the next one when none of its entries is left) and never doubles a slot. Times are the machine's local time.
   All the LLM and image calls happen now, not spread over the days.
 - `/schedule [x|linkedin] [lang ...] HH:MM` in the chat: the drafts of the last `/write` (or those matching the filters) for the next
   HH:MM (today if still ahead, otherwise tomorrow). Not a publish: nothing is sent. It prints

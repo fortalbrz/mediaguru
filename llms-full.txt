@@ -109,7 +109,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
         /thread [on|off]                   draft the X post as a thread (x_thread_prompt) instead of one post (x_prompt)
         /image PATH | gen [prompt] | off   attach a file or a generated image   /help   /quit (or /exit)
         a leading backslash works too (\arxiv = /arxiv); invalid arguments print "usage: ..." and run nothing; an unknown command prints a hint
-  scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]   the same as /scheduler in chat (DAYS 1..31, today included; drafts and SAVES what the
+  scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]   the same as /scheduler in chat (DAYS 1..31, today included; appended after the last post already waiting on disk, never before or at its time; drafts and SAVES what the
                                            `scheduler` setting lists, nothing waits and nothing is published; --input FILE = a JSON file in the same format, used INSTEAD of the setting; unreadable file,
                                            invalid JSON/entry or an empty list = one error line, exit 2; /scheduler in chat has no file option): see <scheduler_pipeline>. NOT `schedule`, the queue below
   status                                   authorization + account per platform, mediaguru/pyllmrouter versions,

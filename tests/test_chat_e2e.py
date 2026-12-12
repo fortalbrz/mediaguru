@@ -35,7 +35,10 @@ from mediaguru.config import Settings
 from mediaguru.drafting import Draft
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.models import PostResult, Report
-from mediaguru.pipelines import scheduler as scheduler_module
+from mediaguru.pipelines import (
+    github as _github,  # noqa: F401  (bound before any test patches link_resume)
+    scheduler as scheduler_module,
+)
 from mediaguru.pipelines.arxiv import ArxivResumePost, Blacklist
 from mediaguru.pipelines.common_topic import CommonTopicPost
 from mediaguru.pipelines.link_resume import LinkResumePost

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import time
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 from mediaguru import cli
@@ -39,6 +41,12 @@ class CtrlC(FakeChat):
 
 def one_line(text: str) -> str:
     return " ".join(text.split())
+
+
+def table_row(stdout: str, subject: str) -> str:
+    """The one table line (stdout only) that shows ``subject``, cells joined by single spaces."""
+    [line] = [ln for ln in stdout.splitlines() if subject in ln]
+    return one_line(line.replace("│", " "))
 
 
 @pytest.fixture(autouse=True)
@@ -79,11 +87,11 @@ def test_review_fixes_and_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     chats(monkeypatch, FakeChat(LI_X))
     res = runner.invoke(cli.app, ["review"])
     assert res.exit_code == 0, res.output
-    assert "Reviewed posts" in res.output
-    assert "the subject" in res.output
-    assert "fixed" in res.output
-    assert "1 reviewed" in res.output
-    assert "1 fixed" in res.output
+    assert "Reviewed posts" in res.stdout
+    row = table_row(res.stdout, "the subject")
+    assert row.endswith("fixed linkedin")
+    assert "1 reviewed" in res.stdout
+    assert "1 fixed" in res.stdout
     assert "fixed li" in saved_file(tmp_path, post).read_text(encoding="utf-8")
 
 
@@ -93,8 +101,8 @@ def test_review_dry_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     chats(monkeypatch, FakeChat(LI_X))
     res = runner.invoke(cli.app, ["review", "--dry"])
     assert res.exit_code == 0, res.output
-    assert "would fix" in res.output
-    assert "1 reviewed · 1 would fix · 0 unchanged · 0 errors" in one_line(res.output)
+    assert table_row(res.stdout, "the subject").endswith("would fix linkedin")
+    assert "1 reviewed · 1 would fix · 0 unchanged · 0 errors" in one_line(res.stdout)
     assert saved_file(tmp_path, post).read_bytes() == before
     assert not list((tmp_path / "scheduled").glob(f"{post.id}.bak*"))
 
@@ -105,10 +113,9 @@ def test_review_caption_counts_ok_and_unchanged_posts(tmp_path: Path, monkeypatc
     chats(monkeypatch, FakeChat("NO ISSUES"), FakeChat("NO ISSUES"))
     res = runner.invoke(cli.app, ["review"])
     assert res.exit_code == 0, res.output
-    text = one_line(res.output)
-    assert "2 reviewed · 0 fixed · 1 unchanged · 0 errors" in text
-    assert " ok " in text
-    assert "unchanged" in text.replace("1 unchanged", "")
+    assert "2 reviewed · 0 fixed · 1 unchanged · 0 errors" in one_line(res.stdout)
+    assert " ok " in f"{table_row(res.stdout, 'the subject')} "
+    assert " unchanged " in f"{table_row(res.stdout, 'too long')} "
 
 
 def test_review_json_dry_shows_the_proposed_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -148,7 +155,7 @@ def test_review_table_shows_changes_and_the_due_now_detail(tmp_path: Path, monke
     chats(monkeypatch, FakeChat(LI_X))
     res = runner.invoke(cli.app, ["review"])
     assert res.exit_code == 0, res.output
-    text = one_line(res.output.replace("│", " "))
+    text = one_line(res.stdout.replace("│", " "))
     assert "linkedin" in text
     assert one_line(DUE_NOW) in text
 
@@ -187,9 +194,9 @@ def test_review_error_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     chats(monkeypatch, DownChat())
     res = runner.invoke(cli.app, ["review"])
     assert res.exit_code == 1
-    assert "error" in res.output
-    assert "down" in res.output.replace("\n", " ")
-    assert "1 errors" in res.output
+    assert " error " in f"{table_row(res.stdout, 'the subject')} "
+    assert "down" in one_line(res.stdout.replace("│", " "))
+    assert "1 errors" in res.stdout
 
 
 def test_review_selected_ids_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -321,3 +328,56 @@ def test_review_ctrl_c_stops_the_progress_and_keeps_the_lines_so_far(
     [first] = progress(res.stderr)
     assert first.startswith("[1/2]")
     assert "stopped: 1 reviewed, 1 fixed" in res.stdout
+
+
+ERASE_LINE = "\x1b[2K"
+
+
+def terminal_stderr(monkeypatch: pytest.MonkeyPatch) -> tuple[Console, io.StringIO]:
+    """Replace the CLI's stderr console by one that believes it is a terminal (so the spinner really runs)."""
+    buffer = io.StringIO()
+    console = Console(file=buffer, force_terminal=True, width=100, color_system=None)
+    monkeypatch.setattr(cli, "err", console)
+    return console, buffer
+
+
+def test_review_shows_a_spinner_on_a_terminal_and_replaces_it_by_the_result_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add(tmp_path)
+    add(tmp_path)
+    chats(monkeypatch, FakeChat(LI_X), FakeChat("NO ISSUES"))
+    console, buffer = terminal_stderr(monkeypatch)
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    shown = buffer.getvalue()
+    spinner = shown.index("[1/2] reviewing the subject")
+    erased = shown.index(ERASE_LINE, spinner)
+    assert shown.index("[1/2] \u2714 fixed", erased) > erased
+    assert "[2/2] reviewing the subject" in shown
+    assert "[2/2] \u2714 ok" in shown
+    assert not console._live_stack  # noqa: SLF001 - the spinner is gone
+    assert "reviewing" not in res.stdout
+
+
+def test_review_json_with_a_terminal_stderr_keeps_stdout_pure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    add(tmp_path)
+    add(tmp_path)
+    chats(monkeypatch, FakeChat(LI_X), FakeChat("NO ISSUES"))
+    _console, buffer = terminal_stderr(monkeypatch)
+    res = runner.invoke(cli.app, ["--json", "review"])
+    assert res.exit_code == 0, res.output
+    assert len(json.loads(res.stdout)) == 2
+    assert "[1/2] reviewing" in buffer.getvalue()
+
+
+def test_review_ctrl_c_removes_the_spinner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    add(tmp_path)
+    add(tmp_path)
+    chats(monkeypatch, FakeChat(LI_X), CtrlC())
+    console, buffer = terminal_stderr(monkeypatch)
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 130
+    assert "[2/2] reviewing" in buffer.getvalue()
+    assert not console._live_stack  # noqa: SLF001 - the spinner is gone
+    assert res.stdout.strip() == "stopped: 1 reviewed, 1 fixed"

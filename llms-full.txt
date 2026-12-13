@@ -126,13 +126,16 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
                                            (0 when every post went out or nothing was due, 1 when one failed or only partly went out). One "OK|FAILED  SUBJECT  (platforms)  [error]  [warning]" line per post,
                                            then "    platform: error" per failed platform; every round (and --once) also warns about stale <id>.running files. Needs
                                            the platforms authorized, not the LLM. Commands are registered with underscores: `scheduled_list`, `run_scheduler`
+  review [ID ...] [--dry]                  re-check the saved posts (ScheduledStore.pending, or just the given ids; an unknown id is exit 2) against the current prompts and limits with
+                                           pipelines.review.review_all and fix them in place (original kept as scheduled/<id>.bak). Table "Reviewed posts": When, Subject, Result
+                                           (ok|fixed|would fix [--dry]|unchanged|error), Changes; --json: [{id, when, subject, status, applied, changes, detail}]; exit 1 when a post errors; needs the LLM
   serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
   config show (also: mediaguru/pyllmrouter versions, LLM and image provider/model) | config init [--path config.toml]         (init never overwrites)
   init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the
                                            review), [llm] options; backups *.bak-<timestamp>; asks before saving
   doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
                                            server host/API key, .env git-ignore, pyllmrouter providers; exit 1 on errors
-`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
+`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
 </cli>
 
 <rest_api>

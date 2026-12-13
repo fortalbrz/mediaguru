@@ -60,7 +60,7 @@ Images: a post carries either a file or a pyllmrouter-generated image (`post --g
 - [src/mediaguru/diagnose.py](src/mediaguru/diagnose.py): checks behind `mediaguru doctor`, `llm_info()`
 - [src/mediaguru/wizard.py](src/mediaguru/wizard.py): pure helpers behind `mediaguru init`
 - [src/mediaguru/files.py](src/mediaguru/files.py): `.env` merge, TOML dump, backups, masking, git-ignore check
-- [src/mediaguru/cli.py](src/mediaguru/cli.py): Typer CLI: `auth|post|thread|preview|chat|scheduler|scheduled_list|run_scheduler|status|delete|history|schedule|serve|config|doctor|init`
+- [src/mediaguru/cli.py](src/mediaguru/cli.py): Typer CLI: `auth|post|thread|preview|chat|scheduler|scheduled_list|run_scheduler|review|status|delete|history|schedule|serve|config|doctor|init`
 - [src/mediaguru/server/routes.py](src/mediaguru/server/routes.py): framework-neutral handlers, API-key and Host/Origin guards
 - [src/mediaguru/server/api.py](src/mediaguru/server/api.py): FastAPI app
 - [src/mediaguru/server/mcp.py](src/mediaguru/server/mcp.py): FastMCP server and tools

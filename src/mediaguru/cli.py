@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -75,15 +76,15 @@ app = typer.Typer(
     add_completion=False,
     help=(
         "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts"
-        " and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved by /schedule"
-        " or scheduler."
+        " and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts"
+        " saved by /schedule or scheduler."
     ),
 )
 schedule_app = typer.Typer(
     no_args_is_help=True,
     help=(
         "Queue typed posts for later (the separate queue.json). Posts saved by /schedule, the HH:MM answer or"
-        " scheduler are listed by scheduled_list and published by run_scheduler."
+        " scheduler are listed by scheduled_list, checked by review and published by run_scheduler."
     ),
 )
 config_app = typer.Typer(no_args_is_help=True, help="Inspect or create the configuration.")
@@ -1899,6 +1900,76 @@ def run_scheduler(
         asyncio.run(run_forever(mg, store, interval=CHECK_SECONDS, on_round=show))
     except KeyboardInterrupt:
         out.print("stopped")
+
+
+REVIEW_STYLES = {"ok": "green", "fixed": "cyan", "would fix": "cyan", "unchanged": "yellow", "error": "red"}
+
+
+@app.command("review")
+@_guard
+def review(
+    ctx: typer.Context,
+    ids: Annotated[list[str] | None, typer.Argument(help="Post ids (see scheduled_list); default: all.")] = None,
+    *,
+    dry: Annotated[bool, typer.Option("--dry", help="Report only: write nothing.")] = False,
+) -> None:
+    """Check the saved posts against the current prompts and limits and fix them in place (the original is kept)."""
+    from mediaguru.pipelines.review import review_all  # noqa: PLC0415
+
+    settings = _settings(ctx)
+    store = _scheduled_store(settings)
+    results = asyncio.run(review_all(settings, store, tuple(ids or ()), dry=dry))
+    if _json(ctx):
+        _emit(
+            [
+                {
+                    "id": r.post.id,
+                    "when": r.post.when.isoformat(),
+                    "subject": r.post.subject,
+                    "status": r.status,
+                    "applied": r.applied,
+                    "changes": list(r.changes),
+                    "detail": r.detail,
+                }
+                for r in results
+            ]
+        )
+    elif not results:
+        out.print("no scheduled posts")
+    else:
+        out.print(_review_table(results, dry=dry))
+    _exit_for(all(r.status != "error" for r in results))
+
+
+def _review_table(results: list[Any], *, dry: bool) -> Table:
+    """A rounded, coloured table of review results; with ``dry`` a ``fixed`` result reads ``would fix``."""
+    count = Counter(r.status for r in results)
+    table = Table(
+        title="Reviewed posts",
+        title_style="bold magenta",
+        caption=(
+            f"{len(results)} reviewed \u00b7 {count['fixed']} fixed \u00b7 {count['unchanged']} unchanged"
+            f" \u00b7 {count['error']} errors"
+        ),
+        caption_style="dim",
+        box=box.ROUNDED,
+        border_style="bright_black",
+        header_style="bold cyan",
+        row_styles=["", "on grey11"],
+    )
+    table.add_column("When", no_wrap=True)
+    table.add_column("Subject", style="bold white", overflow="fold", ratio=1)
+    table.add_column("Result", no_wrap=True)
+    table.add_column("Changes", overflow="fold", ratio=1)
+    for r in results:
+        label = "would fix" if dry and r.status == "fixed" else r.status
+        table.add_row(
+            Text(f"{r.post.when:%Y-%m-%d %H:%M}"),
+            Text(r.post.subject),
+            Text(label, style=REVIEW_STYLES[label]),
+            Text(", ".join(r.changes) or r.detail or ""),
+        )
+    return table
 
 
 # ---------------------------------------------------------------------- serve

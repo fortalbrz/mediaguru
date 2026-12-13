@@ -12,13 +12,24 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from mediaguru import drafting
 from mediaguru.config import LINKEDIN_LIMIT, Settings
-from mediaguru.drafting import _SEPARATOR, THREAD_SEPARATOR, ChatLike, Draft, DraftSession, _links, _say, place_links
+from mediaguru.drafting import (
+    _SEPARATOR,
+    THREAD_SEPARATOR,
+    ChatLike,
+    Draft,
+    DraftSession,
+    _links,
+    _say,
+    place_links,
+    trim_url,
+)
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.models import Post
 from mediaguru.platforms.x import x_links
@@ -101,7 +112,29 @@ def _first_prompt(settings: Settings, platform: str, text: str) -> str:
 
 _QUOTES = ('"', "'", "`", "**", "\u201c", "\u201d", "\u2018", "\u2019", "\u00ab", "\u00bb")
 _LABEL = re.compile(r"(here is|here's|here are|sure|shortened)\b", re.IGNORECASE)
-_MENTION = re.compile(r"(?<![\w@])@\w+")
+_AT_SIGN = "[@\uff20]"  # full-width ``\uff20`` is a mention for X too (NFKC turns it into ``@``)
+_MENTION = re.compile(rf"(?<![\w@\uff20]){_AT_SIGN}\w+")
+_AT_SIGNS = re.compile(_AT_SIGN)
+
+
+def _x_links(text: str) -> set[str]:
+    """The links of ``text`` as X sees them, trimmed like ``trim_url`` so a glued ``\u201d`` or ``*`` never differs."""
+    return {trim_url(u) for u in x_links(text)}
+
+
+def _added_at(original: str, reply: str) -> str | None:
+    """Why ``reply`` adds a mention (or any ``@``/``\uff20``, e-mail addresses included) to ``original``, or None.
+
+    Both texts are NFKC-normalised first, so the full-width ``\uff20`` and other look-alikes count like ``@``.
+    Dropping mentions is fine.
+    """
+    reply, original = unicodedata.normalize("NFKC", reply), unicodedata.normalize("NFKC", original)
+    added = {m.lower() for m in _MENTION.findall(reply)} - {m.lower() for m in _MENTION.findall(original)}
+    if added:
+        return f"the reply mentions {', '.join(sorted(added))}: it must not add a mention the post does not have"
+    if len(_AT_SIGNS.findall(reply)) > len(_AT_SIGNS.findall(original)):
+        return "the reply has more '@' characters than the post: it must not add a mention or an e-mail address"
+    return None
 
 
 def _wrapped(original: str, reply: str) -> str | None:
@@ -126,11 +159,10 @@ def _rejection(settings: Settings, platform: str, original: str, reply: str) -> 
         return "the reply was empty"
     if _SEPARATOR.search(reply) and not _SEPARATOR.search(original):
         return f"the reply contains a line with only {THREAD_SEPARATOR}: it must be a single text"
-    if _links(reply) != _links(original) or x_links(reply) != x_links(original):
+    if _links(reply) != _links(original) or _x_links(reply) != _x_links(original):
         return "the links changed: every link must stay exactly as it was"
-    added = {m.lower() for m in _MENTION.findall(reply)} - {m.lower() for m in _MENTION.findall(original)}
-    if added:
-        return f"the reply mentions {', '.join(sorted(added))}: it must not add a mention the post does not have"
+    if added := _added_at(original, reply):
+        return added
     if is_over(settings, platform, reply):
         return f"it is {_length(platform, reply)} characters, the limit is {_limit(settings, platform)}"
     from mediaguru.platforms import build  # noqa: PLC0415

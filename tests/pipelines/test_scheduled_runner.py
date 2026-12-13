@@ -306,6 +306,29 @@ async def test_an_interrupted_publish_is_finished_as_failed_and_never_republishe
     assert publisher.calls == []
 
 
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, asyncio.CancelledError])
+async def test_an_interrupted_fit_leaves_the_post_pending_with_its_original_drafts(
+    tmp_path: Path, publisher: Publisher, monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException]
+) -> None:
+    store = ScheduledStore(tmp_path)
+    over = Draft("x", "en", "a" * 400, 400, 280, ())
+    post = store.add(NOW, "s", [over])
+
+    def stop(_settings: object) -> None:
+        raise interrupt
+
+    monkeypatch.setattr("mediaguru.drafting.default_chat", stop)
+    with pytest.raises(interrupt):
+        await run_due(MG, store, now=clock)  # type: ignore[arg-type]
+    folder = tmp_path / "scheduled"
+    assert not (folder / f"{post.id}.running").exists()
+    assert not (folder / "done" / f"{post.id}.json").exists()
+    assert publisher.calls == []
+    [pending] = store.due(NOW)
+    assert pending.id == post.id
+    assert pending.drafts == (over,)
+
+
 async def test_an_interrupt_whose_finish_fails_still_propagates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

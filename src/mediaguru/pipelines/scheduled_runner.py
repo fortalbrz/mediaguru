@@ -4,7 +4,8 @@
 is published, so two runners never publish the same post. Only a draft whose publication was confirmed is removed: a
 post that reached one platform and failed on the other goes back to the pending posts with just the failed drafts, and
 is retried every round until it is confirmed everywhere. A post whose outcome is unknown (a crash mid-send, Ctrl+C or a
-cancellation) is recorded in ``done/`` as failed and not retried, because it may already be public.
+cancellation) while publishing is recorded in ``done/`` as failed and not retried, because it may already be public;
+one while over-limit drafts are being shortened (nothing sent yet) puts the post back to pending untouched.
 """
 
 from __future__ import annotations
@@ -58,18 +59,18 @@ class DueResult:
 
 
 async def _publish(
-    mg: MediaGuru, post: SavedPost
+    mg: MediaGuru, post: SavedPost, fitted: tuple[Draft, ...]
 ) -> tuple[list[PostResult], tuple[Draft, ...], str | None, str | None]:
-    """Publish one claimed post; never raises. Returns ``(results, remaining, error, warning)``.
+    """Publish the ``fitted`` drafts of a claimed post; never raises. Returns ``(results, remaining, error, warning)``.
 
     ``remaining`` are the drafts to retry: those with no confirmed publication. A draft with any ok result counts as
     published (a thread that stopped half way is not sent again: that would repeat its first tweets). When the
     pre-flight validation fails nothing was sent, so every draft remains. After a crash the outcome is unknown: nothing
     remains, because a retry could post twice.
 
-    Over-limit drafts are shortened first (``fit_drafts``, which never raises), and the shortened drafts are what is
-    published and, when they remain, what is saved again: a failed pre-flight or send does not throw the fitted text
-    away, so the next round does not ask the LLM again.
+    ``fitted`` are the drafts of the post with the over-limit ones already shortened (``_fit``, run by ``run_due``
+    before this, while nothing is sent): they are what is published and, when they remain, what is saved again, so a
+    failed pre-flight or send does not throw the fitted text away and the next round does not ask the LLM again.
     """
     image: PostImage | None = None
     warning: str | None = None
@@ -79,7 +80,6 @@ async def _publish(
         else:
             warning = f"image {post.image.name} is missing; posted without it"
             logger.warning("scheduled post %s: %s", post.id, warning)
-    fitted = (await fit_drafts(mg.settings, post.drafts)).drafts
     try:
         sent = await publish_drafts(mg, fitted, image=image)
     except MediaGuruError as exc:
@@ -89,6 +89,22 @@ async def _publish(
         return [], (), f"{type(exc).__name__}: {exc} ({MAYBE_POSTED})", warning
     remaining = tuple(d for d, results in sent if not any(r.ok for r in results))
     return [r for _, results in sent for r in results], remaining, None, warning
+
+
+async def _fit(mg: MediaGuru, store: ScheduledStore, post: SavedPost) -> tuple[Draft, ...]:
+    """Shorten the over-limit drafts of a claimed post (``fit_drafts``, which never raises but for an interruption).
+
+    Nothing has been sent yet, so an interruption (``KeyboardInterrupt``, ``asyncio.CancelledError``) puts the post
+    back to pending with its original drafts, as if it had never been claimed, and propagates.
+    """
+    try:
+        return (await fit_drafts(mg.settings, post.drafts)).drafts
+    except BaseException:  # Ctrl+C, cancellation: nothing was sent, so the post goes back untouched
+        try:
+            store.release(post, post.drafts, [])
+        except (OSError, MediaGuruError):
+            logger.exception("cannot put scheduled post %s back after an interrupted fit", post.id)
+        raise
 
 
 def _first_error(results: list[PostResult]) -> str | None:
@@ -103,7 +119,9 @@ async def run_due(
 
     The outcome, with its error and warning, is recorded in ``done/`` once every draft is published; a post with
     unconfirmed drafts stays pending with only those (see the module docstring). An interruption (``KeyboardInterrupt``,
-    ``asyncio.CancelledError``) during a publish records that post as failed with ``INTERRUPTED`` and propagates.
+    ``asyncio.CancelledError``) during a publish records that post as failed with ``INTERRUPTED`` and propagates; one
+    while the over-limit drafts are being shortened (nothing sent) puts the post back to pending as it was and
+    propagates.
 
     Args:
         mg: The client.
@@ -121,8 +139,9 @@ async def run_due(
         except (OSError, MediaGuruError):
             logger.exception("cannot claim scheduled post %s; skipping it", post.id)
             continue
+        fitted = await _fit(mg, store, post)
         try:
-            results, remaining, error, warning = await _publish(mg, post)
+            results, remaining, error, warning = await _publish(mg, post, fitted)
         except BaseException:  # Ctrl+C, cancellation: record it (never re-published), then let it stop us
             try:
                 store.finish(post, ok=False, results=[], error=INTERRUPTED)

@@ -301,6 +301,42 @@ async def test_fit_text_does_not_take_an_email_for_a_mention(tmp_path: Path) -> 
     assert await fit_text(settings(tmp_path), original, "x", chat_factory=Router(FakeChat(reply))) == reply
 
 
+@pytest.mark.parametrize("added", ["\uff20bob", "\ufe6bbob", "@bob", "\uff20\uff22ob", "me@example.org"])
+async def test_fit_text_rejects_an_added_at_sign_even_full_width_or_an_email(tmp_path: Path, added: str) -> None:
+    reply = f"hey {added} {URL} " + "a" * 200
+    chat = FakeChat(reply, reply, reply)
+    with pytest.raises(ValidationError, match=r"mention|'@'"):
+        await fit_text(settings(tmp_path), x_text(300), "x", chat_factory=Router(chat))
+    assert len(chat.prompts) == 3
+
+
+async def test_fit_text_allows_dropping_a_mention_and_keeping_the_others(tmp_path: Path) -> None:
+    original = "@alice @bob " + x_text(300)
+    reply = "@alice " + x_text(200)
+    assert await fit_text(settings(tmp_path), original, "x", chat_factory=Router(FakeChat(reply))) == reply
+
+
+async def test_fit_text_allows_the_same_at_signs_when_the_count_does_not_grow(tmp_path: Path) -> None:
+    original = "mail me@example.org or @alice " + x_text(300)
+    reply = "mail me@example.org or @alice " + x_text(200)
+    assert await fit_text(settings(tmp_path), original, "x", chat_factory=Router(FakeChat(reply))) == reply
+
+
+async def test_fit_text_fits_a_saved_text_with_a_closing_quote_glued_to_the_link(tmp_path: Path) -> None:
+    original = "a" * 300 + " " + URL + "”"
+    reply = "a" * 200 + " " + URL + "”"
+    out = await fit_text(settings(tmp_path), original, "x", chat_factory=Router(FakeChat(reply)), finish=place_links)
+    assert out == place_links(reply)
+
+
+async def test_fit_text_still_rejects_a_case_change_in_a_bare_domain(tmp_path: Path) -> None:
+    original = "a" * 300 + " example.org/p"
+    reply = "a" * 200 + " Example.org/p"
+    chat = FakeChat(reply, reply, reply)
+    with pytest.raises(ValidationError, match="links"):
+        await fit_text(settings(tmp_path), original, "x", chat_factory=Router(chat))
+
+
 async def test_fit_text_marks_the_post_as_data(tmp_path: Path) -> None:
     chat = FakeChat(x_text(250))
     await fit_text(settings(tmp_path), x_text(300), "x", chat_factory=Router(chat))

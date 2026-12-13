@@ -145,6 +145,28 @@ def _render(draft: Draft) -> str:
     return draft.text
 
 
+def _links(text: str) -> set[str]:
+    """The links of a post, without the punctuation glued to them."""
+    return {trim_url(m.group()) for m in _URL.finditer(text)}
+
+
+def _unsafe_fix(saved: Sequence[Draft], fixed: Sequence[Draft]) -> str | None:
+    """Why a review fix must not replace ``saved`` (it is published unattended), or None when it may.
+
+    A fix is refused when any draft has problems, gains, drops or alters a link, or when a single X post gains a
+    thread separator line (it would be published with a literal ``---``).
+    """
+    for old, new in zip(saved, fixed, strict=True):
+        label = f"{new.platform}{f'/{new.language}' if new.language else ''}"
+        if new.problems:
+            return f"{label}: {'; '.join(new.problems)}"
+        if _links(old.text) != _links(new.text):
+            return f"{label}: the links changed"
+        if new.platform == "x" and not old.thread and _SEPARATOR.search(new.text):
+            return f"{label}: a single post became a thread"
+    return None
+
+
 class ChatLike(Protocol):
     """The part of a ``pyllmrouter`` chat that drafting uses."""
 
@@ -207,8 +229,9 @@ class ReviewOutcome:
     Attributes:
         drafts: The posts after the review (see ``verdict``).
         verdict: ``no_issues`` (the model found nothing; ``drafts`` are the remeasured originals), ``fixed`` (the
-            model's corrections, every one publishable) or ``discarded`` (the model's corrections have problems;
-            ``drafts`` are the remeasured originals).
+            model's corrections, every one publishable with exactly its original links) or ``discarded`` (the
+            corrections have problems, changed a link or turned a single X post into a thread; ``drafts`` are the
+            remeasured originals).
     """
 
     drafts: list[Draft]
@@ -559,19 +582,20 @@ class DraftSession:
         """Check saved drafts against the current system prompt with one chat turn, and fix them if they do not comply.
 
         The model is asked for exactly the posts given (their own platform and language slots), so a post that holds
-        only some of the platform/language combinations is reviewed as it is. An over-limit fix is not shortened:
-        it is discarded.
+        only some of the platform/language combinations is reviewed as it is. The fix is published unattended later,
+        so it is discarded unless every draft is publishable (an over-limit fix is not shortened), keeps exactly its
+        own links and, for a single X post, stays a single post.
 
         Args:
             drafts: Drafts as they were saved.
 
         Returns:
-            The verdict and the drafts: ``no_issues`` (the model found nothing) and ``discarded`` (the fix has
-            problems) carry the remeasured ``drafts``; ``fixed`` carries the corrected drafts, all publishable.
+            The verdict and the drafts: ``no_issues`` (the model found nothing) and ``discarded`` (the fix was
+            refused) carry the remeasured ``drafts``; ``fixed`` carries the corrected drafts, all publishable.
             ``image_prompt`` is left as it was.
 
         Raises:
-            ValidationError: The model reply does not follow the format.
+            ValidationError: The model reply is empty or does not follow the format.
             ConfigError: The LLM could not be set up or the request failed.
         """  # noqa: DOC502, E501
         measured = self.remeasure(drafts)
@@ -584,8 +608,11 @@ class DraftSession:
             prompt += f"Known problems: {known}\n\n"
         wanted = ", ".join(_marker(d.platform, d.language) for d in measured)
         x_mode = thread_rules(self.settings) if self._thread else "Every X block is a single post, not a thread."  # noqa: E501
-        reply = (await _say(self._ask(), f"{prompt}Reply with exactly these blocks: {wanted}. {x_mode}")).strip()
-        if not reply or reply.upper().rstrip(".! ") == NO_ISSUES:
+        prompt += f"If you change anything, reply with exactly these blocks: {wanted}. {x_mode} Otherwise reply with exactly: {NO_ISSUES}"  # noqa: E501
+        reply = (await _say(self._ask(), prompt)).strip()
+        if not reply:
+            raise ValidationError("empty model reply")  # noqa: TRY003
+        if reply.upper().rstrip(".! ") == NO_ISSUES:
             return ReviewOutcome(measured, "no_issues")
         found = _blocks(reply)
         parsed: list[tuple[str, str | None, str]] = []
@@ -598,8 +625,9 @@ class DraftSession:
                 raise ValidationError(f"model reply has an empty {label} post")  # noqa: TRY003
             parsed.append((d.platform, d.language, text))
         fixed = self._draft(parsed)
-        if not all(d.ok for d in fixed):
-            logger.warning("the review fix does not fit the platform limits; keeping the saved drafts")
+        why = _unsafe_fix(drafts, fixed)
+        if why:
+            logger.warning("the review fix was discarded (%s); keeping the saved drafts", why)
             return ReviewOutcome(measured, "discarded")
         return ReviewOutcome(fixed, "fixed")
 

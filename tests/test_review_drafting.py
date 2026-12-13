@@ -83,9 +83,53 @@ async def test_areview_discards_fix_that_does_not_fit_without_a_retry(tmp_path: 
     assert session.image_prompt is None
 
 
-async def test_areview_empty_reply_is_no_issues(tmp_path: Path) -> None:
-    got = await make(tmp_path, FakeChat("  ")).areview(pair())
-    assert got.verdict == "no_issues"
+@pytest.mark.parametrize("reply", ["", "  \n "])
+async def test_areview_empty_reply_is_an_error_not_no_issues(tmp_path: Path, reply: str) -> None:
+    with pytest.raises(ValidationError, match="empty model reply"):
+        await make(tmp_path, FakeChat(reply)).areview(pair())
+
+
+LINKED = pair(li="paper https://example.com/paper", x="read https://x.io/a")
+
+
+@pytest.mark.parametrize(
+    ("reply", "why"),
+    [
+        ("===LINKEDIN===\nthe paper\n===X===\nread https://x.io/a\n", "LinkedIn link dropped"),
+        ("===LINKEDIN===\npaper https://example.org/p\n===X===\nread https://x.io/a\n", "link altered"),
+        (
+            "===LINKEDIN===\npaper https://example.com/paper https://evil.io\n===X===\nread https://x.io/a\n",
+            "link added",
+        ),
+        ("===LINKEDIN===\npaper https://x.io/a\n===X===\nread https://example.com/paper\n", "links swapped"),
+    ],
+)
+async def test_areview_discards_a_fix_that_changes_the_links(tmp_path: Path, reply: str, why: str) -> None:
+    got = await make(tmp_path, FakeChat(reply)).areview(LINKED)
+    assert got.verdict == "discarded", why
+    assert [d.text for d in got.drafts] == ["paper\n\nhttps://example.com/paper", "read\n\nhttps://x.io/a"]
+
+
+async def test_areview_keeps_a_fix_that_only_moves_or_punctuates_its_links(tmp_path: Path) -> None:
+    reply = "===LINKEDIN===\nsee https://example.com/paper.\nnew words\n===X===\n(https://x.io/a) better\n"
+    got = await make(tmp_path, FakeChat(reply)).areview(LINKED)
+    assert got.verdict == "fixed"
+    assert got.drafts[0].text.endswith("https://example.com/paper")
+
+
+async def test_areview_discards_a_single_x_post_turned_into_a_thread(tmp_path: Path) -> None:
+    got = await make(tmp_path, FakeChat("===LINKEDIN===\nli text\n===X===\na\n---\nb\n")).areview(pair())
+    assert got.verdict == "discarded"
+    assert [d.text for d in got.drafts] == ["li text", "x text"]
+
+
+async def test_areview_prompt_asks_for_blocks_only_on_change_then_no_issues(tmp_path: Path) -> None:
+    chat = FakeChat("NO ISSUES")
+    await make(tmp_path, chat).areview(pair())
+    prompt = chat.prompts[0]
+    blocks = prompt.index("If you change anything, reply with exactly these blocks: ===LINKEDIN===, ===X===.")
+    assert "Reply with exactly these blocks" not in prompt  # no unconditional order
+    assert prompt.index("Otherwise reply with exactly: NO ISSUES", blocks) > blocks
 
 
 async def test_areview_missing_block_raises(tmp_path: Path) -> None:
@@ -112,7 +156,7 @@ async def test_areview_sparse_post_asks_for_and_parses_only_its_own_slots(tmp_pa
         ("x", "en-US", "x en fixed"),
     ]
     prompt = chat.prompts[0]
-    assert "Reply with exactly these blocks: ===LINKEDIN:pt-BR===, ===X:en-US===." in prompt
+    assert "reply with exactly these blocks: ===LINKEDIN:pt-BR===, ===X:en-US===." in prompt
     assert "===X:pt-BR===" not in prompt
     assert "===LINKEDIN:en-US===" not in prompt
 

@@ -41,7 +41,7 @@ Report(results) .ok (all succeeded) .any_ok  report["x"] -> PostResult  .to_dict
 Visibility: PUBLIC | CONNECTIONS (LinkedIn only; X posts are always public)
 Settings: immutable; Settings.load(path=None, env=None); fields host, port, public_url, timeout, data_dir, platforms,
   x_scopes, linkedin_scopes, linkedin_version, max_retries, media_dir, languages, llm_provider, llm_model, linkedin_prompt,
-  proofreader, proofreader_prompt, common_topics, scheduler, arxiv_categories, arxiv_topics, arxiv_candidates, arxiv_summary_chars, x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
+  proofreader, proofreader_prompt, translator, translator_prompt, common_topics, scheduler, arxiv_categories, arxiv_topics, arxiv_candidates, arxiv_summary_chars, x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
 Constants in mediaguru.config: PLATFORMS=("x","linkedin"), LINKEDIN_LIMIT=3000, X_LIMITS={"free":280,"pro":4000 ,"premium":25000},
   SCHEDULER_COMMANDS=("/write","/arxiv","/resume","/common_topic","/github"), ScheduleEntry(hour: datetime.time, post: str) (an item of Settings.scheduler)
 
@@ -172,6 +172,8 @@ data_dir holds: tokens.json, queue.json (schedule queue), history.jsonl, images/
        linkedin_prompt x_prompt        style instructions (limits are appended by code and cannot be removed)
        proofreader (bool)              true: an adversarial reviewer critiques the first drafts, then the author revises them (below)
        proofreader_prompt              the reviewer's persona (default: quantitative-journal associate editor + cynical risk manager)
+       translator (bool)               true: with 2+ languages, a translation editor critiques each localized post, then the author revises (below)
+       translator_prompt               the translation editor's persona (default: native fluency + localization + terminological rigor)
        common_topics                   string of topics separated by ";" (a TOML list of strings also works; e.g. "market risk;portfolio construction"): `/common_topic` and the scheduler pick one at random
        x_thread_prompt                 style instructions used instead of x_prompt when the X post is a THREAD
        x_tier                          "free" (280) | "pro" (4000) | "premium" (25000)
@@ -215,6 +217,10 @@ Proofreader ([llm] proofreader = true; applies to chat, POST /draft, MCP draft_p
   the drafting chat ("revise, fix every valid point, send ALL posts again") and the revision is parsed, validated and shortened like
   any draft. First drafts are kept when nobody finds anything, a reviewer/revision fails (ConfigError/ValidationError), or the
   revision no longer fits while the first drafts did. One round per adraft() turn; costs 1 + platforms extra LLM calls.
+Translation reviewer ([llm] translator = true, needs 2+ languages; runs after the proofreader, same safeguards): one fresh chat per
+  localized post (every language but the first, per platform; system prompt = translator_prompt or the built-in persona + target and
+  original language + platform limit + the numbered-list-or-NO ISSUES rule) compares it with the primary-language original. Findings go
+  back to the drafting chat ("revise only the localized posts, send ALL posts again"). Costs 1 + (languages - 1) x platforms LLM calls.
 Drafting: DraftSession.adraft(instruction) -> one LLM call returns ===LINKEDIN[:lang]=== / ===X[:lang]=== blocks (+ ===IMAGE===
   when `[llm] image`) -> parse_reply -> Platform.validate each draft -> over-limit drafts get ONE shorten request -> still too
   long: flagged in Draft.problems (never truncated); ensure_valid() raises ValidationError listing them (REST/MCP);

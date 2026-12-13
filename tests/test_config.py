@@ -307,3 +307,20 @@ def test_proofreader_must_be_boolean(tmp_path: Path, value: str) -> None:
     cfg = write(tmp_path / "c.toml", f"[llm]\nproofreader = {value}\n")
     with pytest.raises(ConfigError, match="proofreader"):
         Settings.load(cfg, env={})
+
+
+def test_translator_settings(tmp_path: Path) -> None:
+    s = Settings.load(None, env={})
+    assert s.translator is False
+    assert s.translator_prompt is None
+    cfg = write(tmp_path / "c.toml", '[llm]\ntranslator = true\ntranslator_prompt = "Be native."\n')
+    s = Settings.load(cfg, env={})
+    assert s.translator is True
+    assert s.translator_prompt == "Be native."
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1", "[true]"])
+def test_translator_must_be_boolean(tmp_path: Path, value: str) -> None:
+    cfg = write(tmp_path / "c.toml", f"[llm]\ntranslator = {value}\n")
+    with pytest.raises(ConfigError, match="translator"):
+        Settings.load(cfg, env={})

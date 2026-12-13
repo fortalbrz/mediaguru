@@ -304,6 +304,7 @@ Settings in the `[llm]` section of `config.toml`:
 | `x_prompt` | style instructions for a regular X post | built-in informal prompt |
 | `x_thread_prompt` | style instructions for an X thread (`/thread` in the chat, `"thread": true` in REST/MCP) | built-in thread prompt |
 | `x_tier` | `"free"` (280 characters), `"pro"` (4000 characters) or `"premium"` (25000) | `"free"` |
+| `translator`, `translator_prompt` | `true`: with 2+ languages, a translation editor critiques each localized post against the primary one (see [Translation reviewer](#translation-reviewer)); the prompt sets its persona | `false`, built-in persona |
 | `proofreader`, `proofreader_prompt` | `true`: an adversarial reviewer critiques the drafts first (see [Proofreader](#proofreader-adversarial-review)); the prompt sets the reviewer's persona | `false`, built-in persona |
 | `common_topics` | topics for `/common_topic`, one string separated by `;` (see [Random topic post](#random-topic-post-common_topic)) | none |
 | `image` | `true`: the LLM also writes an image prompt for the posts and `mediaguru chat` generates the picture with it (see [Images](#images)) | `false` |
@@ -332,6 +333,16 @@ mathematical veracity and the viability of any code. Its findings go back to the
 Set `proofreader_prompt` to change the critic's persona. If the critic finds nothing, is unavailable, or the revision no longer fits
 the limits, you get the first draft. It costs extra LLM calls (one per platform plus the revision) and applies everywhere drafts are
 made: `mediaguru chat`, `POST /draft`, MCP `draft_post`, `/arxiv`, `/resume` and `/common_topic`.
+
+### Translation reviewer
+
+`translator = true` in `[llm]` (with two or more `languages`) adds a second reviewer after the proofreader: a high-level editor
+and adapter of translations compares each localized post with the primary-language original and flags calques and rigid
+syntax, idioms and local conventions (dates, separators, units, tone) that were not adapted, technical terms that were translated
+generically (it keeps industry-standard English such as "overfitting", or pairs the local term with the original on first use, e.g.
+"reversão à média (mean reversion)"), numbers, formulas or claims that changed meaning, and inconsistent terminology. Its findings go
+back to the model that wrote the posts, which revises only the localized ones. Set `translator_prompt` to change its persona. Same
+safeguards as the proofreader; it costs one extra call per localized post plus the revision.
 
 ### Images
 

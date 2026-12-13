@@ -48,7 +48,7 @@ remote failures come back as `PostResult(ok=False, error=...)`.
 | GitHub pipeline (`/github URI`, `/github trend [SUBJECT;...]`: README summary + link + 2-4 hashtags; trend skips and then blacklists posted repositories) | `pipelines/github.py` (blacklist `github_blacklist.json`) |
 | link-resume pipeline (`/resume URI` in chat: read a page, PDF, Drive file or X post, summary, posts with the original link exactly once) | `pipelines/link_resume.py` |
 | reading the web for the pipelines (size-capped fetch, Drive links, PDF and HTML text) | `pipelines/web.py` |
-| LLM drafting (prompts, languages, limits, proofreader, link placement, `chat` backend) | `drafting.py` (`[llm]` keys in `config.py`) |
+| LLM drafting (prompts, languages, limits, proofreader, translation reviewer, link placement, `chat` backend) | `drafting.py` (`[llm]` keys in `config.py`) |
 | CLI commands and chat commands (`CHAT_COMMANDS`, `/write`, `/schedule [x\|linkedin] [lang ...] HH:MM` = save the drafts for the next HH:MM (`run_scheduler` publishes them), `/scheduler`, ...); free text is a plain `TalkSession` (`drafting.py`), only `/write` drafts | `cli.py` |
 | REST / MCP endpoints, serving, the `serve app` web chat (`webchat.py`, `webpage.py`) | `server/` |
 | settings keys | `config.py` + `config.example.toml` |

@@ -110,6 +110,9 @@ Proofreader (`[llm] proofreader`): after `_fit`, `_proofread` asks one fresh rev
 `proofreader_prompt` persona, the platform's own style brief and limit, and the fixed "numbered list or NO ISSUES" format) to
 critique that platform's drafts in every language; the critiques are sent back to the author chat for one revision, which goes
 through `_fit` again. Failures and revisions that no longer fit leave the first drafts untouched.
+Translation reviewer (`[llm] translator`, needs 2+ languages): after the proofreader, `_translate_review` asks one fresh chat per
+localized post (`translator_prompt` persona, target/original language, platform limit, same reply format) to compare it with the
+primary-language post; critiques go back to the author for one revision of the localized posts, through the shared `_revise`.
 Localization: the primary language (first of `languages`) is written first, the others are written natively for the
 target culture, not translated literally.
 
@@ -215,7 +218,7 @@ Escape exactly once, at the end of formatting (`format_text` does).
 ## 5. Configuration
 
 `config.toml` (see [config.example.toml](../config.example.toml)): `data_dir`, `platforms`,
-`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/image_provider/image_model/linkedin_prompt/x_prompt/x_thread_prompt/proofreader/proofreader_prompt/common_topics/x_tier/image` (unset provider/model keys fall back to pyllmrouter's own environment variables),
+`[server] host/port/public_url/media_dir`, `[http] timeout/max_retries`, `[x] scopes`, `[linkedin] version/scopes`, `[llm] languages/provider/model/image_provider/image_model/linkedin_prompt/x_prompt/x_thread_prompt/proofreader/proofreader_prompt/translator/translator_prompt/common_topics/x_tier/image` (unset provider/model keys fall back to pyllmrouter's own environment variables),
 `[arxiv] categories/topics/candidates/summary_chars` and `scheduler` (top level or `[llm]`: a JSON string, see "Scheduler pipeline").
 Environment: the four client variables, optional `MEDIAGURU_CONFIG`, `MEDIAGURU_HOME`, `MEDIAGURU_API_KEY`,
 and `*_ACCESS_TOKEN` / `*_REFRESH_TOKEN` seeds for CI. A 401 with a refresh token available triggers one refresh and one retry (`MediaGuru._authed`). See `.env.example`.

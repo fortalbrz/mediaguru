@@ -586,3 +586,128 @@ async def test_the_revision_may_update_the_image_prompt() -> None:
     s, _ = proof(author, FakeChat("1. bad"), FakeChat("NO ISSUES"), create_image=True)
     await s.adraft("risk")
     assert s.image_prompt == "new"
+
+
+# -- translation reviewer ---------------------------------------------------------------------------------------
+
+LANGS = ("pt-BR", "en-US")
+
+
+def two_languages(li_pt: str = "li pt", x_pt: str = "x pt", li_en: str = "li en", x_en: str = "x en") -> str:
+    return reply(li_pt, x_pt, "pt-BR") + reply(li_en, x_en, "en-US")
+
+
+def translate(*chats: FakeChat, **kw: object) -> tuple[DraftSession, Chats]:
+    factory = Chats(*chats)
+    settings = Settings(env={}, translator=True, languages=LANGS, **kw)  # type: ignore[arg-type]
+    return DraftSession(settings, chat_factory=factory), factory  # type: ignore[arg-type]
+
+
+async def test_translator_is_off_by_default() -> None:
+    author = FakeChat(two_languages())
+    factory = Chats(author)
+    await DraftSession(Settings(env={}, languages=LANGS), chat_factory=factory).adraft("risk")  # type: ignore[arg-type]
+    assert len(factory.made) == 1
+
+
+async def test_translator_needs_two_languages() -> None:
+    author = FakeChat(reply(lang="pt-BR"))
+    factory = Chats(author)
+    await DraftSession(Settings(env={}, translator=True, languages=("pt-BR",)), chat_factory=factory).adraft("risk")  # type: ignore[arg-type]
+    assert len(factory.made) == 1
+
+
+async def test_translation_review_then_revision_improves_the_localized_posts() -> None:
+    author = FakeChat(two_languages(), two_languages(li_en="li en v2"))
+    li_rev, x_rev = FakeChat("1. calque in 'li en'"), FakeChat("NO ISSUES")
+    s, factory = translate(author, li_rev, x_rev)
+    drafts = await s.adraft("risk")
+    assert [(d.platform, d.language, d.text) for d in drafts] == [
+        ("linkedin", "pt-BR", "li pt"),
+        ("x", "pt-BR", "x pt"),
+        ("linkedin", "en-US", "li en v2"),
+        ("x", "en-US", "x en"),
+    ]
+    assert len(factory.made) == 3
+    assert "Original (pt-BR):\nli pt" in li_rev.prompts[0]
+    assert "Version to review (en-US):\nli en" in li_rev.prompts[0]
+    assert "x en" not in li_rev.prompts[0]
+    revision = author.prompts[1]
+    assert "calque in 'li en'" in revision
+    assert "en-US" in revision
+    assert "Reply with exactly these blocks" in revision
+
+
+async def test_the_translation_reviewer_gets_the_persona_languages_platform_and_format() -> None:
+    li_rev, x_rev = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = translate(FakeChat(two_languages()), li_rev, x_rev)
+    await s.adraft("risk")
+    assert "adapter of translations" in li_rev.system
+    assert "overfitting" in li_rev.system
+    assert "target language is en-US" in li_rev.system
+    assert "original language is pt-BR" in li_rev.system
+    assert "LinkedIn" in li_rev.system
+    assert "3000" in li_rev.system
+    assert "280" in x_rev.system
+    assert "NO ISSUES" in li_rev.system
+    assert "Do NOT rewrite" in li_rev.system
+
+
+async def test_a_custom_translator_prompt_replaces_the_persona_but_keeps_the_format_rules() -> None:
+    li_rev, x_rev = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = translate(FakeChat(two_languages()), li_rev, x_rev, translator_prompt="You are a grumpy linguist.")
+    await s.adraft("risk")
+    assert "grumpy linguist" in li_rev.system
+    assert "adapter of translations" not in li_rev.system
+    assert "Do NOT rewrite" in li_rev.system
+
+
+async def test_translation_with_no_issues_means_no_revision() -> None:
+    author = FakeChat(two_languages())
+    s, _ = translate(author, FakeChat("NO ISSUES"), FakeChat("no issues."))
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li pt", "x pt", "li en", "x en"]
+    assert len(author.prompts) == 1
+
+
+async def test_an_unavailable_translation_reviewer_is_skipped_and_the_other_still_counts() -> None:
+    author = FakeChat(two_languages(), two_languages(x_en="x en v2"))
+    s, _ = translate(author, Boom(), FakeChat("1. x en is literal"))
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li pt", "x pt", "li en", "x en v2"]
+
+
+async def test_when_no_translation_reviewer_runs_the_drafts_stand() -> None:
+    author = FakeChat(two_languages())
+    s, _ = translate(author, Boom(), Boom())
+    assert [d.text for d in await s.adraft("risk")] == ["li pt", "x pt", "li en", "x en"]
+    assert len(author.prompts) == 1
+
+
+async def test_an_unusable_translation_revision_keeps_the_drafts() -> None:
+    author = FakeChat(two_languages(), "not in the format at all")
+    s, _ = translate(author, FakeChat("1. bad"), FakeChat("NO ISSUES"))
+    assert [d.text for d in await s.adraft("risk")] == ["li pt", "x pt", "li en", "x en"]
+
+
+async def test_translation_review_runs_after_the_proofreader() -> None:
+    author = FakeChat(two_languages(), two_languages(x_pt="x pt v2"), two_languages(x_pt="x pt v2", li_en="li en v3"))
+    li_proof, x_proof = FakeChat("NO ISSUES"), FakeChat("1. x pt is wrong")
+    li_tr, x_tr = FakeChat("1. li en is literal"), FakeChat("NO ISSUES")
+    s, factory = translate(author, li_proof, x_proof, li_tr, x_tr, proofreader=True)
+    drafts = await s.adraft("risk")
+    assert [d.text for d in drafts] == ["li pt", "x pt v2", "li en v3", "x en"]
+    assert "x pt v2" in li_tr.prompts[0] or "li pt" in li_tr.prompts[0]
+    assert len(factory.made) == 5
+
+
+async def test_a_thread_is_shown_to_the_translation_reviewer_as_numbered_tweets() -> None:
+    thread = (
+        "===LINKEDIN:pt-BR===\nli pt\n===X:pt-BR===\nhook pt\n---\nsecond pt\n"
+        "===LINKEDIN:en-US===\nli en\n===X:en-US===\nhook en\n---\nsecond en\n"
+    )
+    li_rev, x_rev = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = translate(FakeChat(thread), li_rev, x_rev)
+    await s.adraft("risk", thread=True)
+    assert "[tweet 1] hook pt" in x_rev.prompts[0]
+    assert "[tweet 2] second en" in x_rev.prompts[0]

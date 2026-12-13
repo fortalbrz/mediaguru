@@ -34,6 +34,8 @@ if exist "%~dp0config.toml" (
     echo   no config.toml here, nothing to copy
 )
 
+call %~dp0.venv/Scripts/deactivate
+
 echo ------------------------------------
 mediaguru --version
 echo ------------------------------------

@@ -14,6 +14,7 @@ from mediaguru.client import MediaGuru
 from mediaguru.config import Settings
 from mediaguru.drafting import Draft, default_chat, place_links, trim_url
 from mediaguru.errors import MediaGuruError, ValidationError
+from mediaguru.fitting import fit_drafts
 from mediaguru.models import Post, PostResult
 
 logger = logging.getLogger(__name__)
@@ -121,8 +122,11 @@ async def publish_drafts(
 ) -> list[tuple[Draft, list[PostResult]]]:
     """Publish every draft; a failing draft never stops the others.
 
-    Before the first real send, every draft is validated with a dry run (limits, credentials, authorization), so a
-    problem that would make a later draft raise is found while nothing has been sent yet.
+    First, every over-limit draft is shortened with the LLM (:func:`mediaguru.fitting.fit_drafts`; nothing is created
+    when none is over), so what is sent and returned may be a shortened copy of the draft given. A draft that cannot be
+    fitted goes on unchanged and fails as before. Then, before the first real send, every draft is validated with a dry
+    run (limits, credentials, authorization), so a problem that would make a later draft raise is found while nothing
+    has been sent yet.
 
     Args:
         mg: The client.
@@ -131,12 +135,13 @@ async def publish_drafts(
         image: Attached to every draft (every platform and language; the first tweet of a thread).
 
     Returns:
-        ``(draft, results)`` per draft. Once sending has started, an error becomes a failed ``PostResult`` for that
-        draft instead of aborting the rest.
+        ``(draft, results)`` per draft, the draft being the one sent (the shortened copy when it was fitted). Once
+        sending has started, an error becomes a failed ``PostResult`` for that draft instead of aborting the rest.
 
     Raises:
         MediaGuruError: The pre-flight validation failed (nothing was sent).
     """  # ruff: ignore[docstring-extraneous-exception]
+    drafts = (await fit_drafts(mg.settings, drafts)).drafts
     if not dry_run:
         for d in drafts:
             await _send(mg, d, dry_run=True, image=image)

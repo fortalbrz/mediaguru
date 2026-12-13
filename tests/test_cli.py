@@ -119,6 +119,20 @@ class FakeScheduler:
         raise KeyboardInterrupt
 
 
+class NoLLM:
+    """A chat factory that is always "down" and counts how many times the fit step asked for a chat.
+
+    The stubbed X length in ``fakes`` makes every X draft over its limit, so saving a post (``_save_for_later``) tries
+    to fit each X draft once, fails to get a chat and saves the draft as it was: the tests that save assert the count.
+    """
+
+    asked = 0
+
+    def __call__(self, _settings: object) -> Any:
+        NoLLM.asked += 1
+        raise ConfigError("no LLM in this test")
+
+
 @pytest.fixture(autouse=True)
 def fakes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     FakeMG.calls = []
@@ -141,6 +155,8 @@ def fakes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     xmod = types.ModuleType("mediaguru.platforms.x")
     xmod.x_weighted_length = lambda text: len(text) + 1000  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "mediaguru.platforms.x", xmod)
+    NoLLM.asked = 0
+    monkeypatch.setattr("mediaguru.drafting.default_chat", NoLLM())  # never the real LLM: a fit attempt is counted
 
 
 def run(*args: str) -> Any:
@@ -595,6 +611,7 @@ def test_chat_schedule_saves_the_selection_and_sends_nothing(tmp_path: Path) -> 
     assert f"saved for {post.when:%Y-%m-%d %H:%M}: risk" in res.output
     assert "mediaguru run_scheduler must be running to publish it" in " ".join(res.output.split())
     assert "Publish" not in res.output  # saving is not publishing: nothing to confirm
+    assert NoLLM.asked == 1
 
 
 def test_chat_schedule_attaches_the_chat_image(tmp_path: Path) -> None:
@@ -606,6 +623,7 @@ def test_chat_schedule_attaches_the_chat_image(tmp_path: Path) -> None:
     assert post.has_image
     assert post.alt is None
     assert len(post.drafts) == 4
+    assert NoLLM.asked == 2
 
 
 def test_chat_schedule_before_any_draft_or_with_no_match_saves_nothing(tmp_path: Path) -> None:
@@ -631,6 +649,7 @@ def test_schedule_subject_without_a_write_is_the_start_of_the_first_draft(tmp_pa
     [post] = _pending(tmp_path)
     assert post.subject == "a" * 80
     assert post.when == at
+    assert NoLLM.asked == 1
 
 
 def test_schedule_subject_without_a_write_is_the_start_of_the_first_selected_draft(tmp_path: Path) -> None:
@@ -640,6 +659,7 @@ def test_schedule_subject_without_a_write_is_the_start_of_the_first_selected_dra
     assert cli._publish_drafts(mg, drafts, ["x"], dry_run=False, yes=False, image=cli._ChatImage(), at=at) is True  # type: ignore[arg-type]
     [post] = _pending(tmp_path)
     assert post.subject == "b" * 80
+    assert NoLLM.asked == 1
 
 
 def test_chat_schedule_save_failure_is_one_red_line_and_the_chat_goes_on(
@@ -655,6 +675,7 @@ def test_chat_schedule_save_failure_is_one_red_line_and_the_chat_goes_on(
     assert res.exit_code == 0, res.output
     assert "cannot save the post: disk is read-only" in res.output
     assert "/post [x|linkedin] [lang ...]" in res.output  # /help answered afterwards
+    assert NoLLM.asked == 2
 
 
 def test_schedule_invalid_time_still_prints_usage(tmp_path: Path) -> None:
@@ -673,6 +694,7 @@ def test_publish_prompt_hhmm_answer_saves(tmp_path: Path) -> None:
     assert [d.text for d in post.drafts] == ["x pt", "x en"]
     assert (post.subject, post.when.hour, post.when.minute) == ("risk", 9, 0)
     assert FakeSession.instructions == ["risk"]  # the answers were not taken as instructions
+    assert NoLLM.asked == 2
 
 
 @pytest.mark.parametrize("answer", ["later", "", "25:00"])
@@ -1194,6 +1216,7 @@ def test_pipeline_confirm_hhmm_saves_with_image(
     assert (post.when.hour, post.when.minute) == (9, 0)
     assert f"saved for {post.when:%Y-%m-%d %H:%M}: market risk" in res.output
     assert "nothing sent" not in res.output  # it was saved: "saved for" already says what happened
+    assert NoLLM.asked == 2
 
 
 def test_chat_common_topic_dry_never_asks(fake_topic: type[FakeCommonTopic]) -> None:
@@ -1451,6 +1474,7 @@ def test_chat_resume_hhmm_answer_saves_under_the_document_title(fake_resume: typ
     assert (post.subject, post.when.hour, post.when.minute) == ("Quant models", 18, 15)
     assert not post.has_image  # [llm] image is off
     assert "nothing sent" not in res.output
+    assert NoLLM.asked == 2
 
 
 class FakeGithub:
@@ -1487,6 +1511,7 @@ def test_chat_github_says_nothing_sent_only_when_nothing_was_saved(
     assert ("nothing sent" in res.output) is said
     assert len(_pending(tmp_path)) == (0 if said else 1)
     assert FakeGithub.blacklisted == ([] if said else ["octo/tool"])
+    assert NoLLM.asked == (0 if said else 2)
 
 
 @pytest.mark.parametrize("line", [f"/resume dry {X_LINK}", f"/resume {X_LINK} dry", f"/resume {X_LINK} DRY"])
@@ -2089,6 +2114,9 @@ def test_scheduled_list_json(tmp_path: Path) -> None:
 
 
 def test_run_scheduler_once_publishes_due_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(
+        sys.modules, "mediaguru.platforms.x"
+    )  # the fit step measures with the real X rules, not the stub
     monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
     _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "past one")  # noqa: DTZ001
     _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "future one")  # noqa: DTZ001
@@ -2103,12 +2131,17 @@ def test_run_scheduler_once_publishes_due_posts(tmp_path: Path, monkeypatch: pyt
 
 
 def test_run_scheduler_once_failure_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(
+        sys.modules, "mediaguru.platforms.x"
+    )  # the fit step measures with the real X rules, not the stub
     monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
     FakeMG.fail = {"x"}
     _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "doomed")  # noqa: DTZ001
     res = run("run_scheduler", "--once")
     assert res.exit_code == 1
     assert "FAILED" in res.output
+    assert "x: boom" in " ".join(res.output.split())  # the platform answered ok=False, nothing crashed
+    assert [p.subject for p in _store(tmp_path).pending()] == ["doomed"]  # still pending, to be retried
 
 
 def _orphan(tmp_path: Path, subject: str) -> Path:
@@ -2173,6 +2206,9 @@ def test_run_scheduler_loop_warns_about_stale_running_files_every_round(
 def test_run_scheduler_once_shows_each_failed_platform_with_its_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delitem(
+        sys.modules, "mediaguru.platforms.x"
+    )  # the fit step measures with the real X rules, not the stub
     monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
     FakeMG.fail = {"x"}
     _store(tmp_path).add(

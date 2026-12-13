@@ -848,17 +848,21 @@ async def test_draft_foreign_links_in_a_thread_are_rejected(tmp_path: Path) -> N
 async def test_draft_a_post_that_cannot_fit_is_rejected_with_its_platform_and_language(tmp_path: Path) -> None:
     long = "a" * 300
     reply = "===LINKEDIN:pt-BR===\nli\n===X:pt-BR===\n" + long + "\n"
-    svc, _ = make(tmp_path, FakeChat(reply, reply), languages=("pt-BR",))
+    fit = FakeChat(long, long, long)  # the fit step is asked too and answers too long, three times
+    svc, _ = make(tmp_path, FakeChat(reply, reply), fit, languages=("pt-BR",))
     with pytest.raises(ValidationError, match="x/pt-BR: "):
         await svc.draft(doc_of(), "s")
+    assert len(fit.prompts) == 3
 
 
 async def test_draft_reports_every_problem_in_one_error(tmp_path: Path) -> None:
     long = "a" * 5000  # too long for LinkedIn (3000) and for X
     reply = posts_reply(long, long)
-    svc, _ = make(tmp_path, FakeChat(reply, reply))
+    fits = FakeChat(long, long, long), FakeChat(long, long, long)  # one fit chat per over-limit post, all too long
+    svc, _ = make(tmp_path, FakeChat(reply, reply), *fits)
     with pytest.raises(ValidationError) as err:
         await svc.draft(doc_of(), "s")
+    assert [len(f.prompts) for f in fits] == [3, 3]
     assert "linkedin: " in str(err.value)
     assert "x: " in str(err.value)
 

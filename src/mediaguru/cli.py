@@ -16,7 +16,10 @@ import logging
 import os
 import re
 import sys
+import time
+from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
@@ -26,6 +29,7 @@ from rich import box
 from rich.console import Console, Group
 from rich.markup import escape
 from rich.panel import Panel
+from rich.status import Status
 from rich.table import Table
 from rich.text import Text
 
@@ -46,6 +50,7 @@ from mediaguru.config import (
 from mediaguru.diagnose import Finding, diagnose as run_diagnose, has_errors, llm_info, probe_llm
 from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
+from mediaguru.fitting import FitResult, fit_drafts_sync, fit_text_sync, is_over
 from mediaguru.images import IMAGE_RULES
 from mediaguru.models import PostResult, Report, Visibility
 from mediaguru.pipelines.publishing import PostImage, try_make_image
@@ -54,6 +59,8 @@ if TYPE_CHECKING:
     from mediaguru.scheduled_posts import SavedPost
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+logger = logging.getLogger(__name__)
 
 out = Console()
 err = Console(stderr=True)
@@ -75,15 +82,15 @@ app = typer.Typer(
     add_completion=False,
     help=(
         "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts"
-        " and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved by /schedule"
-        " or scheduler."
+        " and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts"
+        " saved by /schedule or scheduler."
     ),
 )
 schedule_app = typer.Typer(
     no_args_is_help=True,
     help=(
         "Queue typed posts for later (the separate queue.json). Posts saved by /schedule, the HH:MM answer or"
-        " scheduler are listed by scheduled_list and published by run_scheduler."
+        " scheduler are listed by scheduled_list, checked by review and published by run_scheduler."
     ),
 )
 config_app = typer.Typer(no_args_is_help=True, help="Inspect or create the configuration.")
@@ -164,6 +171,25 @@ def _json(ctx: typer.Context) -> bool:
 def _emit(data: object) -> None:
     """Print JSON."""
     typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _refresh_settings(ctx: typer.Context, mg: MediaGuru, *fields: str) -> None:
+    """Pick up ``config.toml`` edits made after the chat started, for the ``fields`` that are still empty.
+
+    The chat reads the configuration once, so a ``common_topics`` or ``scheduler`` added while it runs was invisible
+    until a restart ("no topics to post about" although the file has them). A field that already has a value keeps it
+    (the chat is consistent with what it showed in its banner); an unreadable file leaves the settings as they are.
+    """
+    empty = [f for f in fields if not getattr(mg.settings, f)]
+    if not empty:
+        return
+    try:
+        fresh = Settings.load(ctx.obj["config"])
+    except MediaGuruError:
+        return
+    found = {f: getattr(fresh, f) for f in empty if getattr(fresh, f)}
+    if found:
+        mg.settings = dataclasses.replace(mg.settings, **found)
 
 
 def _names(mg: MediaGuru, to: list[str] | None) -> tuple[str, ...]:
@@ -431,12 +457,29 @@ def _schedule_args(tokens: list[str], now: datetime | None = None) -> tuple[list
     return tokens[:-1], when
 
 
+def _fit_blocking(settings: Settings, drafts: Sequence[Draft]) -> FitResult:
+    """:func:`fit_drafts_sync`, also from inside a running event loop (a pipeline's confirm step saves from one).
+
+    Returns:
+        What the fit did; it never raises for a draft.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fit_drafts_sync(settings, drafts)
+    with ThreadPoolExecutor(max_workers=1) as pool:  # asyncio.run needs a thread of its own here
+        return pool.submit(fit_drafts_sync, settings, drafts).result()
+
+
 def _save_for_later(
     mg: MediaGuru, drafts: Sequence[Draft], when: datetime, *, subject: str, image: PostImage | None
 ) -> SavedPost:
     """Save the drafts (and a copy of the image) for ``run_scheduler`` to publish at ``when``; sends nothing.
 
-    The CLI's one place that writes the scheduled-posts store.
+    The CLI's one place that saves a post for later (the scheduler's ``SchedulerPost.store.add`` writes the same store
+    too, with drafts that already went through the fit of ``adraft``). A draft over its limit is shortened with the LLM
+    first (one stderr note each); one that cannot be shortened is saved as it is, with a stderr note, and the runner
+    reports it.
 
     Args:
         mg: The client (its ``settings.data_dir`` holds the store).
@@ -451,9 +494,16 @@ def _save_for_later(
     Raises:
         ConfigError: The post could not be written (disk full, read-only folder, image gone...).
     """
+    fit = _fit_blocking(mg.settings, drafts)
+    for old, new in zip(drafts, fit.drafts, strict=True):
+        if new is not old:
+            label = f"{new.platform}/{new.language}" if new.language else new.platform
+            err.print(Text(f"fitted {label} to {new.length}/{new.limit}", style="yellow"), soft_wrap=True)
+    for label, reason in fit.failed:
+        err.print(Text(f"{label}: could not shorten the text: {reason}", style="yellow"), soft_wrap=True)
     try:
         saved = _scheduled_store(mg.settings).add(
-            when, subject, drafts, image=image.path if image else None, alt=(image.alt or None) if image else None
+            when, subject, fit.drafts, image=image.path if image else None, alt=(image.alt or None) if image else None
         )
     except OSError as exc:
         raise ConfigError(f"cannot save the post: {exc}") from exc  # noqa: TRY003
@@ -1021,6 +1071,7 @@ def chat(  # ruff: ignore[too-many-branches]
                 except MediaGuruError as exc:
                     _error(exc)
             elif cmd == "/github":
+                _refresh_settings(ctx, mg, "common_topics")
                 if (gh := _github_args(line.partition(" ")[2])) is None:
                     err.print("[red]usage: /github \\[dry] URI  |  /github \\[dry] trend \\[SUBJECT;SUBJECT...][/red]")
                 else:
@@ -1032,6 +1083,7 @@ def chat(  # ruff: ignore[too-many-branches]
                     except MediaGuruError as exc:
                         _error(exc)
             elif cmd == "/scheduler":
+                _refresh_settings(ctx, mg, "scheduler", "common_topics")
                 if (sched := _scheduler_args(tokens)) is None:
                     err.print("[red]usage: /scheduler \\[dry] DAYS[/red]")
                 else:
@@ -1043,6 +1095,7 @@ def chat(  # ruff: ignore[too-many-branches]
                     except MediaGuruError as exc:
                         _error(exc)
             elif cmd == "/common_topic":
+                _refresh_settings(ctx, mg, "common_topics")
                 try:
                     dry, trend_arg = parsed or (False, None)
                     all_ok = (
@@ -1446,12 +1499,48 @@ def auth(
 # ---------------------------------------------------------------------- post / thread / preview
 
 
-def _group_by_text(names: tuple[str, ...], text: str, *, markdown: bool) -> dict[str, list[str]]:
+FIT_HINT = "pass --fit to shorten it with the LLM"
+
+
+def _group_texts(names: tuple[str, ...], texts: dict[str, str]) -> dict[str, list[str]]:
     """Group platforms that receive the same final text (one call, concurrent publishing)."""
     groups: dict[str, list[str]] = {}
     for n in names:
-        groups.setdefault(_format(text, n, markdown=markdown), []).append(n)
+        groups.setdefault(texts[n], []).append(n)
     return groups
+
+
+def _group_by_text(names: tuple[str, ...], text: str, *, markdown: bool) -> dict[str, list[str]]:
+    """Group platforms that receive the same final text once ``text`` is formatted for each."""
+    return _group_texts(names, {n: _format(text, n, markdown=markdown) for n in names})
+
+
+def _fit_texts(settings: Settings, texts: dict[str, str]) -> dict[str, str]:
+    """``post --fit``: shorten, with the LLM, the platform texts that are over their own limit.
+
+    A text that fits is returned as it was and creates no chat. Typed text is sent as written (no link is moved).
+    One note per shortened text goes to stderr, so ``--json`` stdout stays pure. A text the LLM cannot shorten is kept
+    as it was (with a note), so the pre-flight rejects it exactly as it does without ``--fit``.
+    """
+    fitted: dict[str, str] = {}
+    for name, text in texts.items():
+        fitted[name] = text
+        if not is_over(settings, name, text):
+            continue
+        try:
+            fitted[name] = fit_text_sync(settings, text, name)
+        except (ValidationError, ConfigError) as exc:
+            err.print(Text(f"{name}: could not shorten the text: {exc}", style="yellow"), soft_wrap=True)
+            continue
+        except Exception as exc:  # noqa: BLE001 - a provider error must not hide the validation error that follows
+            logger.debug("unexpected error while fitting the %s post", name, exc_info=True)  # shown with -v only
+            err.print(
+                Text(f"{name}: could not shorten the text: unexpected error: {exc}", style="yellow"), soft_wrap=True
+            )
+            continue
+        limit = settings.x_limit if name == "x" else LINKEDIN_LIMIT
+        err.print(Text(f"{name}: {_length(name, text)} -> {_length(name, fitted[name])}/{limit}"), soft_wrap=True)
+    return fitted
 
 
 @app.command()
@@ -1468,6 +1557,7 @@ def post(
     markdown: MarkdownOpt = True,
     dry_run: DryOpt = False,
     generate_image: GenImageOpt = None,
+    fit: Annotated[bool, typer.Option("--fit", help="Shorten a text that is over the limit with the LLM.")] = False,
 ) -> None:
     """Publish text (and optional media or a generated image) to X and/or LinkedIn."""
     body = _read_text(text, file)
@@ -1478,10 +1568,23 @@ def post(
         path, generated_alt = _make_image(mg.settings, generate_image)
         media, alt = [path], alt or generated_alt
     names = _names(mg, to)
-    groups = _group_by_text(names, body, markdown=markdown)
+    texts = {n: _format(body, n, markdown=markdown) for n in names}
+    final = _fit_texts(mg.settings, texts) if fit else texts
+    groups = _group_texts(names, final)
     kwargs: dict[str, Any] = {"alt": alt, "visibility": visibility}
     for txt, group in groups.items():  # preflight: nothing is sent unless every group validates
-        mg.post(txt, media, to=group, dry_run=True, **kwargs)
+        try:
+            mg.post(txt, media, to=group, dry_run=True, **kwargs)
+        except ValidationError as exc:
+            if not fit and any(is_over(mg.settings, n, txt) for n in group):
+                raise ValidationError(f"{exc}; {FIT_HINT}") from exc
+            raise
+    for n in names if fit else ():  # show what is (or, on a dry run, would be) published, once it all validates
+        if final[n] != texts[n]:
+            if dry_run and not _json(ctx):
+                out.print(Text(f"{n}: {final[n]}"), soft_wrap=True)
+            elif not dry_run:
+                err.print(Text(f"{n}: {final[n]}"), soft_wrap=True)
     results: dict[str, PostResult] = {}
     for txt, group in groups.items():
         rep = mg.post(txt, media, to=group, dry_run=dry_run, **kwargs)
@@ -1837,6 +1940,9 @@ def _show_due(results: list[Any]) -> None:
         platforms = ", ".join(dict.fromkeys(d.platform for d in r.post.drafts))
         line = Text("OK" if r.ok else "FAILED", style="green" if r.ok else "red")
         line.append(f"  {r.post.subject}  ({platforms})", style="default")
+        if getattr(r, "remaining", ()):
+            retry = ", ".join(dict.fromkeys(d.platform for d in r.remaining))
+            line.append(f"  will retry {retry} in 10 minutes", style="yellow")
         if r.error:
             line.append(f"  {r.error}", style="red")
         if r.warning:
@@ -1874,6 +1980,140 @@ def run_scheduler(
         asyncio.run(run_forever(mg, store, interval=CHECK_SECONDS, on_round=show))
     except KeyboardInterrupt:
         out.print("stopped")
+
+
+REVIEW_STYLES = {"ok": "green", "fixed": "cyan", "would fix": "cyan", "unchanged": "yellow", "error": "red"}
+REVIEW_ICONS = {"ok": "\u2714", "fixed": "\u2714", "would fix": "\u25cf", "unchanged": "\u25b2", "error": "\u2718"}
+
+
+class _ReviewProgress:
+    """What ``review`` shows on stderr while it works: a spinner for the post being reviewed, then one line for it.
+
+    The spinner is animated on a terminal only (rich prints nothing else for it); the result lines are always printed,
+    so a redirected stderr (or ``--json``, whose stdout stays pure JSON) still gets one line per post.
+    """
+
+    def __init__(self, *, dry: bool) -> None:
+        self.dry = dry
+        self._position = ""
+        self._began = 0.0
+        self._status: Status | None = None
+
+    def start(self, index: int, total: int, post: Any) -> None:
+        """Show the spinner for ``post`` (the ``index``-th of ``total``) and start its clock."""
+        self.stop()
+        self._position = f"[{index}/{total}]"
+        self._began = time.monotonic()
+        self._status = err.status(Text(f"{self._position} reviewing {post.subject}\u2026"))
+        self._status.start()
+
+    def finish(self, result: Any) -> None:
+        """Stop the spinner and print the permanent line of ``result`` (its reason on a second, indented line)."""
+        self.stop()
+        label = "would fix" if self.dry and result.status == "fixed" else result.status
+        style = REVIEW_STYLES[label]
+        line = Text(f"{self._position} ")
+        line.append(f"{REVIEW_ICONS[label]} {label}", style=style)
+        line.append(f"  {result.post.subject}")
+        for part in (", ".join(result.changes), f"{time.monotonic() - self._began:.1f}s"):
+            if part:
+                line.append(f" \u00b7 {part}", style="dim")
+        err.print(line, soft_wrap=True)
+        if result.detail:
+            err.print(Text(f"    {result.detail}", style=style), soft_wrap=True)
+
+    def stop(self) -> None:
+        """Remove the spinner (safe to call at any time, also twice)."""
+        if self._status is not None:
+            self._status.stop()
+            self._status = None
+
+
+@app.command("review")
+@_guard
+def review(
+    ctx: typer.Context,
+    ids: Annotated[list[str] | None, typer.Argument(help="Post ids (see scheduled_list); default: all.")] = None,
+    *,
+    dry: Annotated[bool, typer.Option("--dry", help="Report only: write nothing.")] = False,
+) -> None:
+    """Check the saved posts against the current prompts and limits and fix them in place (the original is kept)."""
+    from mediaguru.pipelines.review import review_all  # noqa: PLC0415
+
+    settings = _settings(ctx)
+    store = _scheduled_store(settings)
+    _warn_stale(store)
+    done: list[Any] = []
+    progress = _ReviewProgress(dry=dry)
+
+    def finished(result: Any) -> None:
+        done.append(result)
+        progress.finish(result)
+
+    try:
+        results = asyncio.run(
+            review_all(settings, store, tuple(ids or ()), dry=dry, on_start=progress.start, on_result=finished)
+        )
+    except KeyboardInterrupt:
+        fixed = sum(r.status == "fixed" for r in done)
+        out.print(f"stopped: {len(done)} reviewed, {fixed} {'would fix' if dry else 'fixed'}")
+        raise typer.Exit(130) from None
+    finally:
+        progress.stop()
+    if _json(ctx):
+        _emit(
+            [
+                {
+                    "id": r.post.id,
+                    "when": r.post.when.isoformat(),
+                    "subject": r.post.subject,
+                    "status": r.status,
+                    "applied": r.applied,
+                    "changes": list(r.changes),
+                    "detail": r.detail,
+                    "drafts": [d.to_dict() for d in r.drafts],
+                    "previous": [d.to_dict() for d in r.post.drafts],
+                }
+                for r in results
+            ]
+        )
+    elif not results:
+        out.print("no scheduled posts")
+    else:
+        out.print(_review_table(results, dry=dry))
+    _exit_for(all(r.status != "error" for r in results))
+
+
+def _review_table(results: list[Any], *, dry: bool) -> Table:
+    """A rounded, coloured table of review results; with ``dry`` a ``fixed`` result reads ``would fix``."""
+    count = Counter(r.status for r in results)
+    table = Table(
+        title="Reviewed posts",
+        title_style="bold magenta",
+        caption=(
+            f"{len(results)} reviewed \u00b7 {count['fixed']} {'would fix' if dry else 'fixed'}"
+            f" \u00b7 {count['unchanged']} unchanged"
+            f" \u00b7 {count['error']} errors"
+        ),
+        caption_style="dim",
+        box=box.ROUNDED,
+        border_style="bright_black",
+        header_style="bold cyan",
+        row_styles=["", "on grey11"],
+    )
+    table.add_column("When", no_wrap=True)
+    table.add_column("Subject", style="bold white", overflow="fold", ratio=1)
+    table.add_column("Result", no_wrap=True)
+    table.add_column("Changes", overflow="fold", ratio=1)
+    for r in results:
+        label = "would fix" if dry and r.status == "fixed" else r.status
+        table.add_row(
+            Text(f"{r.post.when:%Y-%m-%d %H:%M}"),
+            Text(r.post.subject),
+            Text(label, style=REVIEW_STYLES[label]),
+            Text("; ".join(part for part in (", ".join(r.changes), r.detail) if part)),
+        )
+    return table
 
 
 # ---------------------------------------------------------------------- serve

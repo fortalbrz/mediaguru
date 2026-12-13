@@ -40,6 +40,7 @@ class SavedPost:
         image: The saved copy of the image, if any.
         alt: Alt text for the image.
         created: When it was saved.
+        sent: Results of the attempts that already published some of its drafts (kept for the ``done/`` record).
     """
 
     id: str
@@ -49,6 +50,7 @@ class SavedPost:
     image: Path | None
     alt: str | None
     created: datetime
+    sent: tuple[dict[str, object], ...] = ()
 
     @property
     def has_image(self) -> bool:
@@ -175,6 +177,7 @@ class ScheduledStore:
             image=self._dir / "images" / image if image else None,
             alt=raw.get("alt"),
             created=_local(datetime.fromisoformat(raw["created"])),
+            sent=tuple(raw.get("sent") or ()),
         )
 
     def _path(self, post: SavedPost, suffix: str, folder: str = "") -> Path:
@@ -250,6 +253,117 @@ class ScheduledStore:
             running.touch()
         return True
 
+    def release(
+        self,
+        post: SavedPost,
+        drafts: Sequence[Draft],
+        results: list[dict[str, object]],
+        error: str | None = None,
+    ) -> None:
+        """Put a claimed post back as pending with only the ``drafts`` still to publish (its time is unchanged).
+
+        The drafts that were published are dropped from the file, so the next round sends only the rest; ``results``
+        are added to the post's ``sent`` history. The new content is written over the claimed ``<id>.running`` (temp
+        file, then rename) and that file is renamed to ``<id>.json`` in one step: nothing is ever deleted, so a claim
+        another process takes the moment the post is pending again is never lost.
+
+        Args:
+            post: The claimed post.
+            drafts: The drafts to retry; at least one.
+            results: One entry per publish attempt of this round.
+            error: Why some drafts were not published (kept as ``last_error``).
+
+        Raises:
+            ValidationError: The post id would leave the folder, or ``drafts`` is empty.
+        """  # ruff: ignore[docstring-extraneous-exception]
+        if not drafts:
+            raise ValidationError("a pending post needs at least one draft")
+        running = self._path(post, ".running")
+        pending = self._path(post, ".json")
+        _write_json(
+            running,
+            {
+                "id": post.id,
+                "when": post.when.isoformat(),
+                "subject": post.subject,
+                "drafts": [asdict(d) for d in drafts],
+                "image": post.image.name if post.image else None,
+                "alt": post.alt,
+                "created": post.created.isoformat(),
+                "sent": [*post.sent, *results],
+                "last_error": error,
+            },
+        )
+        running.replace(pending)
+
+    def _backup(self, post: SavedPost, source: Path) -> Path:
+        """Copy ``source`` to ``<id>.bak-<YYYYmmddTHHMMSS>`` (``-2``, ``-3``... when taken); never overwrites."""
+        data = source.read_bytes()
+        base = self._path(post, f".bak-{datetime.now():%Y%m%dT%H%M%S}")  # noqa: DTZ005 - local like the post ids
+        target, n = base, 1
+        while True:
+            try:
+                with target.open("xb") as fh:  # exclusive create: an existing backup is never replaced
+                    fh.write(data)
+            except FileExistsError:
+                n += 1
+                target = base.with_name(f"{base.name}-{n}")
+                continue
+            return target
+
+    def _read_claimed(self, running: Path, post: SavedPost) -> tuple[SavedPost, str | None] | None:
+        """The claimed file as it is now and its ``last_error``; None when unreadable or its drafts are not ``post.drafts``."""  # noqa: E501
+        try:
+            current = self._load(running)
+            last_error = json.loads(running.read_text(encoding="utf-8-sig")).get("last_error")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("not replacing the drafts of unreadable scheduled post %s: %s", running, exc)
+            return None
+        return (current, last_error) if current.drafts == post.drafts else None
+
+    def replace_drafts(self, post: SavedPost, drafts: Sequence[Draft]) -> bool:
+        """Swap the drafts of a pending post for ``drafts``, keeping the previous file as ``<id>.bak-<timestamp>``.
+
+        The post is claimed while it is rewritten, so a scheduler cannot publish it meanwhile. A runner may also have
+        published part of it (and put the rest back with fewer drafts) between the moment ``post`` was read and the
+        claim: the claimed file is read again and, when its drafts are not ``post.drafts``, the claim is undone and
+        nothing is replaced, because the stale copy would publish the same drafts twice.
+        Everything else (``when``, ``sent``, ``last_error`` ...) comes from the claimed file, so later runner rounds
+        and hand edits are kept. Any failure or interruption (Ctrl+C included) before the rewrite puts the claim back,
+        so the post is never left stranded as ``.running``. Earlier backups are never overwritten.
+
+        Args:
+            post: The pending post as it was read.
+            drafts: The new drafts; at least one.
+
+        Returns:
+            True when replaced; False when another runner holds the post or its file no longer holds ``post.drafts``
+            (or cannot be read).
+
+        Raises:
+            ValidationError: The post id would leave the folder, or ``drafts`` is empty.
+            OSError: The backup or the rewrite failed (the post is put back unchanged when it can be).
+        """  # ruff: ignore[docstring-extraneous-exception]
+        if not drafts:
+            raise ValidationError("a pending post needs at least one draft")
+        if not self.claim(post):
+            return False
+        running = self._path(post, ".running")
+        pending = self._path(post, ".json")
+        try:
+            claimed = self._read_claimed(running, post)
+            if claimed is None:
+                running.replace(pending)
+                return False
+            self._backup(post, running)
+            self.release(claimed[0], drafts, [], claimed[1])  # the file's own fields, not the stale ``post``
+        except BaseException:  # Ctrl+C or a bug too: never leave the post stranded as .running
+            if not pending.exists():  # release is atomic: .json exists only once it has finished
+                with contextlib.suppress(OSError):
+                    running.replace(pending)
+            raise
+        return True
+
     def finish(  # noqa: PLR0913
         self,
         post: SavedPost,
@@ -258,6 +372,7 @@ class ScheduledStore:
         results: list[dict[str, object]],
         error: str | None = None,
         warning: str | None = None,
+        drafts: Sequence[Draft] | None = None,
     ) -> None:
         """Record the outcome of a claimed post and release the claim.
 
@@ -267,22 +382,28 @@ class ScheduledStore:
             results: One entry per publish attempt.
             error: Why nothing (or not everything) was published.
             warning: A problem that did not stop the post.
+            drafts: The drafts that were actually sent, when they differ from the saved ones (over-limit drafts
+                shortened just before publishing). They are recorded as ``drafts`` and the saved ones as
+                ``fitted_from``; omitted or equal, the record has no ``fitted_from``.
 
         Raises:
             ValidationError: The post id would leave the folder.
         """  # ruff: ignore[docstring-extraneous-exception]
+        sent = post.drafts if drafts is None else tuple(drafts)
+        fitted_from = {"fitted_from": [asdict(d) for d in post.drafts]} if sent != post.drafts else {}
         _write_json(
             self._path(post, ".json", "done"),
             {
                 "id": post.id,
                 "when": post.when.isoformat(),
                 "subject": post.subject,
-                "drafts": [asdict(d) for d in post.drafts],
+                "drafts": [asdict(d) for d in sent],
+                **fitted_from,
                 "image": post.image.name if post.image else None,
                 "alt": post.alt,
                 "created": post.created.isoformat(),
                 "ok": ok,
-                "results": results,
+                "results": [*post.sent, *results],
                 "error": error,
                 "warning": warning,
                 "finished": datetime.now().isoformat(),  # noqa: DTZ005

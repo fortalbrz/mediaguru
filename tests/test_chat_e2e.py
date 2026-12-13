@@ -21,7 +21,7 @@ import json
 import logging
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -35,7 +35,10 @@ from mediaguru.config import Settings
 from mediaguru.drafting import Draft
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.models import PostResult, Report
-from mediaguru.pipelines import scheduler as scheduler_module
+from mediaguru.pipelines import (
+    github as _github,  # noqa: F401  (bound before any test patches link_resume)
+    scheduler as scheduler_module,
+)
 from mediaguru.pipelines.arxiv import ArxivResumePost, Blacklist
 from mediaguru.pipelines.common_topic import CommonTopicPost
 from mediaguru.pipelines.link_resume import LinkResumePost
@@ -134,6 +137,8 @@ class FakeChat:
             "You are the research lead": "select",
             "You are a quantitative researcher on a trading desk writing a briefing": "arxiv_summary",
             "You write a faithful summary": "page_summary",
+            "You are a research assistant": "research",
+            "You shorten a": "fit",  # the shared fit step (mediaguru.fitting)
         }
         self.kind = next((k for s, k in starts.items() if text.startswith(s)), "")
         if "Do NOT rewrite the post" in text:
@@ -149,6 +154,12 @@ class FakeChat:
 
     def _talk(self, prompt: str) -> str:  # noqa: ARG002
         return "Hello! How can I help?"
+
+    def _fit(self, prompt: str) -> str:  # noqa: ARG002  (answers far too long, so a post that cannot fit stays refused)
+        return "too long " * 500
+
+    def _research(self, prompt: str) -> str:  # noqa: ARG002  (the web search of ``/common_topic trend``)
+        return "Rates repricing\nThe curve steepened 20bp this week."
 
     # -- author ---------------------------------------------------------------------------------------------------
 
@@ -500,10 +511,12 @@ class Bench:
 
         monkeypatch.setattr(scheduler_module, "SchedulerPost", ClockedScheduler)
 
+    made_with: Any = None  # a test may wrap the client the CLI builds (see ``_without``)
+
     def _make_mg(self, settings: Settings) -> StubMG:
         self.made += 1
         self.mg.settings = settings
-        return self.mg
+        return self.mg if self.made_with is None else self.made_with(self.mg)
 
     def configure(self, **options: Any) -> Path:
         """(Re)write the configuration file; see :func:`write_config`."""
@@ -569,6 +582,12 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bench:
 def squash(res: Result) -> str:
     """The whole output with every run of whitespace collapsed (panels wrap and pad)."""
     return " ".join(res.output.split())
+
+
+def _without(client: StubMG, **fields: Any) -> StubMG:
+    """``client`` as if the chat had started with these settings fields changed."""
+    client.settings = replace(client.settings, **fields)
+    return client
 
 
 def ok(res: Result) -> Result:
@@ -785,6 +804,11 @@ def test_thread_off_returns_to_single_posts(bench: Bench) -> None:
     assert "Every X block is a single post" in bench.llm.chats[0].prompts[0]
 
 
+def fit_prompts(bench: Bench) -> int:
+    """How many requests the shared fit step sent to the fake model (every one answered "too long")."""
+    return sum(len(c.prompts) for c in bench.llm.of("fit"))
+
+
 def test_drafts_over_the_limit_are_flagged_and_refused(bench: Bench) -> None:
     bench.configure(tier="free")
     bench.llm.pad = 400
@@ -793,6 +817,7 @@ def test_drafts_over_the_limit_are_flagged_and_refused(bench: Bench) -> None:
     assert bench.llm.instructions == ["market risk"]  # no confirmation was asked, so nothing was swallowed
     assert "nothing sent: ask the LLM to shorten those posts first" in errs(res)
     assert [kind for kind, _ in bench.llm.log].count("author") == 2  # the draft and one "shorten" request
+    assert fit_prompts(bench) == 6  # two X posts, three attempts each, none fits
 
 
 def test_drafts_over_the_limit_are_shortened_once_and_then_sent(bench: Bench) -> None:
@@ -856,6 +881,61 @@ def test_common_topic_dry_validates_without_asking_or_sending(bench: Bench) -> N
     assert "common topic" in res.output
     assert "market risk" in res.output
     assert res.output.count("dry-run") == 4
+
+
+def test_common_topic_trend_searches_the_web_then_writes_about_the_finding(bench: Bench) -> None:
+    res = ok(bench.chat("/common_topic dry trend"))
+    [research] = bench.llm.of("research")
+    assert research.web_search is True  # type: ignore[attr-defined]
+    assert "market risk" in research.prompts[0]
+    assert "trending" in res.output
+    assert "Rates repricing" in res.output
+    [author] = bench.llm.of("author")
+    assert "Rates repricing" in author.prompts[0]  # the post is about the finding, not the bare topic
+    assert [c.dry_run for c in bench.mg.calls] == [True] * 4
+    assert bench.mg.sent == []
+
+
+def test_common_topic_trend_publishes_after_confirmation(bench: Bench) -> None:
+    ok(bench.chat("/common_topic trend", yes=True))
+    assert len(bench.mg.sent) == 4
+
+
+def test_common_topic_trend_search_failure_is_a_red_line_and_the_chat_goes_on(bench: Bench) -> None:
+    bench.llm.errors["research"] = ConfigError("web search unavailable")
+    res = ok(bench.chat("/common_topic trend", "/help"))
+    assert "web search unavailable" in errs(res)
+    assert bench.mg.calls == []
+    assert res.output.count("/common_topic [dry]") == 2
+
+
+def test_topics_added_to_the_config_while_the_chat_runs_are_found(bench: Bench) -> None:
+    """The chat started when ``config.toml`` had no topics; they were added since (the reported "no topics" error)."""
+    bench.made_with = lambda client: _without(client, common_topics=())
+    res = ok(bench.chat("/common_topic dry trend"))
+    assert "no topics" not in errs(res)
+    assert "market risk" in res.output
+    assert bench.llm.of("research")
+
+
+def test_a_config_that_still_has_no_topics_keeps_the_red_line_after_the_refresh(bench: Bench) -> None:
+    bench.configure(topics=None)
+    res = ok(bench.chat("/common_topic trend", "/github trend", "/help"))
+    assert errs(res).count("no topics to post about") == 1
+    assert "no subject" in errs(res)
+    assert bench.llm.chats == []
+
+
+def test_a_broken_config_edit_does_not_stop_the_chat(bench: Bench) -> None:
+    def break_config_after_start(client: StubMG) -> StubMG:
+        _without(client, common_topics=())
+        bench.config.write_text("[llm\n", encoding="utf-8")
+        return client
+
+    bench.made_with = break_config_after_start
+    res = ok(bench.chat("/common_topic", "/help"))
+    assert "no topics to post about" in errs(res)
+    assert res.output.count("/common_topic [dry]") == 2
 
 
 def test_common_topic_with_yes_publishes_after_a_dry_preflight(bench: Bench) -> None:
@@ -995,6 +1075,7 @@ def test_common_topic_drafts_that_do_not_fit_are_never_sent(bench: Bench) -> Non
     assert bench.mg.calls == []
     assert "x/pt-BR" in errs(res)
     assert "x/en-US" in errs(res)
+    assert fit_prompts(bench) == 6
 
 
 def test_common_topic_shortens_an_over_long_draft_then_publishes(bench: Bench) -> None:
@@ -1359,6 +1440,7 @@ def test_arxiv_posts_that_do_not_fit_the_platform_are_never_sent(bench: Bench) -
     assert bench.mg.calls == []
     assert "x/pt-BR" in errs(res)
     assert not bench.blacklist_path.exists()
+    assert fit_prompts(bench) == 6
 
 
 # -- /arxiv: thread, proofreader, languages -----------------------------------------------------------------------
@@ -1669,6 +1751,7 @@ def test_resume_posts_that_do_not_fit_are_never_sent(bench: Bench) -> None:
     res = ok(bench.chat(f"/resume {PAGE_URL}", yes=True))
     assert "x/pt-BR" in errs(res)
     assert bench.mg.calls == []
+    assert fit_prompts(bench) == 6
 
 
 def test_resume_unusable_model_is_a_red_line(bench: Bench) -> None:

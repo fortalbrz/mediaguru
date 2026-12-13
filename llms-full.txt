@@ -41,7 +41,7 @@ Report(results) .ok (all succeeded) .any_ok  report["x"] -> PostResult  .to_dict
 Visibility: PUBLIC | CONNECTIONS (LinkedIn only; X posts are always public)
 Settings: immutable; Settings.load(path=None, env=None); fields host, port, public_url, timeout, data_dir, platforms,
   x_scopes, linkedin_scopes, linkedin_version, max_retries, media_dir, languages, llm_provider, llm_model, linkedin_prompt,
-  proofreader, proofreader_prompt, common_topics, scheduler, arxiv_categories, arxiv_topics, arxiv_candidates, arxiv_summary_chars, x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
+  proofreader, proofreader_prompt, translator, translator_prompt, common_topics, scheduler, arxiv_categories, arxiv_topics, arxiv_candidates, arxiv_summary_chars, x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
 Constants in mediaguru.config: PLATFORMS=("x","linkedin"), LINKEDIN_LIMIT=3000, X_LIMITS={"free":280,"pro":4000 ,"premium":25000},
   SCHEDULER_COMMANDS=("/write","/arxiv","/resume","/common_topic","/github"), ScheduleEntry(hour: datetime.time, post: str) (an item of Settings.scheduler)
 
@@ -94,7 +94,11 @@ after the request may have been processed; error bodies are truncated and redact
 mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root options go BEFORE the command
   auth <x|linkedin> [--no-browser]         authorize an account (browser; loopback callback server)
   post TEXT [--file F] [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
-            [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT]   (media and generate-image are exclusive)
+            [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT] [--fit]   (media and generate-image are exclusive)
+            --fit: shorten with the LLM (fitting.fit_text_sync, 3 attempts, links kept, none moved) the text of each platform that is over ITS limit; fitting
+            platforms keep the original, so platforms may send different texts (grouped by final text); stderr note per fitted platform "x: 312 -> 278/280"
+            (--json stdout stays pure; the fitted text is printed too: stderr on a real send, stdout on --dry-run, not with --json, which sends nothing); LLM cannot shorten it: same ValidationError, exit 2, nothing sent.
+            Without --fit an over-limit text fails with the same error plus "pass --fit to shorten it with the LLM".
   thread TEXT                              split a long text into an X thread
   preview TEXT                             formatted text, weighted length and problems per platform, no network
   chat [--yes|-y]                          LLM chat: free text is plain conversation (NEVER drafts or starts a pipeline); /write SUBJECT drafts posts; publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler; answering an HH:MM to "Publish N posts?" saves the posts for later instead):
@@ -109,7 +113,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
         /thread [on|off]                   draft the X post as a thread (x_thread_prompt) instead of one post (x_prompt)
         /image PATH | gen [prompt] | off   attach a file or a generated image   /help   /quit (or /exit)
         a leading backslash works too (\arxiv = /arxiv); invalid arguments print "usage: ..." and run nothing; an unknown command prints a hint
-  scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]   the same as /scheduler in chat (DAYS 1..31, today included; drafts and SAVES what the
+  scheduler DAYS [--dry-run] [--yes|-y] [--thread] [--input|-i FILE]   the same as /scheduler in chat (DAYS 1..31, today included; appended after the last post already waiting on disk, never before or at its time; drafts and SAVES what the
                                            `scheduler` setting lists, nothing waits and nothing is published; --input FILE = a JSON file in the same format, used INSTEAD of the setting; unreadable file,
                                            invalid JSON/entry or an empty list = one error line, exit 2; /scheduler in chat has no file option): see <scheduler_pipeline>. NOT `schedule`, the queue below
   status                                   authorization + account per platform, mediaguru/pyllmrouter versions,
@@ -126,13 +130,22 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
                                            (0 when every post went out or nothing was due, 1 when one failed or only partly went out). One "OK|FAILED  SUBJECT  (platforms)  [error]  [warning]" line per post,
                                            then "    platform: error" per failed platform; every round (and --once) also warns about stale <id>.running files. Needs
                                            the platforms authorized, not the LLM. Commands are registered with underscores: `scheduled_list`, `run_scheduler`
+  review [ID ...] [--dry]                  re-check the saved posts (ScheduledStore.pending, or just the given ids; an unknown id is exit 2) against the current prompts and limits with
+                                           pipelines.review.review_all and fix them in place (every original kept as scheduled/<id>.bak-<YYYYmmddTHHMMSS>[-N], never overwritten;
+                                           only a text change is written; a fix that changes a link, turns a single X post into a thread or does not fit is refused: unchanged;
+                                           an empty model reply is an error). Table "Reviewed posts": When, Subject, Result (ok|fixed|would fix [--dry]|unchanged|error), Changes
+                                           (changed drafts; detail), caption "N reviewed · N fixed|would fix · N unchanged · N errors"; --json: [{id, when, subject, status, applied,
+                                           changes, detail, drafts (reviewed, Draft.to_dict), previous (saved, Draft.to_dict)}]; a fixed post already due gets detail "due now:
+                                           run_scheduler may still publish the old text if it already loaded this post"; warns about stale <id>.running; Ctrl+C prints
+                                           "stopped: N reviewed, N fixed" and exits 130; exit 1 when a post errors; progress for each post is printed to stderr as it is reviewed
+                                           ("[i/n] status  subject · changes · seconds", a spinner too on a terminal; --json stdout stays pure JSON); needs the LLM
   serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
   config show (also: mediaguru/pyllmrouter versions, LLM and image provider/model) | config init [--path config.toml]         (init never overwrites)
   init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the
                                            review), [llm] options; backups *.bak-<timestamp>; asks before saving
   doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
                                            server host/API key, .env git-ignore, pyllmrouter providers; exit 1 on errors
-`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
+`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
 </cli>
 
 <rest_api>
@@ -172,6 +185,8 @@ data_dir holds: tokens.json, queue.json (schedule queue), history.jsonl, images/
        linkedin_prompt x_prompt        style instructions (limits are appended by code and cannot be removed)
        proofreader (bool)              true: an adversarial reviewer critiques the first drafts, then the author revises them (below)
        proofreader_prompt              the reviewer's persona (default: quantitative-journal associate editor + cynical risk manager)
+       translator (bool)               true: with 2+ languages, a translation editor critiques each localized post, then the author revises (below)
+       translator_prompt               the translation editor's persona (default: native fluency + localization + terminological rigor)
        common_topics                   string of topics separated by ";" (a TOML list of strings also works; e.g. "market risk;portfolio construction"): `/common_topic` and the scheduler pick one at random
        x_thread_prompt                 style instructions used instead of x_prompt when the X post is a THREAD
        x_tier                          "free" (280) | "pro" (4000) | "premium" (25000)
@@ -205,6 +220,9 @@ Authorize: begin_auth -> state (+ PKCE verifier for X) -> browser -> redirect to
   `mediaguru auth` runs a one-shot loopback callback server (or reuses `serve api` when X/LINKEDIN_AUTHORIZED_REDIRECT_URL forces a path).
 Publish: validate every post (no network) -> fresh token (one refresh + retry on 401) -> concurrent platform publish -> history entry.
   `post`/`/publish` group platforms that end up with the same text, preflight-validate every group, then send.
+Fit: over-limit drafts are shortened with the LLM, never truncated (fitting.fit_drafts: 3 attempts; the same links (scheme-less ones as X sees them too, platforms.x.x_links; a case change in a bare domain also counts as a change; a bare domain whose TLD is outside _TLDS is not seen as a link), no new @mention (mentions may be dropped, never added, full-width U+FF20 included: NFKC, and no more @ characters than the original) and thread size verified; the post is given to the model as data; a draft that cannot be fitted
+  stays as it was and fails as before). Hooks: DraftSession.adraft, publish_drafts (run_scheduler fits first and keeps the fitted text if the pre-flight or a send fails: no new LLM call on retry; done/<id>.json holds the sent text, the saved one as fitted_from when shortened), _save_for_later, review; chat /post never fits. A hopeless saved post is retried every
+  run_scheduler round (up to 3 LLM attempts each). Typed text only with `post --fit` (fit_text_sync per platform, no finish step).
 Threads: adraft(instruction, thread=True) asks for the X block as tweets separated by a line holding only `---`
   (x_thread_prompt, every tweet within the X limit on its own); Draft.parts holds the tweets, Draft.length is the longest
   one; publish with MediaGuru.post_thread(parts). LinkedIn stays one post. Images are not attached to threads.
@@ -215,6 +233,10 @@ Proofreader ([llm] proofreader = true; applies to chat, POST /draft, MCP draft_p
   the drafting chat ("revise, fix every valid point, send ALL posts again") and the revision is parsed, validated and shortened like
   any draft. First drafts are kept when nobody finds anything, a reviewer/revision fails (ConfigError/ValidationError), or the
   revision no longer fits while the first drafts did. One round per adraft() turn; costs 1 + platforms extra LLM calls.
+Translation reviewer ([llm] translator = true, needs 2+ languages; runs after the proofreader, same safeguards): one fresh chat per
+  localized post (every language but the first, per platform; system prompt = translator_prompt or the built-in persona + target and
+  original language + platform limit + the numbered-list-or-NO ISSUES rule) compares it with the primary-language original. Findings go
+  back to the drafting chat ("revise only the localized posts, send ALL posts again"). Costs 1 + (languages - 1) x platforms LLM calls.
 Drafting: DraftSession.adraft(instruction) -> one LLM call returns ===LINKEDIN[:lang]=== / ===X[:lang]=== blocks (+ ===IMAGE===
   when `[llm] image`) -> parse_reply -> Platform.validate each draft -> over-limit drafts get ONE shorten request -> still too
   long: flagged in Draft.problems (never truncated); ensure_valid() raises ValidationError listing them (REST/MCP);
@@ -353,11 +375,10 @@ Layout under <data_dir>/scheduled/:
   <id>.running       claimed by a runner (the file is RENAMED from .json: atomic, so two runners never publish the same post)
   done/<id>.json     finished: the post plus ok, results (one PostResult.to_dict() per platform and draft), error, warning (null when none), finished
   images/<id>.<ext>  the saved copy of the image (kept after publishing)
-Publishing: mediaguru.pipelines.scheduled_runner.run_due(mg, store, *, now=datetime.now) -> list[DueResult(post, results, error, warning)] .ok: for every due post, oldest first: claim, publish_drafts(mg, drafts, image=PostImage(path, alt))
-(the same publisher as /post: every platform and language on its own, a failure never stops the others; a saved image that is gone = published without it, with a warning), finish. A MediaGuruError or any other exception becomes
+Publishing: mediaguru.pipelines.scheduled_runner.run_due(mg, store, *, now=datetime.now) -> list[DueResult(post, results, error, warning, remaining)] .ok: for every due post, oldest first: claim, publish_drafts(mg, drafts, image=PostImage(path, alt))
+(the same publisher as /post: every platform and language on its own, a failure never stops the others; a saved image that is gone = published without it, with a warning), finish. A draft counts as published when any of its results is ok; the drafts without a confirmed publication (DueResult.remaining) stay saved: store.release(post, drafts, results, error) rewrites <id>.json with only those drafts (same time, earlier results kept under "sent", failure under "last_error"), so the next round retries only them (LinkedIn worked, X failed: only X is retried). A MediaGuruError from the pre-flight validation sent nothing, so every draft stays; a thread that stopped half way is not retried. Any other exception becomes
 DueResult.error (a crash adds "some platforms may already have been posted: check the accounts"); error and warning are written to done/. An interruption during a publish
-(KeyboardInterrupt, asyncio.CancelledError) finishes that post with ok false and error "interrupted; may or may not have been posted" (best effort) and propagates. Rule: a post is due when its time is EARLIER THAN OR EQUAL TO now; an overdue post (runner down, machine asleep) is still published, never dropped. A claimed post is NEVER published twice: a failed or partly failed post is
-recorded in done/ (ok false) and not retried, a `.running` left by a killed process is not picked up again (at-most-once: a duplicate public post is worse than a missed one) but is reported after an hour by scheduled_list and each
+(KeyboardInterrupt, asyncio.CancelledError) finishes that post with ok false and error "interrupted; may or may not have been posted" (best effort) and propagates. Rule: a post is due when its time is EARLIER THAN OR EQUAL TO now; an overdue post (runner down, machine asleep) is still published, never dropped. A claimed post is NEVER published twice, and a post is removed from the waiting list only when its publication is confirmed; only a post of unknown outcome (a crash mid-send) is recorded in done/ (ok false) and not retried, a `.running` left by a killed process is not picked up again (at-most-once: a duplicate public post is worse than a missed one) but is reported after an hour by scheduled_list and each
 run_scheduler round ("check the account, then delete it, or rename it back to <id>.json to retry"); check done/ and the history, re-save by hand if it did not go out.
 run_forever(mg, store, *, interval=CHECK_SECONDS=600.0, now, sleep, on_round, rounds=None): run_due every 10 minutes until cancelled; a failing round is logged and the loop goes on. CLI: `mediaguru run_scheduler [--once]`, `mediaguru scheduled_list`.
 </scheduled_posts>

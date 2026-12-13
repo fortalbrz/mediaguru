@@ -1,8 +1,9 @@
-:: Se usar ambiente virtual (venv / uv), aponte direto para o pythonw.exe dele:
-:: call %~dp0.venv/Scripts/activate
-:: start "" "%~dp0.venv\Scripts\pythonw.exe" -m mediaguru scheduler 7 --yes
+@echo off
+cd /d "%~dp0"
 
-:: Caso use o Python global do sistema, substitua a linha acima por:
-start "%PYTHON_PATH%/python.exew" -m mediaguru scheduler 7 --yes
+:: Runs "mediaguru run_scheduler" without a console window, using the project's virtual environment.
+:: Extra arguments are passed through (e.g. run_scheduler.cmd --once).
+:: The empty "" is the window title that "start" requires when the program path is quoted.
+start "media guru weekly scheduler" "%~dp0.venv\Scripts\pythonw.exe" -m mediaguru scheduler 7 --yes
 
 exit /b 0

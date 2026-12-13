@@ -182,6 +182,8 @@ languages = ["pt-BR", "en-US"]     # one post per language and platform; the fir
 # common_topics = "market risk;portfolio construction"   # topics for `/common_topic` in chat, separated by ";"
 proofreader = false                # true: an adversarial reviewer critiques the first drafts, then the drafts are revised
 # proofreader_prompt = "..."       # the reviewer's persona (default: quantitative-journal editor + cynical risk manager)
+translator = false                 # true: with 2+ languages, a translation editor critiques each localized post, then the drafts are revised
+# translator_prompt = "..."        # the translation editor's persona (default: native-fluency, localization and terminology editor)
 x_tier = "free"                    # "free" (280 characters), "pro" (4000 characters) or "premium" (25000)
 image = false                      # true: the LLM also writes an image prompt; `mediaguru chat` generates it
 # image_provider = "gemini"        # pyllmrouter image provider: gemini, openai, antigravity, claude, codex, diffusers
@@ -232,6 +234,9 @@ class Settings:
         proofreader: Whether an adversarial reviewer critiques the first drafts and the drafting agent revises them
             (``[llm] proofreader``).
         proofreader_prompt: Persona/instructions of that reviewer (None: the built-in quantitative-journal editor).
+        translator: Whether, with 2+ languages, a translation editor critiques each localized post against the primary
+            one and the drafting agent revises them (``[llm] translator``).
+        translator_prompt: Persona/instructions of that editor (None: the built-in translation editor).
         common_topics: Topics ``/common_topic`` picks from at random (``[llm] common_topics``, ``";"``-separated).
         scheduler: What ``/scheduler DAYS`` posts, and when each day (``scheduler``, a JSON list), in time order.
         x_tier: ``"free"`` (280), ``"pro"`` (4000) or ``"premium"`` (25000) X characters.
@@ -266,6 +271,8 @@ class Settings:
     scheduler: tuple[ScheduleEntry, ...] = ()
     proofreader: bool = False
     proofreader_prompt: str | None = None
+    translator: bool = False
+    translator_prompt: str | None = None
     x_tier: str = "free"
     create_image: bool = False
     image_provider: str | None = None
@@ -473,6 +480,7 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
     if not (isinstance(summary_chars, int) and not isinstance(summary_chars, bool) and 500 <= summary_chars <= 20000):  # noqa: PLR2004
         raise ConfigError("[arxiv] summary_chars must be an integer from 500 to 20000")  # noqa: TRY003
     image, proofreader = _flag(llm, "image"), _flag(llm, "proofreader")
+    translator = _flag(llm, "translator")
     host = str(server.get("host", "127.0.0.1"))
     port = int(server.get("port", 8083))
     platforms = tuple(dict.fromkeys(raw.get("platforms", PLATFORMS)))
@@ -503,6 +511,8 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
         scheduler=scheduler,
         proofreader=proofreader,
         proofreader_prompt=str(llm["proofreader_prompt"]) if llm.get("proofreader_prompt") else None,
+        translator=translator,
+        translator_prompt=str(llm["translator_prompt"]) if llm.get("translator_prompt") else None,
         x_tier=x_tier,
         create_image=image,
         image_provider=str(llm["image_provider"]) if llm.get("image_provider") else None,

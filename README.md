@@ -222,12 +222,13 @@ mediaguru init [--env-file F] [--dry-run]   # guided setup: platforms, credentia
 mediaguru doctor [--fix] [--env-file F]     # diagnose config, credentials, authorization, servers, LLM; --fix repairs
 mediaguru auth <x|linkedin> [--no-browser]
 mediaguru post TEXT [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
-                    [--file PATH] [--markdown|--plain] [--dry-run] [--generate-image PROMPT]
+                    [--file PATH] [--markdown|--plain] [--dry-run] [--generate-image PROMPT] [--fit]
 mediaguru thread TEXT            # split a long text into an X thread
 mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X posts and publishes them on request
 mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # draft and SAVE what the `scheduler` setting (or the JSON FILE, instead of it) lists, at its hours, for DAYS days (1-31)
 mediaguru scheduled_list         # the saved posts that wait: when, subject, image (--json: id, when, subject, image)
 mediaguru run_scheduler [--once] # publish the saved posts when their time comes (checks every 10 minutes, Ctrl+C stops)
+mediaguru review [ID ...] [--dry] # check the saved posts against the current prompts and limits, fix them in place (every original kept as scheduled/<id>.bak-<timestamp>); --dry writes nothing; progress for each post is printed to stderr as it is reviewed; --json shows the reviewed text (drafts) and the saved one (previous); exit 1 when a post errors
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
 mediaguru status                 # colour-coded authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID
@@ -247,7 +248,7 @@ image providers are usable. It exits 1 on errors; `--fix` repairs what it can (u
 `mediaguru --version` prints the version from `pyproject.toml`.
 
 `--json` and `--config` are **root options**: write `mediaguru --json post "Hi" --plain` or
-`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history`, `scheduled_list` style commands only (the ones that print a report or a list), not to `chat`, `scheduler` or `run_scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list and run_scheduler list and publish the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. Markdown is converted by default;
+`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history`, `scheduled_list` style commands only (the ones that print a report or a list), not to `chat`, `scheduler` or `run_scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. Markdown is converted by default;
 `--plain` sends the text as typed. `schedule add` queues one job per distinct platform text. `mediaguru scheduler` is a different
 feature (generated posts saved on disk and published by `run_scheduler`, see [Scheduled posts](#scheduled-posts-scheduler-schedule-scheduled_list-run_scheduler)); `arxiv`, `resume` and
 `common_topic` have no command of their own: they are chat commands (and can be scheduled).
@@ -304,6 +305,7 @@ Settings in the `[llm]` section of `config.toml`:
 | `x_prompt` | style instructions for a regular X post | built-in informal prompt |
 | `x_thread_prompt` | style instructions for an X thread (`/thread` in the chat, `"thread": true` in REST/MCP) | built-in thread prompt |
 | `x_tier` | `"free"` (280 characters), `"pro"` (4000 characters) or `"premium"` (25000) | `"free"` |
+| `translator`, `translator_prompt` | `true`: with 2+ languages, a translation editor critiques each localized post against the primary one (see [Translation reviewer](#translation-reviewer)); the prompt sets its persona | `false`, built-in persona |
 | `proofreader`, `proofreader_prompt` | `true`: an adversarial reviewer critiques the drafts first (see [Proofreader](#proofreader-adversarial-review)); the prompt sets the reviewer's persona | `false`, built-in persona |
 | `common_topics` | topics for `/common_topic`, one string separated by `;` (see [Random topic post](#random-topic-post-common_topic)) | none |
 | `image` | `true`: the LLM also writes an image prompt for the posts and `mediaguru chat` generates the picture with it (see [Images](#images)) | `false` |
@@ -321,6 +323,13 @@ explicit argument and therefore wins over the environment. Executable paths and 
 The limits are always enforced: LinkedIn 3000 characters, X by tier (emoji count as 2 on X). They are appended to the
 prompt by code, so a custom prompt cannot remove them. A post that is too long is sent back to the LLM once to be
 shortened; if it is still too long it is flagged and cannot be published (text is never cut).
+Posts that are over their limit are also shortened automatically with the LLM (up to 3 attempts, links kept exactly) when they are
+drafted, published (the pipelines and `run_scheduler`; chat `/post` never fits: it refuses a draft that still has problems), saved for later and checked by `mediaguru review`; a post that cannot be
+fitted stays as it was and fails as before. `run_scheduler` fits first and keeps the fitted text when a pre-flight check or a send fails, so a retry makes no new LLM call; the `done/` record holds the text that was sent, with the saved text as `fitted_from` when it was shortened; a hopeless saved post is tried again at each round (up to 3 LLM attempts each time). A shortened text is accepted only with exactly the same links (scheme-less ones such as `example.com/x` included; a case change in a bare domain also counts as a change) and no new `@mention`: a fitted text may drop mentions but never add any, full-width `＠` included. A bare domain with a TLD outside X's list is not seen as a link (X does not link it either), so it is not checked. Ctrl+C while a scheduled post is being fitted puts it back to pending untouched.
+Typed text is shortened only on request: `mediaguru post "..." --fit` shortens, per platform, the text of each platform that is over *its*
+limit (the others keep your text, so X and LinkedIn may get different texts), prints `x: 312 -> 278/280` per shortened platform on stderr
+(`--json` stdout stays pure; the fitted text is also printed, on stderr when it is really sent; `--dry-run` shows it, not with `--json`, and sends nothing) and does not move your links. Without `--fit` an over-limit text
+is refused with the hint `pass --fit to shorten it with the LLM`; if the LLM cannot shorten it the same error stays and nothing is sent.
 With two languages you get four posts, so one account receives several posts in a row.
 
 ### Proofreader (adversarial review)
@@ -332,6 +341,16 @@ mathematical veracity and the viability of any code. Its findings go back to the
 Set `proofreader_prompt` to change the critic's persona. If the critic finds nothing, is unavailable, or the revision no longer fits
 the limits, you get the first draft. It costs extra LLM calls (one per platform plus the revision) and applies everywhere drafts are
 made: `mediaguru chat`, `POST /draft`, MCP `draft_post`, `/arxiv`, `/resume` and `/common_topic`.
+
+### Translation reviewer
+
+`translator = true` in `[llm]` (with two or more `languages`) adds a second reviewer after the proofreader: a high-level editor
+and adapter of translations compares each localized post with the primary-language original and flags calques and rigid
+syntax, idioms and local conventions (dates, separators, units, tone) that were not adapted, technical terms that were translated
+generically (it keeps industry-standard English such as "overfitting", or pairs the local term with the original on first use, e.g.
+"reversão à média (mean reversion)"), numbers, formulas or claims that changed meaning, and inconsistent terminology. Its findings go
+back to the model that wrote the posts, which revises only the localized ones. Set `translator_prompt` to change its persona. Same
+safeguards as the proofreader; it costs one extra call per localized post plus the revision.
 
 ### Images
 
@@ -455,7 +474,9 @@ $ mediaguru run_scheduler     # publish the saved posts when due; leave it runni
 Four ways to save a post, all into `<data_dir>/scheduled/`:
 
 - `/scheduler [dry] DAYS` and `mediaguru scheduler DAYS`: every entry of the `scheduler` setting for each of the next DAYS days,
-  **today included** (`1` = today only); entries of today whose hour has passed are skipped. Times are the machine's local time.
+  **today included** (`1` = today only); entries of today whose hour has passed are skipped. New posts are **appended**: nothing is planned at or before the time of the
+  last post already waiting on disk (see `scheduled_list`), so running it again continues after that post (the days are counted from its
+  day, or from the next one when none of its entries is left) and never doubles a slot. Times are the machine's local time.
   All the LLM and image calls happen now, not spread over the days.
 - `/schedule [x|linkedin] [lang ...] HH:MM` in the chat: the drafts of the last `/write` (or those matching the filters) for the next
   HH:MM (today if still ahead, otherwise tomorrow). Not a publish: nothing is sent. It prints
@@ -511,8 +532,11 @@ On disk, under `<data_dir>/scheduled/`:
 | `done/<id>.json` | finished: the post plus `ok`, one result per platform, `error` and `warning` (null when none) and when it finished |
 | `images/<id>.<ext>` | the saved copy of the image (kept after publishing; delete old copies by hand if you want the space back) |
 
-A claimed post is **never published twice**: a failed or partly failed post is recorded in `done/` and not retried (check `done/` and the
-history, then re-save by hand if it did not go out). If Ctrl+C stops `run_scheduler` in the middle of a publish, that post is recorded in
+A post is removed from the waiting posts **only when its publication is confirmed**. If it reached one platform and failed on the other
+(say LinkedIn worked and X did not), it stays saved with just the failed drafts and `run_scheduler` retries those every 10 minutes until they
+go out; the platform that worked is never posted again. The finished post, with every attempt, ends in `done/`. A thread that stopped half
+way is not sent again (that would repeat its first tweets). A post whose outcome is unknown is **not** retried, because it may already be
+public: a crash in the middle of sending is recorded in `done/` with `ok: false`. If Ctrl+C stops `run_scheduler` in the middle of a publish, that post is recorded in
 `done/` with `ok: false` and the error `interrupted; may or may not have been posted`, and not published again. A `<id>.running` file left
 behind (the process was killed, or `done/` could not be written) is not picked up again either: `scheduled_list` and every
 `run_scheduler` round warn about one older than an hour; check the account, then delete the file, or rename it back to `<id>.json` to

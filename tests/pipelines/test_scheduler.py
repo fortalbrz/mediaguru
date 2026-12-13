@@ -176,6 +176,44 @@ def test_two_entries_at_the_same_time_are_both_kept(tmp_path: Path) -> None:
     assert [p.post for p in svc.plan(1)] == ["/arxiv", "/common_topic"]
 
 
+def test_plan_appends_after_the_last_waiting_post(tmp_path: Path) -> None:
+    svc, store, _ = make(tmp_path)
+    store.add(datetime(2026, 12, 11, 7, 0), "waiting", drafts_about("w"))
+    store.add(datetime(2026, 12, 10, 19, 0), "earlier", drafts_about("e"))
+    assert svc.plan(1) == [
+        ScheduledPost(datetime(2026, 12, 11, 16, 0), "/common_topic"),
+        ScheduledPost(datetime(2026, 12, 11, 19, 0), "/arxiv"),
+    ]  # day 1 is the day of the last waiting post; its 07:00 slot is taken, today is not planned again
+
+
+def test_plan_starts_on_the_next_day_when_the_last_waiting_post_used_up_its_day(tmp_path: Path) -> None:
+    svc, store, _ = make(tmp_path)
+    store.add(datetime(2026, 12, 11, 19, 0), "waiting", drafts_about("w"))
+    plan = svc.plan(2)
+    assert [p.when for p in plan][:3] == [
+        datetime(2026, 12, 12, 7, 0),
+        datetime(2026, 12, 12, 16, 0),
+        datetime(2026, 12, 12, 19, 0),
+    ]
+    assert len(plan) == 6
+
+
+def test_running_the_scheduler_twice_never_doubles_a_slot(tmp_path: Path) -> None:
+    svc, store, _ = make(tmp_path)
+    for _ in range(2):
+        for item in svc.plan(2):
+            store.add(item.when, item.post, drafts_about(item.post))
+    times = [p.when for p in store.pending()]
+    assert len(times) == len(set(times)) == 2 + 3 + 3 + 3  # 10 Dec (2) + 11 Dec (3) + 12 Dec (3) + 13 Dec (3)
+    assert times == sorted(times)
+
+
+def test_overdue_waiting_posts_do_not_move_the_plan(tmp_path: Path) -> None:
+    svc, store, _ = make(tmp_path)
+    store.add(datetime(2026, 12, 9, 7, 0), "overdue", drafts_about("o"))
+    assert [p.when for p in svc.plan(1)] == [datetime(2026, 12, 10, 16, 0), datetime(2026, 12, 10, 19, 0)]
+
+
 @pytest.mark.parametrize("days", [0, -1, MAX_DAYS + 1, True, 1.5, "2"])
 def test_plan_rejects_a_bad_number_of_days(tmp_path: Path, days: Any) -> None:
     svc, _, _ = make(tmp_path)

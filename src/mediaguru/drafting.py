@@ -15,7 +15,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from mediaguru.config import LINKEDIN_LIMIT, Settings
 from mediaguru.errors import ConfigError, ValidationError
@@ -108,6 +108,63 @@ _PROOFREADER_FORMAT = (
     "item names the exact defective claim and the concrete fix. If nothing is wrong, reply with exactly: NO ISSUES"  # noqa: E501
 )
 NO_ISSUES = "NO ISSUES"
+DEFAULT_TRANSLATOR_PROMPT = (
+    "You are a high-level editor and adapter of translations: you turn translated text into content that is fluid, "  # noqa: E501
+    "natural and culturally appropriate for the target language, without losing technical rigor in technology, "  # noqa: E501
+    "trading, quantitative modeling and finance. You are given a post in its original language and its version in "  # noqa: E501
+    "the target language. Check: (1) native-level fluency: rigid syntax, literal translations and calques (false "  # noqa: E501
+    "cognates, grammar imported from the source language) that make it read as translated instead of written by a "  # noqa: E501
+    "native expert; (2) cultural localization: idioms, metaphors, examples and references that mean nothing to the "  # noqa: E501
+    "target audience, and local conventions (date formats, decimal and thousands separators, units, currency, tone "  # noqa: E501
+    "of voice); (3) terminological rigor: generic translations that distort the concept. Keep a term in English "  # noqa: E501
+    "when that is the industry standard in the target language (e.g. keep 'overfitting' in Portuguese, avoid "  # noqa: E501
+    "'sobreajuste' outside strictly academic contexts), or give the local term with the original in parentheses on "  # noqa: E501
+    "first use (e.g. 'reversão à média (mean reversion)', 'livro de ofertas (order book)'); (4) conceptual "  # noqa: E501
+    "fidelity: formulas, numbers, metrics, models and financial jargon must keep their original meaning, and no "  # noqa: E501
+    "claim may be added or dropped; (5) style: cohesion, rhythm and vocabulary suited to the readers (quantitative "  # noqa: E501
+    "analysts, developers, portfolio managers); (6) consistency: the same technical term is translated or kept the "  # noqa: E501
+    "same way throughout. Be specific and never flattering."
+)
+_TRANSLATOR_FORMAT = (
+    "Do NOT rewrite the post. Reply with a short numbered list (at most 8 items, under 1500 characters in all): each "  # noqa: E501
+    "item quotes the exact defective passage of the target-language version and gives the concrete replacement. If "  # noqa: E501
+    f"nothing is wrong, reply with exactly: {NO_ISSUES}"
+)
+REVIEW_INSTRUCTION = (
+    "Review the saved posts below. Check each one against your system instructions: the style of its platform, the "
+    "character limits, the language and its localization, the link at the end of the post before the hashtags, and "
+    f"the emoji and hashtag rules. If every post complies, reply with exactly: {NO_ISSUES}. Otherwise reply with ALL "
+    "the posts again, changing only what does not comply and keeping the facts, the language and the meaning."
+)
+
+
+def _render(draft: Draft) -> str:
+    """A draft as a reviewer reads it: a thread as numbered tweets, anything else as is."""
+    if draft.thread:
+        return "\n".join(f"[tweet {i}] {t}" for i, t in enumerate(draft.parts, 1))
+    return draft.text
+
+
+def _links(text: str) -> set[str]:
+    """The links of a post, without the punctuation glued to them."""
+    return {trim_url(m.group()) for m in _URL.finditer(text)}
+
+
+def _unsafe_fix(saved: Sequence[Draft], fixed: Sequence[Draft]) -> str | None:
+    """Why a review fix must not replace ``saved`` (it is published unattended), or None when it may.
+
+    A fix is refused when any draft has problems, gains, drops or alters a link, or when a single X post gains a
+    thread separator line (it would be published with a literal ``---``).
+    """
+    for old, new in zip(saved, fixed, strict=True):
+        label = f"{new.platform}{f'/{new.language}' if new.language else ''}"
+        if new.problems:
+            return f"{label}: {'; '.join(new.problems)}"
+        if _links(old.text) != _links(new.text):
+            return f"{label}: the links changed"
+        if new.platform == "x" and not old.thread and _SEPARATOR.search(new.text):
+            return f"{label}: a single post became a thread"
+    return None
 
 
 class ChatLike(Protocol):
@@ -163,6 +220,22 @@ class Draft:
             "problems": list(self.problems),
             "parts": list(self.parts),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewOutcome:
+    """What :meth:`DraftSession.areview` found.
+
+    Attributes:
+        drafts: The posts after the review (see ``verdict``).
+        verdict: ``no_issues`` (the model found nothing; ``drafts`` are the remeasured originals), ``fixed`` (the
+            model's corrections, every one publishable with exactly its original links) or ``discarded`` (the
+            corrections have problems, changed a link or turned a single X post into a thread; ``drafts`` are the
+            remeasured originals).
+    """
+
+    drafts: list[Draft]
+    verdict: Literal["no_issues", "fixed", "discarded"]
 
 
 def default_chat(settings: Settings) -> ChatLike:
@@ -475,7 +548,8 @@ class DraftSession:
             thread: Draft the X post as a thread (``[llm] x_thread_prompt``) instead of one post (``x_prompt``).
 
         Returns:
-            One draft per platform and language; over-limit ones are shortened once, then flagged, never cut.
+            One draft per platform and language; over-limit ones are shortened (by the author, then by the shared fit
+            step of :mod:`mediaguru.fitting`), and flagged when that fails, never cut.
 
         Raises:
             ValidationError: Empty instruction or a model reply that does not follow the format.
@@ -489,7 +563,78 @@ class DraftSession:
         drafts = await self._fit(chat, reply)
         if self.settings.proofreader:
             drafts = await self._proofread(chat, drafts)
+        if self.settings.translator and len(self.settings.languages) > 1:
+            drafts = await self._translate_review(chat, drafts)
+        if any(not d.ok for d in drafts):
+            from mediaguru.fitting import fit_drafts  # noqa: PLC0415  (fitting imports this module)
+
+            drafts = list((await fit_drafts(self.settings, drafts, chat_factory=self._factory)).drafts)
         return drafts
+
+    def remeasure(self, drafts: Sequence[Draft]) -> list[Draft]:
+        """Rebuild saved drafts with the current limits, link placement and validation (no LLM).
+
+        Args:
+            drafts: Drafts as they were saved (a thread keeps its ``---`` separated text).
+
+        Returns:
+            One fresh draft per input, in the same order.
+        """
+        self._thread = any(d.thread for d in drafts)
+        return self._draft([(d.platform, d.language, d.text) for d in drafts])
+
+    async def areview(self, drafts: Sequence[Draft]) -> ReviewOutcome:
+        """Check saved drafts against the current system prompt with one chat turn, and fix them if they do not comply.
+
+        The model is asked for exactly the posts given (their own platform and language slots), so a post that holds
+        only some of the platform/language combinations is reviewed as it is. The fix is published unattended later,
+        so it is discarded unless every draft is publishable (an over-limit fix is not shortened), keeps exactly its
+        own links and, for a single X post, stays a single post.
+
+        Args:
+            drafts: Drafts as they were saved.
+
+        Returns:
+            The verdict and the drafts: ``no_issues`` (the model found nothing) and ``discarded`` (the fix was
+            refused) carry the remeasured ``drafts``; ``fixed`` carries the corrected drafts, all publishable.
+            ``image_prompt`` is left as it was.
+
+        Raises:
+            ValidationError: The model reply is empty or does not follow the format.
+            ConfigError: The LLM could not be set up or the request failed.
+        """  # noqa: DOC502, E501
+        measured = self.remeasure(drafts)
+        blocks = "\n\n".join(f"{_marker(d.platform, d.language)}\n{d.text}" for d in measured)
+        known = "; ".join(
+            f"{d.platform}{f'/{d.language}' if d.language else ''}: {p}" for d in measured for p in d.problems
+        )
+        prompt = f"{REVIEW_INSTRUCTION}\n\n{blocks}\n\n"
+        if known:
+            prompt += f"Known problems: {known}\n\n"
+        wanted = ", ".join(_marker(d.platform, d.language) for d in measured)
+        x_mode = thread_rules(self.settings) if self._thread else "Every X block is a single post, not a thread."  # noqa: E501
+        prompt += f"If you change anything, reply with exactly these blocks: {wanted}. {x_mode} Otherwise reply with exactly: {NO_ISSUES}"  # noqa: E501
+        reply = (await _say(self._ask(), prompt)).strip()
+        if not reply:
+            raise ValidationError("empty model reply")  # noqa: TRY003
+        if reply.upper().rstrip(".! ") == NO_ISSUES:
+            return ReviewOutcome(measured, "no_issues")
+        found = _blocks(reply)
+        parsed: list[tuple[str, str | None, str]] = []
+        for d in measured:
+            text = found.get((d.platform, d.language))
+            label = f"{d.platform.upper()}{f' ({d.language})' if d.language else ''}"
+            if text is None:
+                raise ValidationError(f"model reply is missing the {label} post")  # noqa: TRY003
+            if not text:
+                raise ValidationError(f"model reply has an empty {label} post")  # noqa: TRY003
+            parsed.append((d.platform, d.language, text))
+        fixed = self._draft(parsed)
+        why = _unsafe_fix(drafts, fixed)
+        if why:
+            logger.warning("the review fix was discarded (%s); keeping the saved drafts", why)
+            return ReviewOutcome(measured, "discarded")
+        return ReviewOutcome(fixed, "fixed")
 
     async def _fit(self, chat: ChatLike, reply: str) -> list[Draft]:
         """Parse a model reply into drafts; over-limit ones get one shorten request, then stay flagged.
@@ -537,11 +682,7 @@ class DraftSession:
 
     async def _review(self, platform: str, drafts: Sequence[Draft]) -> str | None:
         """The reviewer's critique of one platform's drafts; None when it found nothing or could not run."""  # noqa: E501
-        body = "\n\n".join(
-            f"--- {d.language or 'post'} ---\n"
-            + ("\n".join(f"[tweet {i}] {t}" for i, t in enumerate(d.parts, 1)) if d.thread else d.text)  # noqa: E501
-            for d in drafts
-        )
+        body = "\n\n".join(f"--- {d.language or 'post'} ---\n{_render(d)}" for d in drafts)
         try:
             chat = (self._factory or default_chat)(self.settings)
             chat.set_system_message(self._reviewer_system(platform))
@@ -575,6 +716,89 @@ class DraftSession:
             "keep what is sound, keep the style, the language(s) and the limits, and do not mention the review. "  # noqa: E501
             f"Send ALL posts again. {self._reminder()}"
         )
+        return await self._revise(chat, drafts, prompt)
+
+    def _translator_system(self, platform: str, language: str) -> str:
+        """The translation reviewer's system prompt: persona, the target language and platform, the limit, the format.
+
+        The limit paragraph is appended by code, so it holds whatever ``translator_prompt`` says.
+        """  # noqa: E501
+        s = self.settings
+        limit = _limits(s)[platform]
+        if platform == "x":
+            counting = " On X an emoji counts as 2 characters and any URL as 23."
+            if self._thread:
+                counting += f" The X post is a thread: the limit of {limit} applies to EACH tweet on its own."
+        else:
+            counting = ""
+        return (
+            f"{s.translator_prompt or DEFAULT_TRANSLATOR_PROMPT}\n\nThe target language is {language}; the original "
+            f"language is {s.languages[0]}. The post is for {'LinkedIn' if platform == 'linkedin' else 'X'}.\n\n"
+            f"HARD LIMIT, never exceeded: {limit} characters.{counting} Every replacement you propose must keep the "
+            "whole post within the limit: a fix that would make it longer than the limit must be shortened or "
+            f"omitted.\n\n{_TRANSLATOR_FORMAT}"
+        )
+
+    async def _review_translation(self, original: Draft, localized: Draft) -> str | None:
+        """The translation reviewer's critique of one localized post; None when it found nothing or could not run."""  # noqa: E501
+        try:
+            chat = (self._factory or default_chat)(self.settings)
+            chat.set_system_message(self._translator_system(localized.platform, localized.language or ""))
+            prompt = (
+                f"Original ({original.language}) [{original.length} of {original.limit} characters]:\n"
+                f"{_render(original)}\n\n"
+                f"Version to review ({localized.language}) [{localized.length} of {localized.limit} characters]:\n"
+                f"{_render(localized)}"
+            )
+            critique = (await _say(chat, prompt)).strip()
+        except ConfigError:
+            logger.warning(
+                "the translator reviewer is unavailable for %s/%s; keeping the drafts",
+                localized.platform,
+                localized.language,
+            )
+            return None
+        if not critique or critique.upper().rstrip(".! ") == NO_ISSUES:
+            return None
+        return critique
+
+    async def _translate_review(self, chat: ChatLike, drafts: list[Draft]) -> list[Draft]:
+        """One translation review round: critique every localized post against the primary-language one, then revise.
+
+        Same safeguards as :meth:`_proofread`: the drafts are kept when nothing is found, when the reviewer or the
+        revision fails, or when the revision no longer fits the platform limits while the drafts did.
+        """  # noqa: E501
+        primary = self.settings.languages[0]
+        originals = {d.platform: d for d in drafts if d.language == primary}
+        pairs = [(originals[d.platform], d) for d in drafts if d.language != primary and d.platform in originals]
+        critiques = await asyncio.gather(*(self._review_translation(o, d) for o, d in pairs))
+        notes = [(d, c) for (_, d), c in zip(pairs, critiques, strict=True) if c]
+        if not notes:
+            logger.info("translator reviewer: no issues found")
+            return drafts
+        logger.info("translator reviewer: issues found in %d post(s); asking for a revision", len(notes))
+        review = "\n\n".join(
+            f"Critique of the {'LinkedIn' if d.platform == 'linkedin' else 'X'} {d.language} post:\n{c}"
+            for d, c in notes
+        )
+        involved = {d.platform for d, _ in notes}
+        limits = _limits(self.settings)
+        named = ", ".join(f"{'LinkedIn' if p == 'linkedin' else 'X'} {limits[p]} characters" for p in sorted(involved))
+        if "x" in involved:
+            named += "; on X an emoji counts 2 and a URL 23" + (
+                "; every tweet of a thread within the X limit" if self._thread else ""
+            )  # noqa: E501
+        prompt = (
+            f"A translation editor compared your localized posts with the {primary} originals.\n\n{review}\n\n"
+            f"Revise only the localized posts to fix every valid point, so that each reads as if a native expert "
+            f"had written it, with the technical terminology intact. Keep the {primary} originals, the facts and "
+            f"the style, and do not mention the review. Hard limits: {named}. No localized post may exceed its "
+            f"limit, so shorten a wording rather than lengthen it. Send ALL posts again. {self._reminder()}"
+        )
+        return await self._revise(chat, drafts, prompt)
+
+    async def _revise(self, chat: ChatLike, drafts: list[Draft], prompt: str) -> list[Draft]:
+        """Send a revision request to the author chat; keep ``drafts`` when the result is unusable or no longer fits."""  # noqa: E501
         previous_image = self.image_prompt
         try:
             revised = await self._fit(chat, await _say(chat, prompt))

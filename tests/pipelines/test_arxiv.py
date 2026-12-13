@@ -520,10 +520,12 @@ async def test_draft_is_a_thread_when_the_summary_does_not_fit_one_x_post(tmp_pa
 
 async def test_draft_with_an_unfittable_post_raises(tmp_path: Path) -> None:
     long = "a" * 300
-    svc, _ = service(tmp_path, FakeChat(posts_reply("li", long), posts_reply("li", long)), x_tier="free")
+    fit = FakeChat(long, long, long)  # the fit step is asked too and answers too long, three times
+    svc, _ = service(tmp_path, FakeChat(posts_reply("li", long), posts_reply("li", long)), fit, x_tier="free")
     svc.settings = settings(tmp_path, x_tier="free", arxiv_summary_chars=200)  # 280 >= 200: single X post
     with pytest.raises(ValidationError, match="x:"):
         await svc.draft(ART, "summary")
+    assert len(fit.prompts) == 3
 
 
 # -- publish ----------------------------------------------------------------------------------------------------
@@ -726,9 +728,11 @@ async def test_dry_run_thread_publish_is_validated_and_not_sent(tmp_path: Path) 
 
 async def test_the_linkedin_limit_is_enforced_in_the_pipeline(tmp_path: Path) -> None:
     too_long = f"===LINKEDIN===\n{'a' * 3100}\n===X===\nx\n"
-    svc, mg = service(tmp_path, FakeChat(too_long, too_long), x_tier="premium")
+    fit = FakeChat("a" * 3100, "a" * 3100, "a" * 3100)  # the fit step answers too long, three times
+    svc, mg = service(tmp_path, FakeChat(too_long, too_long), fit, x_tier="premium")
     with pytest.raises(ValidationError, match="linkedin"):
         await svc.draft(ART, "summary")
+    assert len(fit.prompts) == 3
     assert mg.posts == []
 
 

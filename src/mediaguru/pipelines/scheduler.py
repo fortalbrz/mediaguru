@@ -156,13 +156,18 @@ class SchedulerPost:
         self.store = store if store is not None else ScheduledStore(self.settings.data_dir)
 
     def plan(self, days: int) -> list[ScheduledPost]:
-        """The posts due in the next ``days`` days, today included, in time order.
+        """The posts of the next ``days`` days, today included, in time order, after the posts already waiting.
+
+        New posts are appended: nothing is planned at or before the time of the last post saved on disk, so running
+        the scheduler again never doubles up a slot. When the last waiting post is later than now, the days are
+        counted from its day (or from the next day when none of that day's entries is left).
 
         Args:
             days: How many days to schedule (1 = today only), from 1 to :data:`MAX_DAYS`.
 
         Returns:
-            One post per ``scheduler`` entry and day; today's entries whose time has already passed are left out.
+            One post per ``scheduler`` entry and day; entries that are not after now and after the last waiting post
+            are left out.
 
         Raises:
             ValidationError: ``days`` is not a whole number from 1 to :data:`MAX_DAYS`.
@@ -178,12 +183,16 @@ class SchedulerPost:
             )
         self._check_prerequisites()
         now = self._now()
-        first = now.date()
+        waiting = [p.when for p in self.store.pending()]
+        after = max([now, *waiting])  # entries must come after this moment
+        first = after.date() if after > now else now.date()
+        if after > now and not any(datetime.combine(first, e.hour) > after for e in self._schedule):
+            first += timedelta(days=1)  # nothing is left of the last waiting post's day
         return [
             ScheduledPost(when, entry.post)
             for offset in range(days)
             for entry in self._schedule
-            if (when := datetime.combine(first + timedelta(days=offset), entry.hour)) > now
+            if (when := datetime.combine(first + timedelta(days=offset), entry.hour)) > after
         ]
 
     def _check_prerequisites(self) -> None:

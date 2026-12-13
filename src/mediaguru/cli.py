@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
@@ -27,6 +28,7 @@ from rich import box
 from rich.console import Console, Group
 from rich.markup import escape
 from rich.panel import Panel
+from rich.status import Status
 from rich.table import Table
 from rich.text import Text
 
@@ -1903,6 +1905,50 @@ def run_scheduler(
 
 
 REVIEW_STYLES = {"ok": "green", "fixed": "cyan", "would fix": "cyan", "unchanged": "yellow", "error": "red"}
+REVIEW_ICONS = {"ok": "\u2714", "fixed": "\u2714", "would fix": "\u25cf", "unchanged": "\u25b2", "error": "\u2718"}
+
+
+class _ReviewProgress:
+    """What ``review`` shows on stderr while it works: a spinner for the post being reviewed, then one line for it.
+
+    The spinner is animated on a terminal only (rich prints nothing else for it); the result lines are always printed,
+    so a redirected stderr (or ``--json``, whose stdout stays pure JSON) still gets one line per post.
+    """
+
+    def __init__(self, *, dry: bool) -> None:
+        self.dry = dry
+        self._position = ""
+        self._began = 0.0
+        self._status: Status | None = None
+
+    def start(self, index: int, total: int, post: Any) -> None:
+        """Show the spinner for ``post`` (the ``index``-th of ``total``) and start its clock."""
+        self.stop()
+        self._position = f"[{index}/{total}]"
+        self._began = time.monotonic()
+        self._status = err.status(Text(f"{self._position} reviewing {post.subject}\u2026"))
+        self._status.start()
+
+    def finish(self, result: Any) -> None:
+        """Stop the spinner and print the permanent line of ``result`` (its reason on a second, indented line)."""
+        self.stop()
+        label = "would fix" if self.dry and result.status == "fixed" else result.status
+        style = REVIEW_STYLES[label]
+        line = Text(f"{self._position} ")
+        line.append(f"{REVIEW_ICONS[label]} {label}", style=style)
+        line.append(f"  {result.post.subject}")
+        for part in (", ".join(result.changes), f"{time.monotonic() - self._began:.1f}s"):
+            if part:
+                line.append(f" \u00b7 {part}", style="dim")
+        err.print(line, soft_wrap=True)
+        if result.detail:
+            err.print(Text(f"    {result.detail}", style=style), soft_wrap=True)
+
+    def stop(self) -> None:
+        """Remove the spinner (safe to call at any time, also twice)."""
+        if self._status is not None:
+            self._status.stop()
+            self._status = None
 
 
 @app.command("review")
@@ -1920,12 +1966,22 @@ def review(
     store = _scheduled_store(settings)
     _warn_stale(store)
     done: list[Any] = []
+    progress = _ReviewProgress(dry=dry)
+
+    def finished(result: Any) -> None:
+        done.append(result)
+        progress.finish(result)
+
     try:
-        results = asyncio.run(review_all(settings, store, tuple(ids or ()), dry=dry, on_result=done.append))
+        results = asyncio.run(
+            review_all(settings, store, tuple(ids or ()), dry=dry, on_start=progress.start, on_result=finished)
+        )
     except KeyboardInterrupt:
         fixed = sum(r.status == "fixed" for r in done)
         out.print(f"stopped: {len(done)} reviewed, {fixed} {'would fix' if dry else 'fixed'}")
         raise typer.Exit(130) from None
+    finally:
+        progress.stop()
     if _json(ctx):
         _emit(
             [

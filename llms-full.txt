@@ -133,7 +133,8 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
                                            (changed drafts; detail), caption "N reviewed · N fixed|would fix · N unchanged · N errors"; --json: [{id, when, subject, status, applied,
                                            changes, detail, drafts (reviewed, Draft.to_dict), previous (saved, Draft.to_dict)}]; a fixed post already due gets detail "due now:
                                            run_scheduler may still publish the old text if it already loaded this post"; warns about stale <id>.running; Ctrl+C prints
-                                           "stopped: N reviewed, N fixed" and exits 130; exit 1 when a post errors; needs the LLM
+                                           "stopped: N reviewed, N fixed" and exits 130; exit 1 when a post errors; progress for each post is printed to stderr as it is reviewed
+                                           ("[i/n] status  subject · changes · seconds", a spinner too on a terminal; --json stdout stays pure JSON); needs the LLM
   serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
   config show (also: mediaguru/pyllmrouter versions, LLM and image provider/model) | config init [--path config.toml]         (init never overwrites)
   init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the

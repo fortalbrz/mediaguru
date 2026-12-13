@@ -145,6 +145,7 @@ async def review_all(
     *,
     dry: bool = False,
     chat_factory: Callable[[Settings], ChatLike] | None = None,
+    on_start: Callable[[int, int, SavedPost], None] | None = None,
     on_result: Callable[[ReviewResult], None] | None = None,
 ) -> list[ReviewResult]:
     """Review the pending posts (or just ``ids``), one after the other, oldest first.
@@ -155,6 +156,8 @@ async def review_all(
         ids: Post ids to review; none means every pending post.
         dry: Only report what would change.
         chat_factory: Builds one chat per post (default: the configured LLM; tests inject a fake).
+        on_start: Called with ``(index, total, post)`` (1-based) right before each post is reviewed, before any LLM
+            call; ``total`` is the number of posts that will be reviewed (the CLI shows the progress with it).
         on_result: Called with each result as soon as its post is done (the CLI counts them on Ctrl+C).
 
     Returns:
@@ -172,7 +175,9 @@ async def review_all(
         wanted = set(ids)
         pending = [p for p in pending if p.id in wanted]
     results: list[ReviewResult] = []
-    for post in pending:
+    for index, post in enumerate(pending, start=1):
+        if on_start is not None:
+            on_start(index, len(pending), post)
         results.append(await review_post(settings, store, post, dry=dry, chat_factory=chat_factory))
         if on_result is not None:
             on_result(results[-1])

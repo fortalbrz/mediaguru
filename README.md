@@ -228,7 +228,7 @@ mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X po
 mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # draft and SAVE what the `scheduler` setting (or the JSON FILE, instead of it) lists, at its hours, for DAYS days (1-31)
 mediaguru scheduled_list         # the saved posts that wait: when, subject, image (--json: id, when, subject, image)
 mediaguru run_scheduler [--once] # publish the saved posts when their time comes (checks every 10 minutes, Ctrl+C stops)
-mediaguru review [ID ...] [--dry] # check the saved posts against the current prompts and limits, fix them in place (every original kept as scheduled/<id>.bak-<timestamp>); --dry writes nothing; --json shows the reviewed text (drafts) and the saved one (previous); exit 1 when a post errors
+mediaguru review [ID ...] [--dry] # check the saved posts against the current prompts and limits, fix them in place (every original kept as scheduled/<id>.bak-<timestamp>); --dry writes nothing; progress for each post is printed to stderr as it is reviewed; --json shows the reviewed text (drafts) and the saved one (previous); exit 1 when a post errors
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
 mediaguru status                 # colour-coded authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID

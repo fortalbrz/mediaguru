@@ -180,6 +180,72 @@ async def test_review_all_reports_each_result_as_it_goes(tmp_path: Path) -> None
     assert [r.status for r in seen] == ["ok", "fixed"]
 
 
+async def test_review_all_announces_each_post_before_its_review(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    add(store)
+    add(store)
+    order = store.pending()
+    events: list[str] = []
+
+    class Spy(FakeChat):
+        def __init__(self, name: str) -> None:
+            super().__init__("NO ISSUES")
+            self.name = name
+
+        async def achat(self, prompt: str) -> str:
+            events.append(f"chat {self.name}")
+            return await super().achat(prompt)
+
+    def on_start(index: int, total: int, post: SavedPost) -> None:
+        events.append(f"start {index}/{total} {post.id}")
+
+    await review_all(
+        settings(tmp_path),
+        store,
+        chat_factory=Router(Spy("1"), Spy("2")),
+        on_start=on_start,
+        on_result=lambda r: events.append(f"result {r.post.id}"),
+    )
+    assert events == [
+        f"start 1/2 {order[0].id}",
+        "chat 1",
+        f"result {order[0].id}",
+        f"start 2/2 {order[1].id}",
+        "chat 2",
+        f"result {order[1].id}",
+    ]
+
+
+async def test_review_all_counts_only_the_selected_posts(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    add(store)
+    second = add(store)
+    started: list[tuple[int, int, str]] = []
+    await review_all(
+        settings(tmp_path),
+        store,
+        (second.id,),
+        chat_factory=Router(FakeChat("NO ISSUES")),
+        on_start=lambda i, n, post: started.append((i, n, post.id)),
+    )
+    assert started == [(1, 1, second.id)]
+
+
+async def test_unknown_id_calls_no_callback(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    add(store)
+    started: list[int] = []
+    with pytest.raises(ValidationError, match="no scheduled post with id nope"):
+        await review_all(
+            settings(tmp_path),
+            store,
+            ("nope",),
+            chat_factory=Router(),
+            on_start=lambda i, _n, _post: started.append(i),
+        )
+    assert started == []
+
+
 async def test_post_over_its_limit_is_unchanged_never_ok(tmp_path: Path) -> None:
     store = ScheduledStore(tmp_path)
     post = add(store, pair(li="a" * 3001))

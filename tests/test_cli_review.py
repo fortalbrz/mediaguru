@@ -116,7 +116,7 @@ def test_review_json_dry_shows_the_proposed_text(tmp_path: Path, monkeypatch: py
     chats(monkeypatch, FakeChat(LI_X))
     res = runner.invoke(cli.app, ["--json", "review", "--dry"])
     assert res.exit_code == 0, res.output
-    [item] = json.loads(res.output)
+    [item] = json.loads(res.stdout)
     drafts, previous = item.pop("drafts"), item.pop("previous")
     assert item == {
         "id": post.id,
@@ -136,7 +136,7 @@ def test_review_json_applied_fix_shows_new_and_previous_text(tmp_path: Path, mon
     chats(monkeypatch, FakeChat(LI_X))
     res = runner.invoke(cli.app, ["--json", "review"])
     assert res.exit_code == 0, res.output
-    [item] = json.loads(res.output)
+    [item] = json.loads(res.stdout)
     assert (item["status"], item["applied"]) == ("fixed", True)
     assert [d["text"] for d in item["drafts"]] == ["fixed li", "x text"]
     assert [d["text"] for d in item["previous"]] == ["li text", "x text"]
@@ -179,7 +179,7 @@ def test_review_warns_about_a_stale_running_file(tmp_path: Path, monkeypatch: py
 def test_review_json_without_posts() -> None:
     res = runner.invoke(cli.app, ["--json", "review"])
     assert res.exit_code == 0, res.output
-    assert json.loads(res.output) == []
+    assert json.loads(res.stdout) == []
 
 
 def test_review_error_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,7 +198,7 @@ def test_review_selected_ids_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     router = chats(monkeypatch, FakeChat("NO ISSUES"))
     res = runner.invoke(cli.app, ["--json", "review", second.id])
     assert res.exit_code == 0, res.output
-    assert [r["id"] for r in json.loads(res.output)] == [second.id]
+    assert [r["id"] for r in json.loads(res.stdout)] == [second.id]
     assert len(router.made) == 1
     assert first.id in {p.id for p in ScheduledStore(tmp_path).pending()}  # still there, just not reviewed
 
@@ -214,3 +214,110 @@ def test_the_help_mentions_the_option() -> None:
     res = runner.invoke(cli.app, ["review", "--help"])
     assert "--dry" in res.output
     assert "scheduled_list" in res.output
+
+
+def progress(stderr: str) -> list[str]:
+    """The ``[i/n] ...`` progress lines on stderr, one string per post (a reason may sit on an indented line)."""
+    lines = [ln for ln in stderr.splitlines() if ln.strip()]
+    return [one_line(ln) for ln in lines if ln.startswith("[")]
+
+
+def test_review_prints_progress_for_each_post_to_stderr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ScheduledStore(tmp_path).add(WHEN, "first subject", [draft("linkedin", "li text"), draft("x", "x text")])
+    ScheduledStore(tmp_path).add(WHEN + timedelta(days=1), "second subject", [draft("linkedin", "li text")])
+    chats(monkeypatch, FakeChat(LI_X), FakeChat("NO ISSUES"))
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    first, second = progress(res.stderr)
+    assert first.startswith("[1/2]")
+    assert "fixed" in first
+    assert "first subject" in first
+    assert "linkedin" in first
+    assert first.endswith("s")
+    assert second.startswith("[2/2]")
+    assert " ok " in f"{second} "
+    assert "second subject" in second
+    assert "[1/2]" not in res.stdout
+    assert "Reviewed posts" in res.stdout
+
+
+def test_review_json_keeps_stdout_pure_and_reports_progress_on_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add(tmp_path)
+    add(tmp_path)
+    chats(monkeypatch, FakeChat(LI_X), FakeChat("NO ISSUES"))
+    res = runner.invoke(cli.app, ["--json", "review", "--dry"])
+    assert res.exit_code == 0, res.output
+    assert len(json.loads(res.stdout)) == 2
+    first, second = progress(res.stderr)
+    assert first.startswith("[1/2]")
+    assert second.startswith("[2/2]")
+
+
+def test_review_progress_prints_the_subject_literally(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ScheduledStore(tmp_path).add(WHEN, "[bold]x[/] [red]y", [draft("linkedin", "li text")])
+    chats(monkeypatch, FakeChat("NO ISSUES"))
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    [line] = progress(res.stderr)
+    assert "[bold]x[/] [red]y" in line
+
+
+def test_review_dry_progress_says_would_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    add(tmp_path)
+    chats(monkeypatch, FakeChat(LI_X))
+    res = runner.invoke(cli.app, ["review", "--dry"])
+    assert res.exit_code == 0, res.output
+    [line] = progress(res.stderr)
+    assert "would fix" in line
+    assert "fixed" not in line
+
+
+def test_review_progress_shows_the_reason_of_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    add(tmp_path)
+    chats(monkeypatch, DownChat())
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 1
+    text = one_line(res.stderr)
+    assert "[1/1]" in text
+    assert "error" in text
+    assert "LLM request failed: down" in text
+
+
+def test_review_progress_shows_the_reason_of_an_unchanged_post(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ScheduledStore(tmp_path).add(WHEN, "too long", [draft("linkedin", "a" * 3001)])
+    chats(monkeypatch, FakeChat("NO ISSUES"))
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    text = one_line(res.stderr)
+    assert "unchanged" in text
+    assert "still has problems" in text
+
+
+def test_review_progress_shows_the_due_now_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    due = datetime.now() - timedelta(minutes=5)  # noqa: DTZ005
+    ScheduledStore(tmp_path).add(due, "due", [draft("linkedin", "li text"), draft("x", "x text")])
+    chats(monkeypatch, FakeChat(LI_X))
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    assert one_line(DUE_NOW) in one_line(res.stderr)
+
+
+def test_review_empty_queue_prints_no_progress() -> None:
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    assert not res.stderr.strip()
+
+
+def test_review_ctrl_c_stops_the_progress_and_keeps_the_lines_so_far(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add(tmp_path)
+    add(tmp_path)
+    chats(monkeypatch, FakeChat(LI_X), CtrlC())
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 130
+    [first] = progress(res.stderr)
+    assert first.startswith("[1/2]")
+    assert "stopped: 1 reviewed, 1 fixed" in res.stdout

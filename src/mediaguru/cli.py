@@ -1918,7 +1918,14 @@ def review(
 
     settings = _settings(ctx)
     store = _scheduled_store(settings)
-    results = asyncio.run(review_all(settings, store, tuple(ids or ()), dry=dry))
+    _warn_stale(store)
+    done: list[Any] = []
+    try:
+        results = asyncio.run(review_all(settings, store, tuple(ids or ()), dry=dry, on_result=done.append))
+    except KeyboardInterrupt:
+        fixed = sum(r.status == "fixed" for r in done)
+        out.print(f"stopped: {len(done)} reviewed, {fixed} {'would fix' if dry else 'fixed'}")
+        raise typer.Exit(130) from None
     if _json(ctx):
         _emit(
             [
@@ -1930,6 +1937,8 @@ def review(
                     "applied": r.applied,
                     "changes": list(r.changes),
                     "detail": r.detail,
+                    "drafts": [d.to_dict() for d in r.drafts],
+                    "previous": [d.to_dict() for d in r.post.drafts],
                 }
                 for r in results
             ]
@@ -1948,7 +1957,8 @@ def _review_table(results: list[Any], *, dry: bool) -> Table:
         title="Reviewed posts",
         title_style="bold magenta",
         caption=(
-            f"{len(results)} reviewed \u00b7 {count['fixed']} fixed \u00b7 {count['unchanged']} unchanged"
+            f"{len(results)} reviewed \u00b7 {count['fixed']} {'would fix' if dry else 'fixed'}"
+            f" \u00b7 {count['unchanged']} unchanged"
             f" \u00b7 {count['error']} errors"
         ),
         caption_style="dim",
@@ -1967,7 +1977,7 @@ def _review_table(results: list[Any], *, dry: bool) -> Table:
             Text(f"{r.post.when:%Y-%m-%d %H:%M}"),
             Text(r.post.subject),
             Text(label, style=REVIEW_STYLES[label]),
-            Text(", ".join(r.changes) or r.detail or ""),
+            Text("; ".join(part for part in (", ".join(r.changes), r.detail) if part)),
         )
     return table
 

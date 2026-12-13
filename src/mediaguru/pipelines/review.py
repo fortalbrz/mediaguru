@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
 from mediaguru.drafting import ChatLike, Draft, DraftSession, ReviewOutcome
@@ -26,7 +27,10 @@ logger = logging.getLogger(__name__)
 
 SLOT_ORDER = ("linkedin", "x")
 CLAIMED_MEANWHILE = "the post changed or was claimed meanwhile; nothing was written"
-FIX_DISCARDED = "fix does not fit the limits; the saved text was kept"
+FIX_DISCARDED = (
+    "the fix was refused (over a limit, links changed or a single X post became a thread); the saved text was kept"  # noqa: E501
+)
+DUE_NOW = "due now: run_scheduler may still publish the old text if it already loaded this post"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,12 +39,13 @@ class ReviewResult:
 
     Attributes:
         post: The post as it was read.
-        status: ``ok`` (nothing to fix), ``fixed`` (new drafts, written unless dry), ``unchanged`` (a fix was not
-            possible or not applied; see ``detail``) or ``error``.
+        status: ``ok`` (no text to change; a remeasured length or limit alone is not rewritten), ``fixed`` (new
+            text, written unless dry), ``unchanged`` (a fix was not possible or not applied; see ``detail``) or
+            ``error``.
         drafts: What the post holds after the review (the new drafts when fixed).
         changes: ``platform`` or ``platform/language`` of every draft whose text changed.
         applied: True only when the file was rewritten.
-        detail: The error text, or why nothing was changed.
+        detail: The error text, why nothing was changed, or (applied fix of a post already due) ``DUE_NOW``.
     """
 
     post: SavedPost
@@ -80,9 +85,9 @@ def _judge(post: SavedPost, outcome: ReviewOutcome) -> ReviewResult:
         return ReviewResult(post, "unchanged", post.drafts, (), False, f"still has problems: {problems}")
     if outcome.verdict == "discarded":
         return ReviewResult(post, "unchanged", post.drafts, (), False, FIX_DISCARDED)
-    if reviewed == post.drafts:
-        return ReviewResult(post, "ok", post.drafts, (), False)
     changes = tuple(_label(new) for old, new in zip(post.drafts, reviewed, strict=True) if old.text != new.text)
+    if not changes:  # only length/limit/parts were remeasured: nothing worth a rewrite
+        return ReviewResult(post, "ok", post.drafts, (), False)
     return ReviewResult(post, "fixed", reviewed, changes, False)
 
 
@@ -122,10 +127,15 @@ async def review_post(
 
 
 def _apply(store: ScheduledStore, fixed: ReviewResult) -> ReviewResult:
-    """Write a ``fixed`` result; ``unchanged`` when the post was claimed or changed meanwhile. Raises like the store."""
+    """Write a ``fixed`` result; ``unchanged`` when the post was claimed or changed meanwhile. Raises like the store.
+
+    A post that is already due gets the ``DUE_NOW`` detail: a ``run_scheduler`` round that loaded it before the
+    rewrite publishes the text it loaded.
+    """
     if not store.replace_drafts(fixed.post, fixed.drafts):
         return ReviewResult(fixed.post, "unchanged", fixed.post.drafts, (), False, CLAIMED_MEANWHILE)
-    return dataclasses.replace(fixed, applied=True)
+    due = fixed.post.when <= datetime.now()  # noqa: DTZ005 - saved times are naive local times
+    return dataclasses.replace(fixed, applied=True, detail=DUE_NOW if due else None)
 
 
 async def review_all(
@@ -135,6 +145,7 @@ async def review_all(
     *,
     dry: bool = False,
     chat_factory: Callable[[Settings], ChatLike] | None = None,
+    on_result: Callable[[ReviewResult], None] | None = None,
 ) -> list[ReviewResult]:
     """Review the pending posts (or just ``ids``), one after the other, oldest first.
 
@@ -144,6 +155,7 @@ async def review_all(
         ids: Post ids to review; none means every pending post.
         dry: Only report what would change.
         chat_factory: Builds one chat per post (default: the configured LLM; tests inject a fake).
+        on_result: Called with each result as soon as its post is done (the CLI counts them on Ctrl+C).
 
     Returns:
         One result per reviewed post, in ``pending()`` order.
@@ -157,5 +169,11 @@ async def review_all(
         for post_id in ids:
             if post_id not in known:
                 raise ValidationError(f"no scheduled post with id {post_id}")  # noqa: TRY003
-        pending = [p for p in pending if p.id in set(ids)]
-    return [await review_post(settings, store, p, dry=dry, chat_factory=chat_factory) for p in pending]
+        wanted = set(ids)
+        pending = [p for p in pending if p.id in wanted]
+    results: list[ReviewResult] = []
+    for post in pending:
+        results.append(await review_post(settings, store, post, dry=dry, chat_factory=chat_factory))
+        if on_result is not None:
+            on_result(results[-1])
+    return results

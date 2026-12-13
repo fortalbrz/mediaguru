@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from mediaguru.config import Settings
-from mediaguru.drafting import Draft
+from mediaguru.drafting import Draft, place_links
 from mediaguru.errors import ConfigError, ValidationError
-from mediaguru.pipelines.review import ReviewResult, post_view, review_all, review_post
+from mediaguru.pipelines.review import DUE_NOW, FIX_DISCARDED, ReviewResult, post_view, review_all, review_post
 from mediaguru.scheduled_posts import SavedPost, ScheduledStore
 from tests.pipelines.test_arxiv import FakeChat, Router
 
-WHEN = datetime(2026, 12, 20, 9, 0)  # noqa: DTZ001
+WHEN = datetime(2099, 12, 20, 9, 0)  # noqa: DTZ001 - far future: a fix is never "due now"
 LI_X = "===LINKEDIN===\nfixed li\n===X===\nx text\n"
 
 
@@ -118,17 +118,66 @@ async def test_thread_stays_thread(tmp_path: Path) -> None:
     assert now.drafts[0].parts == ("new hook", "new second")
 
 
-async def test_unfittable_fix_keeps_original(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("saved_li", "reply"),
+    [
+        ("li text", f"===LINKEDIN===\n{'a' * 3001}\n===X===\nx text\n"),  # over the limit
+        ("paper https://example.com/paper", "===LINKEDIN===\nthe paper, no link\n===X===\nx text\n"),  # link dropped
+    ],
+)
+async def test_discarded_fix_keeps_the_original(tmp_path: Path, saved_li: str, reply: str) -> None:
     store = ScheduledStore(tmp_path)
-    post = add(store)
-    too_long = f"===LINKEDIN===\n{'a' * 3001}\n===X===\nx text\n"
-    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(too_long, too_long)))
-    assert (result.status, result.applied, result.changes) == ("unchanged", False, ())
-    assert result.detail is not None
-    assert "fix does not fit the limits" in result.detail
+    post = add(store, pair(li=place_links(saved_li)))
+    before = files(tmp_path, post, ".json").read_bytes()
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(reply)))
+    assert (result.status, result.applied, result.changes, result.detail) == ("unchanged", False, (), FIX_DISCARDED)
     assert result.drafts == post.drafts
-    assert [d.text for d in store.pending()[0].drafts] == ["li text", "x text"]
+    assert files(tmp_path, post, ".json").read_bytes() == before
     assert not backups(tmp_path, post)
+
+
+async def test_only_metadata_changed_is_ok_and_writes_nothing(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    old = [Draft("linkedin", None, "li text", 99, 1300, ()), Draft("x", None, "x text", 99, 140, ())]
+    post = add(store, old)
+    before = files(tmp_path, post, ".json").read_bytes()
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat("NO ISSUES")))
+    assert (result.status, result.applied, result.changes, result.detail) == ("ok", False, (), None)
+    assert files(tmp_path, post, ".json").read_bytes() == before
+    assert not backups(tmp_path, post)
+
+
+async def test_fixed_post_that_is_already_due_warns_about_the_runner(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(datetime.now() - timedelta(minutes=5), "subject", pair())  # noqa: DTZ005
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(LI_X)))
+    assert (result.status, result.applied, result.detail) == ("fixed", True, DUE_NOW)
+
+
+async def test_fixed_future_post_has_no_detail(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(datetime.now() + timedelta(days=30), "subject", pair())  # noqa: DTZ005
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(LI_X)))
+    assert (result.status, result.applied, result.detail) == ("fixed", True, None)
+
+
+async def test_dry_due_post_has_no_runner_warning(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(datetime.now() - timedelta(minutes=5), "subject", pair())  # noqa: DTZ005
+    result = await review_post(settings(tmp_path), store, post, dry=True, chat_factory=Router(FakeChat(LI_X)))
+    assert (result.status, result.applied, result.detail) == ("fixed", False, None)
+
+
+async def test_review_all_reports_each_result_as_it_goes(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    add(store)
+    add(store)
+    seen: list[ReviewResult] = []
+    results = await review_all(
+        settings(tmp_path), store, chat_factory=Router(FakeChat("NO ISSUES"), FakeChat(LI_X)), on_result=seen.append
+    )
+    assert seen == results
+    assert [r.status for r in seen] == ["ok", "fixed"]
 
 
 async def test_post_over_its_limit_is_unchanged_never_ok(tmp_path: Path) -> None:
@@ -147,7 +196,7 @@ async def test_discarded_fix_with_problems_is_unchanged(tmp_path: Path) -> None:
     store = ScheduledStore(tmp_path)
     post = add(store, pair(li="a" * 3001))
     too_long = f"===LINKEDIN===\n{'b' * 3001}\n===X===\nx text\n"
-    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(too_long, too_long)))
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(too_long)))
     assert result.status == "unchanged"
     assert result.changes == ()
     assert store.pending()[0].drafts[0].text == "a" * 3001
@@ -251,13 +300,4 @@ async def test_echo_of_the_original_is_ok_and_writes_nothing(tmp_path: Path) -> 
     result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(echo)))
     assert (result.status, result.applied, result.changes, result.detail) == ("ok", False, (), None)
     assert files(tmp_path, post, ".json").read_bytes() == before
-    assert not backups(tmp_path, post)
-
-
-async def test_discarded_over_limit_fix_is_unchanged(tmp_path: Path) -> None:
-    store = ScheduledStore(tmp_path)
-    post = add(store)
-    too_long = f"===LINKEDIN===\n{'a' * 3001}\n===X===\nx text\n"
-    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(too_long)))
-    assert (result.status, result.detail) == ("unchanged", "fix does not fit the limits; the saved text was kept")
     assert not backups(tmp_path, post)

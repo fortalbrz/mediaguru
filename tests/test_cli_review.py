@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import os
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -12,11 +14,12 @@ from typer.testing import CliRunner
 from mediaguru import cli
 from mediaguru.drafting import Draft
 from mediaguru.errors import ConfigError
+from mediaguru.pipelines.review import DUE_NOW
 from mediaguru.scheduled_posts import SavedPost, ScheduledStore
 from tests.pipelines.test_arxiv import FakeChat, Router
 
 runner = CliRunner()
-WHEN = datetime(2026, 12, 20, 9, 0)  # noqa: DTZ001
+WHEN = datetime(2099, 12, 20, 9, 0)  # noqa: DTZ001 - far future: a fix is never "due now"
 LI_X = "===LINKEDIN===\nfixed li\n===X===\nx text\n"
 
 
@@ -25,6 +28,17 @@ class DownChat(FakeChat):
 
     async def achat(self, prompt: str) -> str:
         raise ConfigError("LLM request failed: down")
+
+
+class CtrlC(FakeChat):
+    """The user presses Ctrl+C while this chat waits for the model."""
+
+    async def achat(self, prompt: str) -> str:
+        raise KeyboardInterrupt
+
+
+def one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 @pytest.fixture(autouse=True)
@@ -80,36 +94,86 @@ def test_review_dry_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     res = runner.invoke(cli.app, ["review", "--dry"])
     assert res.exit_code == 0, res.output
     assert "would fix" in res.output
+    assert "1 reviewed · 1 would fix · 0 unchanged · 0 errors" in one_line(res.output)
     assert saved_file(tmp_path, post).read_bytes() == before
     assert not list((tmp_path / "scheduled").glob(f"{post.id}.bak*"))
 
 
-def test_review_ok_and_unchanged_captions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_review_caption_counts_ok_and_unchanged_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     add(tmp_path)
-    chats(monkeypatch, FakeChat("NO ISSUES"))
+    ScheduledStore(tmp_path).add(WHEN, "too long", [draft("linkedin", "a" * 3001)])
+    chats(monkeypatch, FakeChat("NO ISSUES"), FakeChat("NO ISSUES"))
     res = runner.invoke(cli.app, ["review"])
     assert res.exit_code == 0, res.output
-    assert "ok" in res.output
-    assert "1 reviewed" in res.output
-    assert "0 fixed" in res.output
+    text = one_line(res.output)
+    assert "2 reviewed · 0 fixed · 1 unchanged · 0 errors" in text
+    assert " ok " in text
+    assert "unchanged" in text.replace("1 unchanged", "")
 
 
-def test_review_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_review_json_dry_shows_the_proposed_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     post = add(tmp_path)
     chats(monkeypatch, FakeChat(LI_X))
     res = runner.invoke(cli.app, ["--json", "review", "--dry"])
     assert res.exit_code == 0, res.output
-    assert json.loads(res.output) == [
-        {
-            "id": post.id,
-            "when": WHEN.isoformat(),
-            "subject": "the subject",
-            "status": "fixed",
-            "applied": False,
-            "changes": ["linkedin"],
-            "detail": None,
-        }
-    ]
+    [item] = json.loads(res.output)
+    drafts, previous = item.pop("drafts"), item.pop("previous")
+    assert item == {
+        "id": post.id,
+        "when": WHEN.isoformat(),
+        "subject": "the subject",
+        "status": "fixed",
+        "applied": False,
+        "changes": ["linkedin"],
+        "detail": None,
+    }
+    assert [(d["platform"], d["text"]) for d in drafts] == [("linkedin", "fixed li"), ("x", "x text")]
+    assert [(d["platform"], d["text"]) for d in previous] == [("linkedin", "li text"), ("x", "x text")]
+
+
+def test_review_json_applied_fix_shows_new_and_previous_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    add(tmp_path)
+    chats(monkeypatch, FakeChat(LI_X))
+    res = runner.invoke(cli.app, ["--json", "review"])
+    assert res.exit_code == 0, res.output
+    [item] = json.loads(res.output)
+    assert (item["status"], item["applied"]) == ("fixed", True)
+    assert [d["text"] for d in item["drafts"]] == ["fixed li", "x text"]
+    assert [d["text"] for d in item["previous"]] == ["li text", "x text"]
+
+
+def test_review_table_shows_changes_and_the_due_now_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    due = datetime.now() - timedelta(minutes=5)  # noqa: DTZ005
+    ScheduledStore(tmp_path).add(due, "due", [draft("linkedin", "li text"), draft("x", "x text")])
+    chats(monkeypatch, FakeChat(LI_X))
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    text = one_line(res.output.replace("│", " "))
+    assert "linkedin" in text
+    assert one_line(DUE_NOW) in text
+
+
+def test_review_ctrl_c_says_stopped_with_the_counts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    add(tmp_path)
+    add(tmp_path)
+    chats(monkeypatch, FakeChat(LI_X), CtrlC())
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 130
+    assert "stopped: 1 reviewed, 1 fixed" in res.output
+    assert not list((tmp_path / "scheduled").glob("*.running"))
+
+
+def test_review_warns_about_a_stale_running_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ScheduledStore(tmp_path)
+    post = add(tmp_path)
+    assert store.claim(post)
+    running = tmp_path / "scheduled" / f"{post.id}.running"
+    ago = time.time() - 2 * 3600
+    os.utime(running, (ago, ago))
+    chats(monkeypatch)
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    assert running.name in one_line(res.stderr)
 
 
 def test_review_json_without_posts() -> None:
@@ -136,7 +200,7 @@ def test_review_selected_ids_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert res.exit_code == 0, res.output
     assert [r["id"] for r in json.loads(res.output)] == [second.id]
     assert len(router.made) == 1
-    assert first.id != second.id
+    assert first.id in {p.id for p in ScheduledStore(tmp_path).pending()}  # still there, just not reviewed
 
 
 def test_review_unknown_id_exit_2() -> None:

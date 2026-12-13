@@ -127,8 +127,13 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
                                            then "    platform: error" per failed platform; every round (and --once) also warns about stale <id>.running files. Needs
                                            the platforms authorized, not the LLM. Commands are registered with underscores: `scheduled_list`, `run_scheduler`
   review [ID ...] [--dry]                  re-check the saved posts (ScheduledStore.pending, or just the given ids; an unknown id is exit 2) against the current prompts and limits with
-                                           pipelines.review.review_all and fix them in place (original kept as scheduled/<id>.bak). Table "Reviewed posts": When, Subject, Result
-                                           (ok|fixed|would fix [--dry]|unchanged|error), Changes; --json: [{id, when, subject, status, applied, changes, detail}]; exit 1 when a post errors; needs the LLM
+                                           pipelines.review.review_all and fix them in place (every original kept as scheduled/<id>.bak-<YYYYmmddTHHMMSS>[-N], never overwritten;
+                                           only a text change is written; a fix that changes a link, turns a single X post into a thread or does not fit is refused: unchanged;
+                                           an empty model reply is an error). Table "Reviewed posts": When, Subject, Result (ok|fixed|would fix [--dry]|unchanged|error), Changes
+                                           (changed drafts; detail), caption "N reviewed · N fixed|would fix · N unchanged · N errors"; --json: [{id, when, subject, status, applied,
+                                           changes, detail, drafts (reviewed, Draft.to_dict), previous (saved, Draft.to_dict)}]; a fixed post already due gets detail "due now:
+                                           run_scheduler may still publish the old text if it already loaded this post"; warns about stale <id>.running; Ctrl+C prints
+                                           "stopped: N reviewed, N fixed" and exits 130; exit 1 when a post errors; needs the LLM
   serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]   app = web chat (mediaguru[app]); --show opens the browser; non-loopback host refuses to start without MEDIAGURU_API_KEY
   config show (also: mediaguru/pyllmrouter versions, LLM and image provider/model) | config init [--path config.toml]         (init never overwrites)
   init [--env-file .env] [--dry-run]       guided setup: platforms, credentials (hidden input, stored in .env, masked in the

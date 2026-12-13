@@ -60,6 +60,8 @@ if TYPE_CHECKING:
 
 F = TypeVar("F", bound=Callable[..., Any])
 
+logger = logging.getLogger(__name__)
+
 out = Console()
 err = Console(stderr=True)
 
@@ -1526,6 +1528,12 @@ def _fit_texts(settings: Settings, texts: dict[str, str]) -> dict[str, str]:
         except (ValidationError, ConfigError) as exc:
             err.print(Text(f"{name}: could not shorten the text: {exc}", style="yellow"), soft_wrap=True)
             continue
+        except Exception as exc:  # noqa: BLE001 - a provider error must not hide the validation error that follows
+            logger.debug("unexpected error while fitting the %s post", name, exc_info=True)  # shown with -v only
+            err.print(
+                Text(f"{name}: could not shorten the text: unexpected error: {exc}", style="yellow"), soft_wrap=True
+            )
+            continue
         limit = settings.x_limit if name == "x" else LINKEDIN_LIMIT
         err.print(Text(f"{name}: {_length(name, text)} -> {_length(name, fitted[name])}/{limit}"), soft_wrap=True)
     return fitted
@@ -1558,10 +1566,6 @@ def post(
     names = _names(mg, to)
     texts = {n: _format(body, n, markdown=markdown) for n in names}
     final = _fit_texts(mg.settings, texts) if fit else texts
-    if fit and dry_run and not _json(ctx):  # a dry run sends nothing: show what would have been sent
-        for n in names:
-            if final[n] != texts[n]:
-                out.print(Text(f"{n}: {final[n]}"), soft_wrap=True)
     groups = _group_texts(names, final)
     kwargs: dict[str, Any] = {"alt": alt, "visibility": visibility}
     for txt, group in groups.items():  # preflight: nothing is sent unless every group validates
@@ -1571,6 +1575,12 @@ def post(
             if not fit and any(is_over(mg.settings, n, txt) for n in group):
                 raise ValidationError(f"{exc}; {FIT_HINT}") from exc
             raise
+    for n in names if fit else ():  # show what is (or, on a dry run, would be) published, once it all validates
+        if final[n] != texts[n]:
+            if dry_run and not _json(ctx):
+                out.print(Text(f"{n}: {final[n]}"), soft_wrap=True)
+            elif not dry_run:
+                err.print(Text(f"{n}: {final[n]}"), soft_wrap=True)
     results: dict[str, PostResult] = {}
     for txt, group in groups.items():
         rep = mg.post(txt, media, to=group, dry_run=dry_run, **kwargs)

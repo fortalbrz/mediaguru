@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from mediaguru import cli
 from mediaguru.config import Settings
+from mediaguru.drafting import place_links
 from mediaguru.errors import ValidationError
 from mediaguru.models import Post, PostResult, Report
 from mediaguru.platforms import build
@@ -121,6 +122,8 @@ def test_post_fit_failure_exits_with_the_validation_error(monkeypatch: pytest.Mo
     assert "Traceback" not in res.output
     assert "text is 312 characters weighted; X allows 280" in " ".join(res.stderr.split())
     assert len(chat.prompts) == 3
+    assert HINT not in " ".join(res.stderr.split())  # --fit was given: the hint would be misleading
+    assert "x: could not shorten the text:" in res.stderr
     assert sent() == []
     assert RecordingMG.calls == [(LONG, ("x",), True)]
 
@@ -144,5 +147,57 @@ def test_post_fit_json_keeps_stdout_pure(monkeypatch: pytest.MonkeyPatch) -> Non
     res = run("--json", "post", LONG, "--plain", "--to", "x", "--fit")
     assert res.exit_code == 0, res.output
     assert json.loads(res.stdout)["ok"] is True
-    assert res.stderr.splitlines() == ["x: 312 -> 272/280"]
+    assert res.stderr.splitlines() == ["x: 312 -> 272/280", f"x: {SHORT}"]
     assert sent() == [(SHORT, ("x",))]
+
+
+def test_post_fit_real_send_shows_the_fitted_text_on_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    chats(monkeypatch, FakeChat(SHORT))
+    res = run("post", LONG, "--plain", "--to", "x", "--fit")
+    assert res.exit_code == 0, res.output
+    assert res.stderr.splitlines() == ["x: 312 -> 272/280", f"x: {SHORT}"]
+    assert SHORT not in res.stdout  # stdout keeps only the report
+
+
+def test_post_fit_does_not_move_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    head = "Great paper on risk " + "b" * 150
+    typed = f"{head} https://example.com/paper discussion {'c' * 100} #risk #quant"
+    reply = f"Great paper on risk {'b' * 100} https://example.com/paper discussion {'c' * 60} #risk #quant"
+    assert place_links(reply) != reply  # a link re-placement would change this reply
+    chats(monkeypatch, FakeChat(reply))
+    res = run("post", typed, "--plain", "--to", "x", "--fit")
+    assert res.exit_code == 0, res.output
+    assert sent() == [(reply, ("x",))]  # exactly what the model returned: typed text is never re-arranged
+    assert res.stderr.splitlines() == ["x: 319 -> 229/280", f"x: {reply}"]
+
+
+def test_post_fit_shortens_a_linkedin_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    long_li = " ".join(["abcdefghi"] * 310)  # 3099 characters
+    short_li = " ".join(["abcdefghi"] * 290)  # 2899 characters
+    assert (len(long_li), len(short_li)) == (3099, 2899)
+    chats(monkeypatch, FakeChat(short_li))
+    res = run("post", long_li, "--plain", "--to", "linkedin", "--fit")
+    assert res.exit_code == 0, res.output
+    assert sent() == [(short_li, ("linkedin",))]
+    assert res.stderr.splitlines()[0] == "linkedin: 3099 -> 2899/3000"
+
+
+def test_post_fit_contains_an_unexpected_provider_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(_settings: object) -> Any:
+        raise RuntimeError("provider exploded")
+
+    monkeypatch.setattr("mediaguru.drafting.default_chat", broken)
+    res = run("post", LONG, "--plain", "--to", "x", "--fit")
+    assert res.exit_code == 2
+    assert "Traceback" not in res.output
+    assert "text is 312 characters weighted; X allows 280" in " ".join(res.stderr.split())
+    assert HINT not in " ".join(res.stderr.split())
+    assert sent() == []
+    assert RecordingMG.calls == [(LONG, ("x",), True)]
+
+
+def test_post_without_fit_gives_no_hint_for_a_failure_that_is_not_the_length() -> None:
+    res = run("post", "   ", "--plain", "--to", "x")
+    assert res.exit_code == 2
+    assert "post has no text and no media" in " ".join(res.stderr.split())
+    assert HINT not in " ".join(res.stderr.split())

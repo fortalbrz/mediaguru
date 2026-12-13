@@ -97,7 +97,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
             [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT] [--fit]   (media and generate-image are exclusive)
             --fit: shorten with the LLM (fitting.fit_text_sync, 3 attempts, links kept, none moved) the text of each platform that is over ITS limit; fitting
             platforms keep the original, so platforms may send different texts (grouped by final text); stderr note per fitted platform "x: 312 -> 278/280"
-            (--json stdout stays pure; --dry-run shows the result, sends nothing); LLM cannot shorten it: same ValidationError, exit 2, nothing sent.
+            (--json stdout stays pure; the fitted text is printed too: stderr on a real send, stdout on --dry-run, which sends nothing); LLM cannot shorten it: same ValidationError, exit 2, nothing sent.
             Without --fit an over-limit text fails with the same error plus "pass --fit to shorten it with the LLM".
   thread TEXT                              split a long text into an X thread
   preview TEXT                             formatted text, weighted length and problems per platform, no network

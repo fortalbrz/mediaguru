@@ -328,7 +328,7 @@ drafted, published (`/post`, the pipelines and `run_scheduler`), saved for later
 fitted stays as it was and fails as before. A hopeless saved post is tried again at each `run_scheduler` round (up to 3 LLM attempts each time).
 Typed text is shortened only on request: `mediaguru post "..." --fit` shortens, per platform, the text of each platform that is over *its*
 limit (the others keep your text, so X and LinkedIn may get different texts), prints `x: 312 -> 278/280` per shortened platform on stderr
-(`--json` stdout stays pure; `--dry-run` shows the result and sends nothing) and does not move your links. Without `--fit` an over-limit text
+(`--json` stdout stays pure; the fitted text is also printed, on stderr when it is really sent; `--dry-run` shows it and sends nothing) and does not move your links. Without `--fit` an over-limit text
 is refused with the hint `pass --fit to shorten it with the LLM`; if the LLM cannot shorten it the same error stays and nothing is sent.
 With two languages you get four posts, so one account receives several posts in a row.
 

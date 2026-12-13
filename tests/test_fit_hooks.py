@@ -1,19 +1,28 @@
-"""Tests for the fit hooks in ``DraftSession.adraft``, ``publish_drafts`` and the scheduled runner (fake chats)."""
+"""Tests for the fit hooks in ``adraft``, ``publish_drafts``, the runner, saving and review (fake chats)."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
-from mediaguru import drafting
+from mediaguru import cli, drafting
 from mediaguru.drafting import Draft, DraftSession, ensure_valid
-from mediaguru.errors import ValidationError
+from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.pipelines.publishing import publish_drafts
+from mediaguru.pipelines.review import FIX_DISCARDED, review_post
 from mediaguru.pipelines.scheduled_runner import run_due
-from mediaguru.scheduled_posts import ScheduledStore
+from mediaguru.scheduled_posts import SavedPost, ScheduledStore
 from tests.pipelines.test_arxiv import FakeChat, Router, StubMG, settings
+from tests.pipelines.test_review import (
+    add as review_add,
+    backups as review_backups,
+    files as review_files,
+    saved as review_saved,
+    settings as review_settings,
+)
 
 NOW = datetime(2026, 12, 11, 12, 0)  # noqa: DTZ001
 LONG_X = "a" * 300
@@ -140,3 +149,156 @@ async def test_publish_drafts_does_not_judge_a_text_that_fits_as_saved_on_its_pl
     [(sent, _)] = await publish_drafts(mg, [fits])  # type: ignore[arg-type]
     assert sent is fits
     assert mg.posts == [("x", text, True), ("x", text, False)]
+
+
+# -- saving for later (``cli._save_for_later``) -----------------------------------------------------------------
+
+
+def save(tmp_path: Path, drafts: list[Draft]) -> None:
+    mg = StubMG(settings(tmp_path))
+    cli._save_for_later(mg, drafts, NOW, subject="s", image=None)  # type: ignore[arg-type]  # noqa: SLF001
+
+
+def test_save_for_later_fits_an_over_limit_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fit = FakeChat("a short X post")
+    router = Router(fit)
+    monkeypatch.setattr(drafting, "default_chat", router)
+    fits = Draft("linkedin", "en-US", "li ok", 5, 3000, ())
+    save(tmp_path, [fits, over_x()])
+    assert router.made == [fit]  # only the over-limit draft asked the LLM
+    assert len(fit.prompts) == 1
+    [post] = ScheduledStore(tmp_path).pending()
+    assert [d.text for d in post.drafts] == ["li ok", "a short X post"]
+    on_disk = next((tmp_path / "scheduled").glob("*.json")).read_text(encoding="utf-8")
+    assert "a short X post" in on_disk
+    assert LONG_X not in on_disk
+    notes = capsys.readouterr().err
+    assert "fitted x/en-US to 14/280" in notes
+    assert notes.count("fitted") == 1  # nothing said about the draft that fitted
+
+
+async def test_save_for_later_fits_from_inside_a_running_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A pipeline's confirm step (``/arxiv``, ``/github``, ``/common_topic``) saves from inside its own loop."""
+    monkeypatch.setattr(drafting, "default_chat", Router(FakeChat("a short X post")))
+    await asyncio.sleep(0)  # we are inside a running loop here
+    save(tmp_path, [over_x()])
+    assert [d.text for d in ScheduledStore(tmp_path).pending()[0].drafts] == ["a short X post"]
+    assert "fitted x/en-US to 14/280" in capsys.readouterr().err
+
+
+def test_save_for_later_a_note_never_parses_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(drafting, "default_chat", Router(FakeChat("a short X post")))
+    save(tmp_path, [Draft("x", "[bold]", LONG_X, 300, 280, ())])
+    assert "fitted x/[bold] to 14/280" in capsys.readouterr().err
+
+
+def test_save_for_later_without_overlong_drafts_creates_no_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(drafting, "default_chat", never_a_chat)
+    text = "New study: https://example.com/p shows momentum decays. Thoughts? #quant"
+    save(tmp_path, [Draft("x", "en-US", text, 1, 280, ())])
+    assert [d.text for d in ScheduledStore(tmp_path).pending()[0].drafts] == [text]  # exactly as given
+    assert "fitted" not in capsys.readouterr().err
+
+
+def test_save_for_later_unfittable_saves_nothing_new_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fit = FakeChat(LONG_X, LONG_X, LONG_X)
+    monkeypatch.setattr(drafting, "default_chat", Router(fit))
+    flagged = Draft("x", "en-US", LONG_X, 300, 280, ("x text is too long",))
+    save(tmp_path, [flagged])  # no new error: the runner will report it
+    assert len(fit.prompts) == 3
+    [post] = ScheduledStore(tmp_path).pending()
+    assert [(d.text, d.problems) for d in post.drafts] == [(LONG_X, ("x text is too long",))]
+    assert "fitted" not in capsys.readouterr().err
+
+
+# -- review (``review_post``) -----------------------------------------------------------------------------------
+
+SAVED_UNDER_PRO = Draft("x", None, LONG_X, 300, 4000, ())  # saved when the account was "pro": over today's 280
+
+
+def saved_post(store: ScheduledStore, **kw: object) -> SavedPost:
+    return review_add(store, [review_saved("linkedin", "li text"), SAVED_UNDER_PRO], **kw)
+
+
+async def test_review_fits_a_saved_post_over_the_limit(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = saved_post(store)
+    fit, review = FakeChat("a short X post"), FakeChat("NO ISSUES")
+    router = Router(fit, review)
+    result = await review_post(review_settings(tmp_path), store, post, chat_factory=router)
+    assert router.made == [fit, review]  # the fit comes first, the review reads the shortened text
+    assert len(fit.prompts) == 1
+    assert "a short X post" in review.prompts[0]
+    assert LONG_X not in review.prompts[0]
+    assert (result.status, result.applied, result.changes, result.detail) == ("fixed", True, ("x",), None)
+    assert [d.text for d in result.drafts] == ["li text", "a short X post"]
+    assert result.drafts[1].limit == 280  # remeasured against today's limit
+    [now] = store.pending()
+    assert [d.text for d in now.drafts] == ["li text", "a short X post"]
+    assert review_backups(tmp_path, post)
+
+
+async def test_review_fit_dry_writes_nothing(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = saved_post(store)
+    before = review_files(tmp_path, post, ".json").read_bytes()
+    router = Router(FakeChat("a short X post"), FakeChat("NO ISSUES"))
+    result = await review_post(review_settings(tmp_path), store, post, dry=True, chat_factory=router)
+    assert (result.status, result.applied, result.changes) == ("fixed", False, ("x",))
+    assert [d.text for d in result.drafts] == ["li text", "a short X post"]
+    assert review_files(tmp_path, post, ".json").read_bytes() == before
+    assert not review_backups(tmp_path, post)
+
+
+async def test_review_keeps_refusing_an_over_limit_proposal(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = review_add(store)  # both saved texts fit
+    before = review_files(tmp_path, post, ".json").read_bytes()
+    review = FakeChat(f"===LINKEDIN===\nli text\n===X===\n{LONG_X}\n")
+    router = Router(review)  # a fit chat would be a second one: IndexError
+    result = await review_post(review_settings(tmp_path), store, post, chat_factory=router)
+    assert router.made == [review]
+    assert (result.status, result.applied, result.changes, result.detail) == ("unchanged", False, (), FIX_DISCARDED)
+    assert result.drafts == post.drafts
+    assert review_files(tmp_path, post, ".json").read_bytes() == before
+    assert not review_backups(tmp_path, post)
+
+
+async def test_review_fit_failure_stays_unchanged_with_problems(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = saved_post(store)
+    before = review_files(tmp_path, post, ".json").read_bytes()
+    fit, review = FakeChat(LONG_X, LONG_X, LONG_X), FakeChat("NO ISSUES")
+    router = Router(fit, review)
+    result = await review_post(review_settings(tmp_path), store, post, chat_factory=router)
+    assert len(fit.prompts) == 3
+    assert (result.status, result.applied, result.changes) == ("unchanged", False, ())
+    assert result.detail is not None
+    assert result.detail.startswith("still has problems: x:")
+    assert result.drafts == post.drafts
+    assert review_files(tmp_path, post, ".json").read_bytes() == before
+    assert not review_backups(tmp_path, post)
+
+
+async def test_review_when_the_llm_is_down_is_an_error_result_and_writes_nothing(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = saved_post(store)
+
+    def down(_settings: object) -> None:
+        raise ConfigError("LLM request failed: down")
+
+    result = await review_post(review_settings(tmp_path), store, post, chat_factory=down)  # type: ignore[arg-type]
+    assert (result.status, result.applied) == ("error", False)  # the fit failure is swallowed, the review one is not
+    assert result.detail is not None
+    assert "down" in result.detail
+    assert not review_backups(tmp_path, post)

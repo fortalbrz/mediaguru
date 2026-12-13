@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mediaguru.drafting import ChatLike, Draft, DraftSession, ReviewOutcome
 from mediaguru.errors import MediaGuruError, ValidationError
+from mediaguru.fitting import fit_drafts
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -101,8 +102,10 @@ async def review_post(
 ) -> ReviewResult:
     """Review one saved post and, unless ``dry``, write the fix.
 
-    Never raises (``KeyboardInterrupt`` and cancellation propagate): any failure is an ``error`` result. Only drafts
-    without problems are applied; a post that still has problems is ``unchanged`` and nothing is written.
+    Never raises (``KeyboardInterrupt`` and cancellation propagate): any failure is an ``error`` result. A saved draft
+    over its limit is first shortened with the LLM (the shortened text counts as a fix); the review then starts from
+    those drafts. Only drafts without problems are applied; a post that still has problems (a draft that could not be
+    shortened included) is ``unchanged`` and nothing is written.
 
     Args:
         settings: The current settings.
@@ -115,8 +118,9 @@ async def review_post(
         The outcome; ``applied`` is True only when the file was rewritten.
     """
     try:
-        session = DraftSession(post_view(settings, post.drafts), chat_factory)
-        result = _judge(post, await session.areview(post.drafts))
+        view = post_view(settings, post.drafts)
+        base = (await fit_drafts(view, post.drafts, chat_factory=chat_factory)).drafts  # a saved over-limit text first
+        result = _judge(post, await DraftSession(view, chat_factory).areview(base))
         return _apply(store, result) if result.status == "fixed" and not dry else result
     except (MediaGuruError, OSError) as exc:
         logger.warning("review of scheduled post %s failed: %s", post.id, exc)

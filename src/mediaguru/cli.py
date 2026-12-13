@@ -19,6 +19,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
@@ -49,6 +50,7 @@ from mediaguru.config import (
 from mediaguru.diagnose import Finding, diagnose as run_diagnose, has_errors, llm_info, probe_llm
 from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
+from mediaguru.fitting import FitResult, fit_drafts_sync
 from mediaguru.images import IMAGE_RULES
 from mediaguru.models import PostResult, Report, Visibility
 from mediaguru.pipelines.publishing import PostImage, try_make_image
@@ -453,12 +455,27 @@ def _schedule_args(tokens: list[str], now: datetime | None = None) -> tuple[list
     return tokens[:-1], when
 
 
+def _fit_blocking(settings: Settings, drafts: Sequence[Draft]) -> FitResult:
+    """:func:`fit_drafts_sync`, also from inside a running event loop (a pipeline's confirm step saves from one).
+
+    Returns:
+        What the fit did; it never raises for a draft.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return fit_drafts_sync(settings, drafts)
+    with ThreadPoolExecutor(max_workers=1) as pool:  # asyncio.run needs a thread of its own here
+        return pool.submit(fit_drafts_sync, settings, drafts).result()
+
+
 def _save_for_later(
     mg: MediaGuru, drafts: Sequence[Draft], when: datetime, *, subject: str, image: PostImage | None
 ) -> SavedPost:
     """Save the drafts (and a copy of the image) for ``run_scheduler`` to publish at ``when``; sends nothing.
 
-    The CLI's one place that writes the scheduled-posts store.
+    The CLI's one place that writes the scheduled-posts store. A draft over its limit is shortened with the LLM first
+    (one stderr note each); one that cannot be shortened is saved as it is, and the runner reports it.
 
     Args:
         mg: The client (its ``settings.data_dir`` holds the store).
@@ -473,9 +490,14 @@ def _save_for_later(
     Raises:
         ConfigError: The post could not be written (disk full, read-only folder, image gone...).
     """
+    fit = _fit_blocking(mg.settings, drafts)
+    for old, new in zip(drafts, fit.drafts, strict=True):
+        if new is not old:
+            label = f"{new.platform}/{new.language}" if new.language else new.platform
+            err.print(Text(f"fitted {label} to {new.length}/{new.limit}", style="yellow"), soft_wrap=True)
     try:
         saved = _scheduled_store(mg.settings).add(
-            when, subject, drafts, image=image.path if image else None, alt=(image.alt or None) if image else None
+            when, subject, fit.drafts, image=image.path if image else None, alt=(image.alt or None) if image else None
         )
     except OSError as exc:
         raise ConfigError(f"cannot save the post: {exc}") from exc  # noqa: TRY003

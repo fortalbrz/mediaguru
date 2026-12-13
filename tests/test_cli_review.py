@@ -110,9 +110,12 @@ def test_review_dry_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 def test_review_caption_counts_ok_and_unchanged_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     add(tmp_path)
     ScheduledStore(tmp_path).add(WHEN, "too long", [draft("linkedin", "a" * 3001)])
-    chats(monkeypatch, FakeChat("NO ISSUES"), FakeChat("NO ISSUES"))
+    fit = FakeChat(*["a" * 3001] * 3)  # the over-limit post: the fit fails first, then its review
+    router = chats(monkeypatch, FakeChat("NO ISSUES"), fit, FakeChat("NO ISSUES"))
     res = runner.invoke(cli.app, ["review"])
     assert res.exit_code == 0, res.output
+    assert len(fit.prompts) == 3
+    assert len(router.made) == 3
     assert "2 reviewed · 0 fixed · 1 unchanged · 0 errors" in one_line(res.stdout)
     assert " ok " in f"{table_row(res.stdout, 'the subject')} "
     assert " unchanged " in f"{table_row(res.stdout, 'too long')} "
@@ -294,9 +297,11 @@ def test_review_progress_shows_the_reason_of_an_error(tmp_path: Path, monkeypatc
 
 def test_review_progress_shows_the_reason_of_an_unchanged_post(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ScheduledStore(tmp_path).add(WHEN, "too long", [draft("linkedin", "a" * 3001)])
-    chats(monkeypatch, FakeChat("NO ISSUES"))
+    fit = FakeChat(*["a" * 3001] * 3)
+    chats(monkeypatch, fit, FakeChat("NO ISSUES"))
     res = runner.invoke(cli.app, ["review"])
     assert res.exit_code == 0, res.output
+    assert len(fit.prompts) == 3
     text = one_line(res.stderr)
     assert "unchanged" in text
     assert "still has problems" in text
@@ -381,3 +386,17 @@ def test_review_ctrl_c_removes_the_spinner(tmp_path: Path, monkeypatch: pytest.M
     assert "[2/2] reviewing" in buffer.getvalue()
     assert not console._live_stack  # noqa: SLF001 - the spinner is gone
     assert res.stdout.strip() == "stopped: 1 reviewed, 1 fixed"
+
+
+def test_review_fits_a_saved_post_over_the_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    post = ScheduledStore(tmp_path).add(WHEN, "the subject", [draft("linkedin", "li text"), draft("x", "x" * 300)])
+    fit = FakeChat("a short X post")
+    router = chats(monkeypatch, fit, FakeChat("NO ISSUES"))
+    res = runner.invoke(cli.app, ["review"])
+    assert res.exit_code == 0, res.output
+    assert len(fit.prompts) == 1
+    assert len(router.made) == 2
+    assert table_row(res.stdout, "the subject").endswith("fixed x")
+    saved = saved_file(tmp_path, post).read_text(encoding="utf-8")
+    assert "a short X post" in saved
+    assert "x" * 300 not in saved

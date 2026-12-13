@@ -249,8 +249,10 @@ async def test_unknown_id_calls_no_callback(tmp_path: Path) -> None:
 async def test_post_over_its_limit_is_unchanged_never_ok(tmp_path: Path) -> None:
     store = ScheduledStore(tmp_path)
     post = add(store, pair(li="a" * 3001))
-    chat = FakeChat("NO ISSUES")
-    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(chat))
+    fit, chat = FakeChat(*["a" * 3001] * 3), FakeChat("NO ISSUES")  # the fit cannot shorten it, then the review
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(fit, chat))
+    assert len(fit.prompts) == 3
+    assert len(chat.prompts) == 1
     assert (result.status, result.applied) == ("unchanged", False)
     assert result.detail is not None
     assert "linkedin" in result.detail
@@ -262,7 +264,9 @@ async def test_discarded_fix_with_problems_is_unchanged(tmp_path: Path) -> None:
     store = ScheduledStore(tmp_path)
     post = add(store, pair(li="a" * 3001))
     too_long = f"===LINKEDIN===\n{'b' * 3001}\n===X===\nx text\n"
-    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(too_long)))
+    fit = FakeChat(*["a" * 3001] * 3)  # the fit cannot shorten the saved text either
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(fit, FakeChat(too_long)))
+    assert len(fit.prompts) == 3
     assert result.status == "unchanged"
     assert result.changes == ()
     assert store.pending()[0].drafts[0].text == "a" * 3001

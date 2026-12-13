@@ -109,7 +109,8 @@ def test_review_dry_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 def test_review_caption_counts_ok_and_unchanged_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     add(tmp_path)
-    ScheduledStore(tmp_path).add(WHEN, "too long", [draft("linkedin", "a" * 3001)])
+    # a later time: pending() lists it second, so the chats below are handed out in the order they are written
+    ScheduledStore(tmp_path).add(WHEN + timedelta(minutes=1), "too long", [draft("linkedin", "a" * 3001)])
     fit = FakeChat(*["a" * 3001] * 3)  # the over-limit post: the fit fails first, then its review
     router = chats(monkeypatch, FakeChat("NO ISSUES"), fit, FakeChat("NO ISSUES"))
     res = runner.invoke(cli.app, ["review"])

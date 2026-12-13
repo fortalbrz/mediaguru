@@ -274,6 +274,22 @@ async def test_review_keeps_refusing_an_over_limit_proposal(tmp_path: Path) -> N
     assert not review_backups(tmp_path, post)
 
 
+async def test_review_keeps_a_successful_fit_when_its_proposal_is_refused(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = saved_post(store)
+    fit = FakeChat("a short X post")
+    review = FakeChat(f"===LINKEDIN===\nli text\n===X===\n{LONG_X}\n")  # an over-limit proposal: refused
+    router = Router(fit, review)
+    result = await review_post(review_settings(tmp_path), store, post, chat_factory=router)
+    assert len(fit.prompts) == 1
+    assert len(review.prompts) == 1
+    assert (result.status, result.applied, result.changes, result.detail) == ("fixed", True, ("x",), None)
+    assert [d.text for d in result.drafts] == ["li text", "a short X post"]
+    [now] = store.pending()
+    assert [d.text for d in now.drafts] == ["li text", "a short X post"]  # the fitted text, not the proposal
+    assert review_backups(tmp_path, post)
+
+
 async def test_review_fit_failure_stays_unchanged_with_problems(tmp_path: Path) -> None:
     store = ScheduledStore(tmp_path)
     post = saved_post(store)

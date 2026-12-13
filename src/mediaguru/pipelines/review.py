@@ -79,14 +79,17 @@ def post_view(settings: Settings, drafts: Sequence[Draft]) -> Settings:
 
 
 def _judge(post: SavedPost, outcome: ReviewOutcome) -> ReviewResult:
-    """Classify a review; ``fixed`` here is not applied yet. Any draft with problems means ``unchanged``."""
+    """Classify a review; ``fixed`` here is not applied yet. Any draft with problems means ``unchanged``.
+
+    A discarded proposal keeps the saved text, except for what the fit step shortened: that is still a fix.
+    """
     reviewed = tuple(outcome.drafts)
     problems = "; ".join(f"{_label(d)}: {p}" for d in reviewed for p in d.problems)
     if problems:
         return ReviewResult(post, "unchanged", post.drafts, (), False, f"still has problems: {problems}")
-    if outcome.verdict == "discarded":
-        return ReviewResult(post, "unchanged", post.drafts, (), False, FIX_DISCARDED)
     changes = tuple(_label(new) for old, new in zip(post.drafts, reviewed, strict=True) if old.text != new.text)
+    if outcome.verdict == "discarded" and not changes:  # a refused proposal; a fit that worked is still a fix
+        return ReviewResult(post, "unchanged", post.drafts, (), False, FIX_DISCARDED)
     if not changes:  # only length/limit/parts were remeasured: nothing worth a rewrite
         return ReviewResult(post, "ok", post.drafts, (), False)
     return ReviewResult(post, "fixed", reviewed, changes, False)

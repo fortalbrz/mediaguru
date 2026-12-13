@@ -263,7 +263,9 @@ class ScheduledStore:
         """Put a claimed post back as pending with only the ``drafts`` still to publish (its time is unchanged).
 
         The drafts that were published are dropped from the file, so the next round sends only the rest; ``results``
-        are added to the post's ``sent`` history.
+        are added to the post's ``sent`` history. The new content is written over the claimed ``<id>.running`` (temp
+        file, then rename) and that file is renamed to ``<id>.json`` in one step: nothing is ever deleted, so a claim
+        another process takes the moment the post is pending again is never lost.
 
         Args:
             post: The claimed post.
@@ -276,8 +278,10 @@ class ScheduledStore:
         """  # ruff: ignore[docstring-extraneous-exception]
         if not drafts:
             raise ValidationError("a pending post needs at least one draft")
+        running = self._path(post, ".running")
+        pending = self._path(post, ".json")
         _write_json(
-            self._path(post, ".json"),
+            running,
             {
                 "id": post.id,
                 "when": post.when.isoformat(),
@@ -290,7 +294,22 @@ class ScheduledStore:
                 "last_error": error,
             },
         )
-        self._path(post, ".running").unlink(missing_ok=True)
+        running.replace(pending)
+
+    def _backup(self, post: SavedPost, source: Path) -> Path:
+        """Copy ``source`` to ``<id>.bak-<YYYYmmddTHHMMSS>`` (``-2``, ``-3``... when taken); never overwrites."""
+        data = source.read_bytes()
+        base = self._path(post, f".bak-{datetime.now():%Y%m%dT%H%M%S}")  # noqa: DTZ005 - local like the post ids
+        target, n = base, 1
+        while True:
+            try:
+                with target.open("xb") as fh:  # exclusive create: an existing backup is never replaced
+                    fh.write(data)
+            except FileExistsError:
+                n += 1
+                target = base.with_name(f"{base.name}-{n}")
+                continue
+            return target
 
     def _read_claimed(self, running: Path, post: SavedPost) -> tuple[SavedPost, str | None] | None:
         """The claimed file as it is now and its ``last_error``; None when unreadable or its drafts are not ``post.drafts``."""  # noqa: E501
@@ -303,14 +322,15 @@ class ScheduledStore:
         return (current, last_error) if current.drafts == post.drafts else None
 
     def replace_drafts(self, post: SavedPost, drafts: Sequence[Draft]) -> bool:
-        """Swap the drafts of a pending post for ``drafts``, keeping the previous file as ``<id>.bak``.
+        """Swap the drafts of a pending post for ``drafts``, keeping the previous file as ``<id>.bak-<timestamp>``.
 
         The post is claimed while it is rewritten, so a scheduler cannot publish it meanwhile. A runner may also have
         published part of it (and put the rest back with fewer drafts) between the moment ``post`` was read and the
         claim: the claimed file is read again and, when its drafts are not ``post.drafts``, the claim is undone and
         nothing is replaced, because the stale copy would publish the same drafts twice.
         Everything else (``when``, ``sent``, ``last_error`` ...) comes from the claimed file, so later runner rounds
-        and hand edits are kept.
+        and hand edits are kept. Any failure or interruption (Ctrl+C included) before the rewrite puts the claim back,
+        so the post is never left stranded as ``.running``. Earlier backups are never overwritten.
 
         Args:
             post: The pending post as it was read.
@@ -335,10 +355,10 @@ class ScheduledStore:
             if claimed is None:
                 running.replace(pending)
                 return False
-            shutil.copyfile(running, self._path(post, ".bak"))
+            self._backup(post, running)
             self.release(claimed[0], drafts, [], claimed[1])  # the file's own fields, not the stale ``post``
-        except OSError:
-            if not pending.exists():  # never undo over a file ``release`` already wrote
+        except BaseException:  # Ctrl+C or a bug too: never leave the post stranded as .running
+            if not pending.exists():  # release is atomic: .json exists only once it has finished
                 with contextlib.suppress(OSError):
                     running.replace(pending)
             raise

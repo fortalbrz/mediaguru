@@ -45,6 +45,10 @@ def files(tmp_path: Path, post: SavedPost, suffix: str) -> Path:
     return tmp_path / "scheduled" / f"{post.id}{suffix}"
 
 
+def backups(tmp_path: Path, post: SavedPost) -> list[Path]:
+    return list((tmp_path / "scheduled").glob(f"{post.id}.bak*"))
+
+
 def test_post_view_keeps_only_post_slots(tmp_path: Path) -> None:
     view = post_view(settings(tmp_path), [saved("x", "a", "en"), saved("x", "b", "pt")])
     assert view.platforms == ("x",)
@@ -65,7 +69,7 @@ async def test_ok_when_no_issues(tmp_path: Path) -> None:
     result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat("NO ISSUES")))
     assert result == ReviewResult(post, "ok", post.drafts, (), False, None)
     assert files(tmp_path, post, ".json").read_bytes() == before
-    assert not files(tmp_path, post, ".bak").exists()
+    assert not backups(tmp_path, post)
 
 
 async def test_fixed_is_written(tmp_path: Path) -> None:
@@ -80,7 +84,7 @@ async def test_fixed_is_written(tmp_path: Path) -> None:
     assert [d.text for d in result.drafts] == ["fixed li", "x text"]
     [now] = store.pending()
     assert [d.text for d in now.drafts] == ["fixed li", "x text"]
-    assert files(tmp_path, post, ".bak").exists()
+    assert backups(tmp_path, post)
     assert (now.image, now.alt, now.when) == (post.image, "alt text", WHEN)
 
 
@@ -92,7 +96,7 @@ async def test_dry_does_not_write(tmp_path: Path) -> None:
     assert (result.status, result.applied, result.changes) == ("fixed", False, ("linkedin",))
     assert [d.text for d in result.drafts] == ["fixed li", "x text"]
     assert files(tmp_path, post, ".json").read_bytes() == before
-    assert not files(tmp_path, post, ".bak").exists()
+    assert not backups(tmp_path, post)
 
 
 async def test_link_only_fix_needs_no_model_change(tmp_path: Path) -> None:
@@ -124,7 +128,7 @@ async def test_unfittable_fix_keeps_original(tmp_path: Path) -> None:
     assert "fix does not fit the limits" in result.detail
     assert result.drafts == post.drafts
     assert [d.text for d in store.pending()[0].drafts] == ["li text", "x text"]
-    assert not files(tmp_path, post, ".bak").exists()
+    assert not backups(tmp_path, post)
 
 
 async def test_post_over_its_limit_is_unchanged_never_ok(tmp_path: Path) -> None:
@@ -136,7 +140,7 @@ async def test_post_over_its_limit_is_unchanged_never_ok(tmp_path: Path) -> None
     assert result.detail is not None
     assert "linkedin" in result.detail
     assert result.drafts == post.drafts
-    assert not files(tmp_path, post, ".bak").exists()
+    assert not backups(tmp_path, post)
 
 
 async def test_discarded_fix_with_problems_is_unchanged(tmp_path: Path) -> None:
@@ -247,7 +251,7 @@ async def test_echo_of_the_original_is_ok_and_writes_nothing(tmp_path: Path) -> 
     result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(echo)))
     assert (result.status, result.applied, result.changes, result.detail) == ("ok", False, (), None)
     assert files(tmp_path, post, ".json").read_bytes() == before
-    assert not files(tmp_path, post, ".bak").exists()
+    assert not backups(tmp_path, post)
 
 
 async def test_discarded_over_limit_fix_is_unchanged(tmp_path: Path) -> None:
@@ -256,4 +260,4 @@ async def test_discarded_over_limit_fix_is_unchanged(tmp_path: Path) -> None:
     too_long = f"===LINKEDIN===\n{'a' * 3001}\n===X===\nx text\n"
     result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(too_long)))
     assert (result.status, result.detail) == ("unchanged", "fix does not fit the limits; the saved text was kept")
-    assert not files(tmp_path, post, ".bak").exists()
+    assert not backups(tmp_path, post)

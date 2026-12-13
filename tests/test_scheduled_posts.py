@@ -6,12 +6,14 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from mediaguru import scheduled_posts
 from mediaguru.drafting import Draft
 from mediaguru.errors import ValidationError
 from mediaguru.scheduled_posts import ScheduledStore
@@ -265,9 +267,34 @@ def test_replace_drafts_rewrites_and_backs_up(tmp_path: Path) -> None:
         post.created,
     )
     folder = tmp_path / "scheduled"
-    backup = json.loads((folder / f"{post.id}.bak").read_text(encoding="utf-8"))
+    [bak] = folder.glob(f"{post.id}.bak*")
+    assert re.fullmatch(rf"{post.id}\.bak-\d{{8}}T\d{{6}}", bak.name)
+    backup = json.loads(bak.read_text(encoding="utf-8"))
     assert [d["text"] for d in backup["drafts"]] == [d.text for d in DRAFTS]
     assert not list(folder.glob("*.running"))
+
+
+class FrozenNow(datetime):
+    """``datetime`` whose ``now()`` is always the same second (backup names collide)."""
+
+    @classmethod
+    def now(cls, tz: object = None) -> FrozenNow:  # noqa: ARG003
+        return cls(2026, 12, 13, 10, 0, 0)
+
+
+def test_replace_drafts_never_overwrites_a_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("mediaguru.scheduled_posts.datetime", FrozenNow)
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    for text in ("first", "second", "third"):
+        [current] = store.pending()
+        assert store.replace_drafts(current, (Draft("linkedin", "pt-BR", text, len(text), 3000, ()),)) is True
+    folder = tmp_path / "scheduled"
+    stem = f"{post.id}.bak-20261213T100000"
+    names = sorted(p.name for p in folder.glob(f"{post.id}.bak*"))
+    assert names == [stem, f"{stem}-2", f"{stem}-3"]
+    old = [json.loads((folder / n).read_text(encoding="utf-8"))["drafts"][0]["text"] for n in names]
+    assert old == [DRAFTS[0].text, "first", "second"]
 
 
 def test_replace_drafts_false_when_claimed(tmp_path: Path) -> None:
@@ -275,7 +302,10 @@ def test_replace_drafts_false_when_claimed(tmp_path: Path) -> None:
     post = store.add(WHEN, "s", DRAFTS)
     assert store.claim(post)
     assert store.replace_drafts(post, NEW_DRAFTS) is False
-    assert not list((tmp_path / "scheduled").glob("*.bak"))
+    folder = tmp_path / "scheduled"
+    assert not list(folder.glob("*.bak*"))
+    assert (folder / f"{post.id}.running").exists()  # the other claim is intact
+    assert not (folder / f"{post.id}.json").exists()
 
 
 def test_replace_drafts_false_when_file_changed_since_read(tmp_path: Path) -> None:
@@ -288,7 +318,7 @@ def test_replace_drafts_false_when_file_changed_since_read(tmp_path: Path) -> No
     [again] = store.pending()
     assert again.drafts == DRAFTS[1:]
     assert not list(folder.glob("*.running"))
-    assert not list(folder.glob("*.bak"))
+    assert not list(folder.glob("*.bak*"))
 
 
 def test_replace_drafts_false_and_unclaimed_when_the_file_is_unreadable(tmp_path: Path) -> None:
@@ -325,12 +355,85 @@ def test_replace_drafts_unclaims_the_post_when_the_backup_fails(
     def boom(*_args: object, **_kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr("mediaguru.scheduled_posts.shutil.copyfile", boom)
+    monkeypatch.setattr(store, "_backup", boom)
     with pytest.raises(OSError, match="disk full"):
         store.replace_drafts(post, NEW_DRAFTS)
     [again] = store.pending()
     assert again.drafts == DRAFTS
     assert not list((tmp_path / "scheduled").glob("*.running"))
+
+
+def test_release_writes_over_the_claim_and_never_unlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)
+
+    def no_unlink(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("release must not unlink")  # noqa: EM101, TRY003
+
+    monkeypatch.setattr(Path, "unlink", no_unlink)
+    store.release(post, DRAFTS[1:], [{"ok": True}], "linkedin: 500")
+    folder = tmp_path / "scheduled"
+    assert not list(folder.glob("*.running"))
+    [again] = store.pending()
+    assert again.drafts == DRAFTS[1:]
+    assert again.sent == ({"ok": True},)
+    assert json.loads((folder / f"{post.id}.json").read_text(encoding="utf-8"))["last_error"] == "linkedin: 500"
+
+
+def test_release_never_deletes_a_claim_taken_meanwhile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)
+    folder = tmp_path / "scheduled"
+    real_write = scheduled_posts._write_json
+
+    def write_then_someone_claims(path: Path, payload: dict[str, object]) -> None:
+        real_write(path, payload)
+        pending = folder / f"{post.id}.json"
+        if pending.exists():  # another runner claims the file the moment it appears
+            pending.replace(folder / f"{post.id}.running")
+
+    monkeypatch.setattr(scheduled_posts, "_write_json", write_then_someone_claims)
+    store.release(post, DRAFTS[1:], [])
+    [left] = [p for p in folder.iterdir() if p.name.startswith(post.id)]  # the post did not vanish
+    assert json.loads(left.read_text(encoding="utf-8"))["drafts"][0]["text"] == DRAFTS[1].text
+
+
+def test_replace_drafts_leaves_the_post_pending_when_release_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+
+    def disk_full(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(scheduled_posts, "_write_json", disk_full)
+    with pytest.raises(OSError, match="disk full"):
+        store.replace_drafts(post, NEW_DRAFTS)
+    folder = tmp_path / "scheduled"
+    assert not list(folder.glob("*.running"))  # never stranded ...
+    [again] = store.pending()  # ... never deleted: claimable as .json with its drafts
+    assert again.drafts == DRAFTS
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, TypeError])
+def test_replace_drafts_restores_the_claim_on_any_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: type[BaseException]
+) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+
+    def interrupted(*_args: object, **_kwargs: object) -> None:
+        raise stop
+
+    monkeypatch.setattr(store, "release", interrupted)
+    with pytest.raises(stop):
+        store.replace_drafts(post, NEW_DRAFTS)
+    assert not list((tmp_path / "scheduled").glob("*.running"))
+    [again] = store.pending()
+    assert again.drafts == DRAFTS
 
 
 def test_replace_drafts_keeps_what_changed_on_disk_since_the_read(tmp_path: Path) -> None:

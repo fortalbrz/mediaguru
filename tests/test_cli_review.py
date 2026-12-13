@@ -81,7 +81,7 @@ def test_review_dry_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert res.exit_code == 0, res.output
     assert "would fix" in res.output
     assert saved_file(tmp_path, post).read_bytes() == before
-    assert not (tmp_path / "scheduled" / f"{post.id}.bak").exists()
+    assert not list((tmp_path / "scheduled").glob(f"{post.id}.bak*"))
 
 
 def test_review_ok_and_unchanged_captions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

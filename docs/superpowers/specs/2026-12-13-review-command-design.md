@@ -27,7 +27,7 @@ waiting queue in line with the **current** settings without redrafting from scra
   is discarded; original kept, result `unchanged`. An empty model reply is an error. Per-post failures are logged and
   reported, never abort the batch (AGENTS.md section 4).
 - Output: rounded table (When, Subject, Result: ok/fixed/would fix/unchanged/error, Changes) plus a totals line.
-  `--json` items carry `drafts` (the reviewed text) and `previous` (the saved text). `--dry` writes nothing. Exit
+  `--json` items carry `drafts` (the reviewed text) and `previous` (the saved text). `--dry` writes nothing. Progress for each post is printed to stderr as it is reviewed. Exit
   non-zero if any post errored; Ctrl+C prints `stopped` and exits 130.
 - Known limit: a fixed post that is already due may still be published with its old text by a `run_scheduler` round
   that loaded it before the rewrite (reported as detail `due now: ...`).

@@ -246,3 +246,88 @@ def test_stale_running_lists_only_old_claims(tmp_path: Path) -> None:
     os.utime(folder / f"{old.id}.running", (ago, ago))  # claimed two hours ago and never finished
     assert store.stale_running() == [folder / f"{old.id}.running"]  # fresh: claimed just now, saved long ago
     assert store.stale_running(timedelta(0)) == sorted(folder.glob("*.running"))
+
+
+NEW_DRAFTS = (Draft("linkedin", "pt-BR", "Texto revisado", 14, 3000, ()),)
+
+
+def test_replace_drafts_rewrites_and_backs_up(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "Subject", DRAFTS, alt="an alt")
+    assert store.replace_drafts(post, NEW_DRAFTS) is True
+    [again] = store.pending()
+    assert again.drafts == NEW_DRAFTS
+    assert (again.when, again.subject, again.image, again.alt, again.created) == (
+        post.when,
+        post.subject,
+        post.image,
+        post.alt,
+        post.created,
+    )
+    folder = tmp_path / "scheduled"
+    backup = json.loads((folder / f"{post.id}.bak").read_text(encoding="utf-8"))
+    assert [d["text"] for d in backup["drafts"]] == [d.text for d in DRAFTS]
+    assert not list(folder.glob("*.running"))
+
+
+def test_replace_drafts_false_when_claimed(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)
+    assert store.replace_drafts(post, NEW_DRAFTS) is False
+    assert not list((tmp_path / "scheduled").glob("*.bak"))
+
+
+def test_replace_drafts_false_when_file_changed_since_read(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)  # the runner publishes part of it ...
+    store.release(post, DRAFTS[1:], [{"ok": True}])  # ... and puts the rest back
+    assert store.replace_drafts(post, NEW_DRAFTS) is False  # our copy is stale: would republish DRAFTS[0]
+    folder = tmp_path / "scheduled"
+    [again] = store.pending()
+    assert again.drafts == DRAFTS[1:]
+    assert not list(folder.glob("*.running"))
+    assert not list(folder.glob("*.bak"))
+
+
+def test_replace_drafts_false_and_unclaimed_when_the_file_is_unreadable(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    path = tmp_path / "scheduled" / f"{post.id}.json"
+    path.write_text("{ not json", encoding="utf-8")
+    assert store.replace_drafts(post, NEW_DRAFTS) is False
+    assert path.read_text(encoding="utf-8") == "{ not json"
+    assert not list(path.parent.glob("*.running"))
+
+
+def test_replace_drafts_empty_raises(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    with pytest.raises(ValidationError):
+        store.replace_drafts(post, [])
+    assert [p.drafts for p in store.pending()] == [DRAFTS]  # not even claimed
+
+
+def test_replace_drafts_refuses_an_id_that_leaves_the_folder(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = dataclasses.replace(store.add(WHEN, "s", DRAFTS), id="../evil")
+    with pytest.raises(ValidationError):
+        store.replace_drafts(post, NEW_DRAFTS)
+
+
+def test_replace_drafts_unclaims_the_post_when_the_backup_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr("mediaguru.scheduled_posts.shutil.copyfile", boom)
+    with pytest.raises(OSError, match="disk full"):
+        store.replace_drafts(post, NEW_DRAFTS)
+    [again] = store.pending()
+    assert again.drafts == DRAFTS
+    assert not list((tmp_path / "scheduled").glob("*.running"))

@@ -292,6 +292,53 @@ class ScheduledStore:
         )
         self._path(post, ".running").unlink(missing_ok=True)
 
+    def _still_holds(self, running: Path, post: SavedPost) -> bool:
+        """True when the claimed file at ``running`` still holds exactly ``post.drafts`` (False when unreadable)."""
+        try:
+            return self._load(running).drafts == post.drafts
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("not replacing the drafts of unreadable scheduled post %s: %s", running, exc)
+            return False
+
+    def replace_drafts(self, post: SavedPost, drafts: Sequence[Draft]) -> bool:
+        """Swap the drafts of a pending post for ``drafts``, keeping the previous file as ``<id>.bak``.
+
+        The post is claimed while it is rewritten, so a scheduler cannot publish it meanwhile. A runner may also have
+        published part of it (and put the rest back with fewer drafts) between the moment ``post`` was read and the
+        claim: the claimed file is read again and, when its drafts are not ``post.drafts``, the claim is undone and
+        nothing is replaced, because the stale copy would publish the same drafts twice.
+
+        Args:
+            post: The pending post as it was read.
+            drafts: The new drafts; at least one.
+
+        Returns:
+            True when replaced; False when another runner holds the post or its file no longer holds ``post.drafts``
+            (or cannot be read).
+
+        Raises:
+            ValidationError: The post id would leave the folder, or ``drafts`` is empty.
+            OSError: The backup or the rewrite failed (the post is put back unchanged when it can be).
+        """  # ruff: ignore[docstring-extraneous-exception]
+        if not drafts:
+            raise ValidationError("a pending post needs at least one draft")
+        if not self.claim(post):
+            return False
+        running = self._path(post, ".running")
+        pending = self._path(post, ".json")
+        try:
+            if not self._still_holds(running, post):
+                running.replace(pending)
+                return False
+            shutil.copyfile(running, self._path(post, ".bak"))
+            self.release(post, drafts, [])
+        except OSError:
+            if not pending.exists():  # never undo over a file ``release`` already wrote
+                with contextlib.suppress(OSError):
+                    running.replace(pending)
+            raise
+        return True
+
     def finish(  # noqa: PLR0913
         self,
         post: SavedPost,

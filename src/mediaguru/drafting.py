@@ -548,7 +548,8 @@ class DraftSession:
             thread: Draft the X post as a thread (``[llm] x_thread_prompt``) instead of one post (``x_prompt``).
 
         Returns:
-            One draft per platform and language; over-limit ones are shortened once, then flagged, never cut.
+            One draft per platform and language; over-limit ones are shortened (by the author, then by the shared fit
+            step of :mod:`mediaguru.fitting`), and flagged when that fails, never cut.
 
         Raises:
             ValidationError: Empty instruction or a model reply that does not follow the format.
@@ -564,6 +565,10 @@ class DraftSession:
             drafts = await self._proofread(chat, drafts)
         if self.settings.translator and len(self.settings.languages) > 1:
             drafts = await self._translate_review(chat, drafts)
+        if any(not d.ok for d in drafts):
+            from mediaguru.fitting import fit_drafts  # noqa: PLC0415  (fitting imports this module)
+
+            drafts = list((await fit_drafts(self.settings, drafts, chat_factory=self._factory)).drafts)
         return drafts
 
     def remeasure(self, drafts: Sequence[Draft]) -> list[Draft]:

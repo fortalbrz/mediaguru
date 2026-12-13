@@ -263,3 +263,15 @@ async def test_fit_text_allows_what_the_original_already_has(tmp_path: Path) -> 
     original = '"' + "a" * 300 + '"'
     reply = '"' + "a" * 200 + '"'
     assert await fit_text(settings(tmp_path), original, "x", chat_factory=Router(FakeChat(reply))) == reply
+
+
+async def test_fit_drafts_measures_each_draft_alone_so_a_single_post_next_to_a_thread_stays_single(
+    tmp_path: Path,
+) -> None:
+    cfg = settings(tmp_path)
+    single = make(cfg, "x", "just one")
+    tweets = thread(cfg, "first", "second")
+    result = await fit_drafts(cfg, [single, tweets], chat_factory=Router())
+    assert result.drafts == (single, tweets)
+    assert not result.drafts[0].thread
+    assert result.drafts[1].thread

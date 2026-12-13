@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import sys
+from collections.abc import Callable
 
 import pytest
 
@@ -32,6 +33,12 @@ class FakeChat:
 def reply(li: str = "LinkedIn 🚀", x: str = "X 🔥", lang: str | None = None) -> str:
     tag = f":{lang}" if lang else ""
     return f"===LINKEDIN{tag}===\n{li}\n===X{tag}===\n{x}\n"
+
+
+def chats(*made: FakeChat) -> Callable[[object], FakeChat]:
+    """A chat factory that hands out the given chats in order: the author first, then one per fit request."""
+    pending = iter(made)
+    return lambda _settings: next(pending)
 
 
 def session(chat: FakeChat, **kw: object) -> DraftSession:
@@ -140,8 +147,10 @@ async def test_over_limit_triggers_one_retry_and_recovers() -> None:
 
 async def test_still_over_limit_is_flagged_not_truncated() -> None:
     chat = FakeChat(reply("ok", "a" * 300), reply("ok", "a" * 290))
-    drafts = await session(chat).adraft("risk")
-    assert len(chat.prompts) == 2  # exactly one retry
+    fit = FakeChat("a" * 290, "a" * 290, "a" * 290)  # the shared fit step also fails: three attempts, all too long
+    drafts = await DraftSession(Settings(env={}), chat_factory=chats(chat, fit)).adraft("risk")  # type: ignore[arg-type]
+    assert len(chat.prompts) == 2  # exactly one retry by the author
+    assert len(fit.prompts) == 3
     bad = drafts[1]
     assert bad.text == "a" * 290
     assert not bad.ok
@@ -347,8 +356,10 @@ async def test_thread_tweets_are_checked_one_by_one() -> None:
     chat = FakeChat(
         f"===LINKEDIN===\nli\n===X===\nok\n---\n{'a' * 300}\n", f"===LINKEDIN===\nli\n===X===\nok\n---\n{'a' * 300}\n"
     )
-    drafts = await session(chat).adraft("risk", thread=True)
+    fit = FakeChat("a" * 300, "a" * 300, "a" * 300)  # the shared fit step fails too, for the long tweet only
+    drafts = await DraftSession(Settings(env={}), chat_factory=chats(chat, fit)).adraft("risk", thread=True)  # type: ignore[arg-type]
     assert len(chat.prompts) == 2  # one shorten retry
+    assert len(fit.prompts) == 3
     assert drafts[1].problems
     assert drafts[1].problems[0].startswith("tweet 2:")
     assert drafts[1].length > 280

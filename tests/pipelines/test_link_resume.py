@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
-from mediaguru.drafting import Draft
+from mediaguru.drafting import Draft, DraftSession
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.pipelines import link_resume, web
 from mediaguru.pipelines.link_resume import (
@@ -1011,7 +1011,8 @@ async def test_publish_dry_run_validates_and_sends_nothing(tmp_path: Path) -> No
     assert mg.sent_threads == []
     assert [(p, dry) for p, _, dry in mg.posts] == [("linkedin", True), ("x", True)]
     assert done.published is False
-    assert [d for d, _ in done.results] == list(DRAFTS)
+    measured = DraftSession(settings(tmp_path)).remeasure(DRAFTS)  # the fit step re-measures drafts
+    assert [d for d, _ in done.results] == measured
     assert all(r.dry_run for _, answers in done.results for r in answers)
     assert done.document is run.document
     assert done.summary == run.summary

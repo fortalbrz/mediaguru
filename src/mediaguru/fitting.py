@@ -263,7 +263,8 @@ async def fit_drafts(
     Returns:
         The drafts in the same order, what was fitted and what failed.
     """
-    measured = DraftSession(settings).remeasure(drafts)
+    session = DraftSession(settings)
+    measured = [session.remeasure([d])[0] for d in drafts]  # one by one: a list may mix threads and single posts
     out: list[Draft] = []
     fitted: list[str] = []
     failed: list[tuple[str, str]] = []

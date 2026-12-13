@@ -85,7 +85,7 @@ Artifacts: `graphify-out/GRAPH_REPORT.md` (god nodes, communities, import cycles
   tokens only in `<data_dir>/tokens.json`; neither is ever logged or returned remotely.
 * Redirect URI = `<public_url>/<platform>/auth` (default `http://127.0.0.1:8083/...`).
 * Core imports must not require `fastapi`/`fastmcp`/`waitress`/`pyllmrouter`.
-* LinkedIn 3000 / X (tier) limits are always part of the drafting system prompt and re-checked with `Platform.validate`; text is never truncated.
+* LinkedIn 3000 / X (tier) limits are always part of the drafting system prompt (and of the translation reviewer's, whatever `translator_prompt` says) and re-checked with `Platform.validate`; text is never truncated.
 * Default tests are offline; live tests are `@pytest.mark.live`.
 * Pipelines publish after a confirmation (`--yes` skips it); answering an HH:MM to it saves the posts instead. The scheduler drafts and saves, never publishes and never waits; `run_scheduler` publishes, unattended and without asking again (the save was the confirmation); a claimed post is never published twice; a post leaves the waiting list only once every draft is confirmed published, so one that failed on a platform (say X) stays saved with just the failed drafts and is retried every round, while a post whose outcome is unknown (a crash or Ctrl+C mid-send) is not retried and is recorded in `done/<id>.json` with its error; one failing scheduled post never stops the others.
 * Chat free text is only a conversation (`TalkSession`); drafting starts with `/write SUBJECT` and a pipeline only with its own command (`/common_topic`, `/arxiv`, `/resume`, `/scheduler`).

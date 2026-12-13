@@ -629,8 +629,8 @@ async def test_translation_review_then_revision_improves_the_localized_posts() -
         ("x", "en-US", "x en"),
     ]
     assert len(factory.made) == 3
-    assert "Original (pt-BR):\nli pt" in li_rev.prompts[0]
-    assert "Version to review (en-US):\nli en" in li_rev.prompts[0]
+    assert "Original (pt-BR) [5 of 3000 characters]:\nli pt" in li_rev.prompts[0]
+    assert "Version to review (en-US) [5 of 3000 characters]:\nli en" in li_rev.prompts[0]
     assert "x en" not in li_rev.prompts[0]
     revision = author.prompts[1]
     assert "calque in 'li en'" in revision
@@ -660,6 +660,74 @@ async def test_a_custom_translator_prompt_replaces_the_persona_but_keeps_the_for
     assert "grumpy linguist" in li_rev.system
     assert "adapter of translations" not in li_rev.system
     assert "Do NOT rewrite" in li_rev.system
+
+
+@pytest.mark.parametrize("custom", [None, "You are a grumpy linguist."])
+async def test_the_translator_system_always_states_the_limits_by_code(custom: str | None) -> None:
+    li_rev, x_rev = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    kw = {"translator_prompt": custom} if custom else {}
+    s, _ = translate(FakeChat(two_languages()), li_rev, x_rev, **kw)
+    await s.adraft("risk")
+    assert "HARD LIMIT" in li_rev.system
+    assert "3000 characters" in li_rev.system
+    assert "emoji" not in li_rev.system
+    assert "URL" not in li_rev.system
+    assert "tweet" not in li_rev.system
+    assert "within the limit" in li_rev.system
+    assert "HARD LIMIT" in x_rev.system
+    assert "280 characters" in x_rev.system
+    assert "emoji counts as 2" in x_rev.system
+    assert "URL as 23" in x_rev.system
+    assert "within the limit" in x_rev.system
+    assert "EACH tweet" not in x_rev.system
+
+
+async def test_the_translator_system_applies_the_x_limit_to_each_tweet_of_a_thread() -> None:
+    thread = (
+        "===LINKEDIN:pt-BR===\nli pt\n===X:pt-BR===\nhook pt\n---\nsecond pt\n"
+        "===LINKEDIN:en-US===\nli en\n===X:en-US===\nhook en\n---\nsecond en\n"
+    )
+    li_rev, x_rev = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = translate(FakeChat(thread), li_rev, x_rev, translator_prompt="You are a grumpy linguist.")
+    await s.adraft("risk", thread=True)
+    assert "EACH tweet" in x_rev.system
+    assert "EACH tweet" not in li_rev.system
+    assert "[9 of 280 characters]" in x_rev.prompts[0]
+
+
+async def test_the_translation_reviewer_is_told_the_current_length_of_both_versions() -> None:
+    author = FakeChat(two_languages(x_pt="x 🚀 pt", x_en="x en"))
+    li_rev, x_rev = FakeChat("NO ISSUES"), FakeChat("NO ISSUES")
+    s, _ = translate(author, li_rev, x_rev)
+    await s.adraft("risk")
+    assert "Original (pt-BR) [7 of 280 characters]:\nx 🚀 pt" in x_rev.prompts[0]
+    assert "Version to review (en-US) [4 of 280 characters]:\nx en" in x_rev.prompts[0]
+
+
+async def test_the_translation_revision_names_the_limits_of_the_involved_platforms() -> None:
+    author = FakeChat(two_languages(), two_languages(li_en="li en v2"))
+    s, _ = translate(author, FakeChat("1. calque"), FakeChat("NO ISSUES"))
+    await s.adraft("risk")
+    revision = author.prompts[1]
+    assert "LinkedIn 3000 characters" in revision
+    assert "X 280" not in revision
+    assert "exceed" in revision
+
+
+async def test_the_translation_revision_names_the_x_counting_and_the_per_tweet_limit() -> None:
+    thread = (
+        "===LINKEDIN:pt-BR===\nli pt\n===X:pt-BR===\nhook pt\n---\nsecond pt\n"
+        "===LINKEDIN:en-US===\nli en\n===X:en-US===\nhook en\n---\nsecond en\n"
+    )
+    author = FakeChat(thread, thread)
+    s, _ = translate(author, FakeChat("NO ISSUES"), FakeChat("1. calque"))
+    await s.adraft("risk", thread=True)
+    revision = author.prompts[1]
+    assert "X 280 characters" in revision
+    assert "LinkedIn 3000" not in revision
+    assert "emoji counts 2" in revision
+    assert "URL 23" in revision
+    assert "every tweet" in revision
 
 
 async def test_translation_with_no_issues_means_no_revision() -> None:

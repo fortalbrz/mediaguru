@@ -714,13 +714,24 @@ class DraftSession:
         return await self._revise(chat, drafts, prompt)
 
     def _translator_system(self, platform: str, language: str) -> str:
-        """The translation reviewer's system prompt: persona, the target language and platform, the reply format."""  # noqa: E501
+        """The translation reviewer's system prompt: persona, the target language and platform, the limit, the format.
+
+        The limit paragraph is appended by code, so it holds whatever ``translator_prompt`` says.
+        """  # noqa: E501
         s = self.settings
+        limit = _limits(s)[platform]
+        if platform == "x":
+            counting = " On X an emoji counts as 2 characters and any URL as 23."
+            if self._thread:
+                counting += f" The X post is a thread: the limit of {limit} applies to EACH tweet on its own."
+        else:
+            counting = ""
         return (
             f"{s.translator_prompt or DEFAULT_TRANSLATOR_PROMPT}\n\nThe target language is {language}; the original "
-            f"language is {s.languages[0]}. The post is for {'LinkedIn' if platform == 'linkedin' else 'X'} "
-            f"(hard limit: {_limits(s)[platform]} characters, so a better wording must not be longer).\n\n"
-            f"{_TRANSLATOR_FORMAT}"
+            f"language is {s.languages[0]}. The post is for {'LinkedIn' if platform == 'linkedin' else 'X'}.\n\n"
+            f"HARD LIMIT, never exceeded: {limit} characters.{counting} Every replacement you propose must keep the "
+            "whole post within the limit: a fix that would make it longer than the limit must be shortened or "
+            f"omitted.\n\n{_TRANSLATOR_FORMAT}"
         )
 
     async def _review_translation(self, original: Draft, localized: Draft) -> str | None:
@@ -729,8 +740,10 @@ class DraftSession:
             chat = (self._factory or default_chat)(self.settings)
             chat.set_system_message(self._translator_system(localized.platform, localized.language or ""))
             prompt = (
-                f"Original ({original.language}):\n{_render(original)}\n\n"
-                f"Version to review ({localized.language}):\n{_render(localized)}"
+                f"Original ({original.language}) [{original.length} of {original.limit} characters]:\n"
+                f"{_render(original)}\n\n"
+                f"Version to review ({localized.language}) [{localized.length} of {localized.limit} characters]:\n"
+                f"{_render(localized)}"
             )
             critique = (await _say(chat, prompt)).strip()
         except ConfigError:
@@ -763,11 +776,19 @@ class DraftSession:
             f"Critique of the {'LinkedIn' if d.platform == 'linkedin' else 'X'} {d.language} post:\n{c}"
             for d, c in notes
         )
+        involved = {d.platform for d, _ in notes}
+        limits = _limits(self.settings)
+        named = ", ".join(f"{'LinkedIn' if p == 'linkedin' else 'X'} {limits[p]} characters" for p in sorted(involved))
+        if "x" in involved:
+            named += "; on X an emoji counts 2 and a URL 23" + (
+                "; every tweet of a thread within the X limit" if self._thread else ""
+            )  # noqa: E501
         prompt = (
             f"A translation editor compared your localized posts with the {primary} originals.\n\n{review}\n\n"
             f"Revise only the localized posts to fix every valid point, so that each reads as if a native expert "
-            f"had written it, with the technical terminology intact. Keep the {primary} originals, the facts, the "
-            f"style and the limits, and do not mention the review. Send ALL posts again. {self._reminder()}"
+            f"had written it, with the technical terminology intact. Keep the {primary} originals, the facts and "
+            f"the style, and do not mention the review. Hard limits: {named}. No localized post may exceed its "
+            f"limit, so shorten a wording rather than lengthen it. Send ALL posts again. {self._reminder()}"
         )
         return await self._revise(chat, drafts, prompt)
 

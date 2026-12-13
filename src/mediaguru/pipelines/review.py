@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mediaguru.drafting import ChatLike, Draft, DraftSession, ReviewOutcome
 from mediaguru.errors import MediaGuruError, ValidationError
-from mediaguru.fitting import fit_drafts
+from mediaguru.fitting import FitResult, fit_drafts
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -78,18 +78,25 @@ def post_view(settings: Settings, drafts: Sequence[Draft]) -> Settings:
     return dataclasses.replace(settings, platforms=platforms, languages=languages, create_image=False)
 
 
-def _judge(post: SavedPost, outcome: ReviewOutcome) -> ReviewResult:
+def _judge(post: SavedPost, outcome: ReviewOutcome, fit: FitResult) -> ReviewResult:
     """Classify a review; ``fixed`` here is not applied yet. Any draft with problems means ``unchanged``.
 
-    A discarded proposal keeps the saved text, except for what the fit step shortened: that is still a fix.
+    A discarded proposal keeps the saved text, except for the drafts the fit step shortened (``fit.fitted``): those
+    are still a fix, written as the fit made them. The other drafts stay as saved (not the re-measured copies, which
+    could move a link of a text that already fits).
     """
     reviewed = tuple(outcome.drafts)
     problems = "; ".join(f"{_label(d)}: {p}" for d in reviewed for p in d.problems)
     if problems:
         return ReviewResult(post, "unchanged", post.drafts, (), False, f"still has problems: {problems}")
+    if outcome.verdict == "discarded":
+        shortened = set(fit.fitted)
+        reviewed = tuple(
+            new if _label(old) in shortened else old for old, new in zip(post.drafts, fit.drafts, strict=True)
+        )
+        if not shortened:  # a refused proposal and nothing shortened: the saved post stays as it is
+            return ReviewResult(post, "unchanged", post.drafts, (), False, FIX_DISCARDED)
     changes = tuple(_label(new) for old, new in zip(post.drafts, reviewed, strict=True) if old.text != new.text)
-    if outcome.verdict == "discarded" and not changes:  # a refused proposal; a fit that worked is still a fix
-        return ReviewResult(post, "unchanged", post.drafts, (), False, FIX_DISCARDED)
     if not changes:  # only length/limit/parts were remeasured: nothing worth a rewrite
         return ReviewResult(post, "ok", post.drafts, (), False)
     return ReviewResult(post, "fixed", reviewed, changes, False)
@@ -122,8 +129,8 @@ async def review_post(
     """
     try:
         view = post_view(settings, post.drafts)
-        base = (await fit_drafts(view, post.drafts, chat_factory=chat_factory)).drafts  # a saved over-limit text first
-        result = _judge(post, await DraftSession(view, chat_factory).areview(base))
+        fit = await fit_drafts(view, post.drafts, chat_factory=chat_factory)  # a saved over-limit text first
+        result = _judge(post, await DraftSession(view, chat_factory).areview(fit.drafts), fit)
         return _apply(store, result) if result.status == "fixed" and not dry else result
     except (MediaGuruError, OSError) as exc:
         logger.warning("review of scheduled post %s failed: %s", post.id, exc)

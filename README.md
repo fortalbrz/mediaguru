@@ -324,11 +324,11 @@ The limits are always enforced: LinkedIn 3000 characters, X by tier (emoji count
 prompt by code, so a custom prompt cannot remove them. A post that is too long is sent back to the LLM once to be
 shortened; if it is still too long it is flagged and cannot be published (text is never cut).
 Posts that are over their limit are also shortened automatically with the LLM (up to 3 attempts, links kept exactly) when they are
-drafted, published (`/post`, the pipelines and `run_scheduler`), saved for later and checked by `mediaguru review`; a post that cannot be
-fitted stays as it was and fails as before. A hopeless saved post is tried again at each `run_scheduler` round (up to 3 LLM attempts each time).
+drafted, published (the pipelines and `run_scheduler`; chat `/post` never fits: it refuses a draft that still has problems), saved for later and checked by `mediaguru review`; a post that cannot be
+fitted stays as it was and fails as before. `run_scheduler` fits first and keeps the fitted text when a pre-flight check or a send fails, so a retry makes no new LLM call; a hopeless saved post is tried again at each round (up to 3 LLM attempts each time). A shortened text is accepted only with exactly the same links (scheme-less ones such as `example.com/x` included) and no new `@mention`.
 Typed text is shortened only on request: `mediaguru post "..." --fit` shortens, per platform, the text of each platform that is over *its*
 limit (the others keep your text, so X and LinkedIn may get different texts), prints `x: 312 -> 278/280` per shortened platform on stderr
-(`--json` stdout stays pure; the fitted text is also printed, on stderr when it is really sent; `--dry-run` shows it and sends nothing) and does not move your links. Without `--fit` an over-limit text
+(`--json` stdout stays pure; the fitted text is also printed, on stderr when it is really sent; `--dry-run` shows it, not with `--json`, and sends nothing) and does not move your links. Without `--fit` an over-limit text
 is refused with the hint `pass --fit to shorten it with the LLM`; if the LLM cannot shorten it the same error stays and nothing is sent.
 With two languages you get four posts, so one account receives several posts in a row.
 

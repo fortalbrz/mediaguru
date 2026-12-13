@@ -142,6 +142,18 @@ def x_weighted_length(text: str) -> int:
     return total + _plain_weight(text[pos:])
 
 
+def x_links(text: str) -> set[str]:
+    """The links of ``text`` as X sees them: with a scheme or bare (``example.com/p``, see ``_TLDS``).
+
+    Args:
+        text: Candidate post text.
+
+    Returns:
+        The links, without the punctuation glued to their end.
+    """
+    return {m.group().rstrip(_URL_TRAIL) for m in _URL_RE.finditer(unicodedata.normalize("NFC", text))}
+
+
 def _data(resp: httpx.Response) -> dict[str, Any]:
     """Return the ``data`` object of a JSON response or raise a secret-free ``PlatformError``."""
     try:

@@ -125,6 +125,26 @@ async def test_runner_retry_keeps_the_fitted_draft(tmp_path: Path, monkeypatch: 
     assert mg.sent[-1] == ("x", "a short X post", False)
 
 
+async def test_runner_preflight_failure_after_a_fit_releases_the_fitted_text_and_never_refits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router = Router(FakeChat("a short X post"), FakeChat("another short X post"))  # a second chat is a re-fit
+    monkeypatch.setattr(drafting, "default_chat", router)
+    store = ScheduledStore(tmp_path)
+    store.add(NOW, "saved", [over_x()])
+    mg = StubMG(settings(tmp_path), preview_boom={"x": ConfigError("token expired")})
+    [first] = await run_due(mg, store, now=lambda: NOW)  # type: ignore[arg-type]
+    assert first.error == "token expired"
+    assert [d.text for d in first.remaining] == ["a short X post"]
+    [pending] = store.pending()
+    assert [d.text for d in pending.drafts] == ["a short X post"]  # the file holds the fitted text, not the saved one
+    [second] = await run_due(mg, store, now=lambda: NOW)  # type: ignore[arg-type]
+    assert second.error == "token expired"
+    assert len(router.made) == 1  # round two made no chat
+    assert [d.text for d in store.pending()[0].drafts] == ["a short X post"]
+    assert mg.posts == [("x", "a short X post", True)] * 2  # both pre-flights saw the same fitted text
+
+
 async def test_runner_keeps_a_saved_draft_that_fits_exactly_as_saved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -218,7 +238,21 @@ def test_save_for_later_unfittable_saves_nothing_new_failure(
     assert len(fit.prompts) == 3
     [post] = ScheduledStore(tmp_path).pending()
     assert [(d.text, d.problems) for d in post.drafts] == [(LONG_X, ("x text is too long",))]
-    assert "fitted" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "fitted" not in err
+    assert "x/en-US: could not shorten the text: could not fit the x post in 3 attempts" in err
+    assert err.count("could not shorten") == 1
+
+
+def test_save_for_later_failure_note_is_not_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def down(_settings: object) -> None:
+        raise ConfigError("LLM request failed: [bold]down[/bold]")
+
+    monkeypatch.setattr(drafting, "default_chat", down)
+    save(tmp_path, [Draft("x", "[bold]", LONG_X, 300, 280, ())])
+    assert "x/[bold]: could not shorten the text: LLM request failed: [bold]down[/bold]" in capsys.readouterr().err
 
 
 # -- review (``review_post``) -----------------------------------------------------------------------------------
@@ -288,6 +322,34 @@ async def test_review_keeps_a_successful_fit_when_its_proposal_is_refused(tmp_pa
     [now] = store.pending()
     assert [d.text for d in now.drafts] == ["li text", "a short X post"]  # the fitted text, not the proposal
     assert review_backups(tmp_path, post)
+
+
+MID_LINK = "New study: https://example.com/p shows momentum decays. Thoughts? #quant"  # place_links would move the link
+REFUSED = f"===X===\n{LONG_X}\n"  # an over-limit proposal: areview discards it
+
+
+async def test_review_refused_proposal_never_rewrites_a_post_that_already_fits(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = review_add(store, [review_saved("x", MID_LINK)])
+    before = review_files(tmp_path, post, ".json").read_bytes()
+    router = Router(FakeChat(REFUSED))  # nothing is over: no fit chat
+    result = await review_post(review_settings(tmp_path), store, post, chat_factory=router)
+    assert len(router.made) == 1
+    assert (result.status, result.applied, result.changes, result.detail) == ("unchanged", False, (), FIX_DISCARDED)
+    assert result.drafts == post.drafts
+    assert review_files(tmp_path, post, ".json").read_bytes() == before
+    assert not review_backups(tmp_path, post)
+
+
+async def test_review_refused_proposal_writes_only_what_the_fit_shortened(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = review_add(store, [review_saved("linkedin", MID_LINK), SAVED_UNDER_PRO])
+    router = Router(FakeChat("a short X post"), FakeChat(f"===LINKEDIN===\n{MID_LINK}\n===X===\n{LONG_X}\n"))
+    result = await review_post(review_settings(tmp_path), store, post, chat_factory=router)
+    assert (result.status, result.applied, result.changes) == ("fixed", True, ("x",))
+    assert [d.text for d in result.drafts] == [MID_LINK, "a short X post"]  # the LinkedIn text keeps its link in place
+    assert result.drafts[0] is post.drafts[0]
+    assert [d.text for d in store.pending()[0].drafts] == [MID_LINK, "a short X post"]
 
 
 async def test_review_fit_failure_stays_unchanged_with_problems(tmp_path: Path) -> None:

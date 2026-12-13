@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from mediaguru.drafting import Draft
 from mediaguru.errors import MediaGuruError
+from mediaguru.fitting import fit_drafts
 from mediaguru.pipelines.publishing import PostImage, publish_drafts
 
 if TYPE_CHECKING:
@@ -65,6 +66,10 @@ async def _publish(
     published (a thread that stopped half way is not sent again: that would repeat its first tweets). When the
     pre-flight validation fails nothing was sent, so every draft remains. After a crash the outcome is unknown: nothing
     remains, because a retry could post twice.
+
+    Over-limit drafts are shortened first (``fit_drafts``, which never raises), and the shortened drafts are what is
+    published and, when they remain, what is saved again: a failed pre-flight or send does not throw the fitted text
+    away, so the next round does not ask the LLM again.
     """
     image: PostImage | None = None
     warning: str | None = None
@@ -74,10 +79,11 @@ async def _publish(
         else:
             warning = f"image {post.image.name} is missing; posted without it"
             logger.warning("scheduled post %s: %s", post.id, warning)
+    fitted = (await fit_drafts(mg.settings, post.drafts)).drafts
     try:
-        sent = await publish_drafts(mg, post.drafts, image=image)
+        sent = await publish_drafts(mg, fitted, image=image)
     except MediaGuruError as exc:
-        return [], post.drafts, str(exc), warning
+        return [], fitted, str(exc), warning
     except Exception as exc:  # noqa: BLE001
         logger.exception("scheduled post %s crashed", post.id)
         return [], (), f"{type(exc).__name__}: {exc} ({MAYBE_POSTED})", warning

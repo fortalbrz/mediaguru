@@ -476,8 +476,10 @@ def _save_for_later(
 ) -> SavedPost:
     """Save the drafts (and a copy of the image) for ``run_scheduler`` to publish at ``when``; sends nothing.
 
-    The CLI's one place that writes the scheduled-posts store. A draft over its limit is shortened with the LLM first
-    (one stderr note each); one that cannot be shortened is saved as it is, and the runner reports it.
+    The CLI's one place that saves a post for later (the scheduler's ``SchedulerPost.store.add`` writes the same store
+    too, with drafts that already went through the fit of ``adraft``). A draft over its limit is shortened with the LLM
+    first (one stderr note each); one that cannot be shortened is saved as it is, with a stderr note, and the runner
+    reports it.
 
     Args:
         mg: The client (its ``settings.data_dir`` holds the store).
@@ -497,6 +499,8 @@ def _save_for_later(
         if new is not old:
             label = f"{new.platform}/{new.language}" if new.language else new.platform
             err.print(Text(f"fitted {label} to {new.length}/{new.limit}", style="yellow"), soft_wrap=True)
+    for label, reason in fit.failed:
+        err.print(Text(f"{label}: could not shorten the text: {reason}", style="yellow"), soft_wrap=True)
     try:
         saved = _scheduled_store(mg.settings).add(
             when, subject, fit.drafts, image=image.path if image else None, alt=(image.alt or None) if image else None

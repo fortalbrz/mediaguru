@@ -82,6 +82,27 @@ def test_finish_writes_done_and_removes_running(tmp_path: Path) -> None:
     assert done["results"] == [{"platform": "x", "url": "u"}]
 
 
+def test_finish_records_the_sent_drafts_and_keeps_the_saved_ones_as_fitted_from(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)
+    sent = tuple(dataclasses.replace(d, text="shortened") for d in DRAFTS)
+    store.finish(post, ok=True, results=[], drafts=sent)
+    done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert [d["text"] for d in done["drafts"]] == ["shortened"] * len(DRAFTS)
+    assert done["fitted_from"] == json.loads(json.dumps([dataclasses.asdict(d) for d in DRAFTS]))
+
+
+def test_finish_with_unchanged_drafts_has_no_fitted_from(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)
+    store.finish(post, ok=True, results=[], drafts=post.drafts)
+    done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert "fitted_from" not in done
+    assert done["drafts"] == json.loads(json.dumps([dataclasses.asdict(d) for d in DRAFTS]))
+
+
 def test_corrupt_file_is_skipped_with_warning(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     store = ScheduledStore(tmp_path)
     good = store.add(WHEN, "s", DRAFTS)

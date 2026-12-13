@@ -372,6 +372,7 @@ class ScheduledStore:
         results: list[dict[str, object]],
         error: str | None = None,
         warning: str | None = None,
+        drafts: Sequence[Draft] | None = None,
     ) -> None:
         """Record the outcome of a claimed post and release the claim.
 
@@ -381,17 +382,23 @@ class ScheduledStore:
             results: One entry per publish attempt.
             error: Why nothing (or not everything) was published.
             warning: A problem that did not stop the post.
+            drafts: The drafts that were actually sent, when they differ from the saved ones (over-limit drafts
+                shortened just before publishing). They are recorded as ``drafts`` and the saved ones as
+                ``fitted_from``; omitted or equal, the record has no ``fitted_from``.
 
         Raises:
             ValidationError: The post id would leave the folder.
         """  # ruff: ignore[docstring-extraneous-exception]
+        sent = post.drafts if drafts is None else tuple(drafts)
+        fitted_from = {"fitted_from": [asdict(d) for d in post.drafts]} if sent != post.drafts else {}
         _write_json(
             self._path(post, ".json", "done"),
             {
                 "id": post.id,
                 "when": post.when.isoformat(),
                 "subject": post.subject,
-                "drafts": [asdict(d) for d in post.drafts],
+                "drafts": [asdict(d) for d in sent],
+                **fitted_from,
                 "image": post.image.name if post.image else None,
                 "alt": post.alt,
                 "created": post.created.isoformat(),

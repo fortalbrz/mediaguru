@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -143,6 +144,40 @@ async def test_runner_preflight_failure_after_a_fit_releases_the_fitted_text_and
     assert len(router.made) == 1  # round two made no chat
     assert [d.text for d in store.pending()[0].drafts] == ["a short X post"]
     assert mg.posts == [("x", "a short X post", True)] * 2  # both pre-flights saw the same fitted text
+
+
+async def test_done_record_keeps_the_sent_text_and_the_saved_one_as_fitted_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(drafting, "default_chat", Router(FakeChat("a short X post")))
+    store = ScheduledStore(tmp_path)
+    post = store.add(NOW, "saved", [over_x()])
+    mg = StubMG(settings(tmp_path))
+    with caplog.at_level("WARNING", logger="mediaguru.pipelines.scheduled_runner"):
+        [result] = await run_due(mg, store, now=lambda: NOW)  # type: ignore[arg-type]
+    assert result.ok
+    assert mg.sent == [("x", "a short X post", False)]
+    done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert [d["text"] for d in done["drafts"]] == ["a short X post"]  # what went out
+    assert [d["text"] for d in done["fitted_from"]] == [LONG_X]  # what was saved
+    assert [(r.levelname, post.id in r.getMessage(), "x/en-US" in r.getMessage()) for r in caplog.records] == [
+        ("WARNING", True, True)
+    ]
+
+
+async def test_done_record_of_a_post_that_needed_no_fit_has_no_fitted_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(drafting, "default_chat", never_a_chat)
+    store = ScheduledStore(tmp_path)
+    post = store.add(NOW, "saved", [Draft("x", "en-US", "fits", 4, 280, ())])
+    with caplog.at_level("WARNING", logger="mediaguru.pipelines.scheduled_runner"):
+        [result] = await run_due(StubMG(settings(tmp_path)), store, now=lambda: NOW)  # type: ignore[arg-type]
+    assert result.ok
+    done = json.loads((tmp_path / "scheduled" / "done" / f"{post.id}.json").read_text(encoding="utf-8"))
+    assert "fitted_from" not in done
+    assert [d["text"] for d in done["drafts"]] == ["fits"]
+    assert caplog.records == []
 
 
 async def test_runner_keeps_a_saved_draft_that_fits_exactly_as_saved(

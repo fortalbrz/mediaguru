@@ -117,7 +117,8 @@ async def run_due(
 ) -> list[DueResult]:
     """Publish every pending post whose time has come, oldest first.
 
-    The outcome, with its error and warning, is recorded in ``done/`` once every draft is published; a post with
+    The outcome, with its error and warning, is recorded in ``done/`` once every draft is published (with the text
+    that was sent; when over-limit drafts were shortened, the saved ones are kept there as ``fitted_from``); a post with
     unconfirmed drafts stays pending with only those (see the module docstring). An interruption (``KeyboardInterrupt``,
     ``asyncio.CancelledError``) during a publish records that post as failed with ``INTERRUPTED`` and propagates; one
     while the over-limit drafts are being shortened (nothing sent) puts the post back to pending as it was and
@@ -140,11 +141,17 @@ async def run_due(
             logger.exception("cannot claim scheduled post %s; skipping it", post.id)
             continue
         fitted = await _fit(mg, store, post)
+        if fitted != post.drafts:
+            logger.warning(
+                "scheduled post %s: over-limit text shortened before publishing (%s)",
+                post.id,
+                ", ".join(f"{o.platform}/{o.language}" for o, n in zip(post.drafts, fitted, strict=True) if o != n),
+            )
         try:
             results, remaining, error, warning = await _publish(mg, post, fitted)
         except BaseException:  # Ctrl+C, cancellation: record it (never re-published), then let it stop us
             try:
-                store.finish(post, ok=False, results=[], error=INTERRUPTED)
+                store.finish(post, ok=False, results=[], error=INTERRUPTED, drafts=fitted)
             except (OSError, MediaGuruError):
                 logger.exception("cannot record that scheduled post %s was interrupted", post.id)
             raise
@@ -154,7 +161,7 @@ async def run_due(
             if remaining:
                 store.release(post, remaining, dicts, error or _first_error(results))
             else:
-                store.finish(post, ok=result.ok, results=dicts, error=error, warning=warning)
+                store.finish(post, ok=result.ok, results=dicts, error=error, warning=warning, drafts=fitted)
         except (OSError, MediaGuruError):
             logger.exception("cannot record the outcome of scheduled post %s", post.id)
         out.append(result)

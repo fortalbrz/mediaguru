@@ -128,3 +128,15 @@ async def test_runner_keeps_a_saved_draft_that_fits_exactly_as_saved(
     assert not result.ok
     assert mg.sent == [("x", text, False)]
     assert [d.text for d in store.pending()[0].drafts] == [text]
+
+
+async def test_publish_drafts_does_not_judge_a_text_that_fits_as_saved_on_its_placed_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(drafting, "default_chat", never_a_chat)
+    text = "a" * 150 + " https://e.com/p " + "b" * 100 + " #tag"  # weighted 280 as saved, 282 once the link is placed
+    fits = Draft("x", "en-US", text, 280, 280, ())
+    mg = StubMG(settings(tmp_path))
+    [(sent, _)] = await publish_drafts(mg, [fits])  # type: ignore[arg-type]
+    assert sent is fits
+    assert mg.posts == [("x", text, True), ("x", text, False)]

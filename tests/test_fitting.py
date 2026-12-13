@@ -304,3 +304,55 @@ async def test_fit_drafts_never_raises_when_measuring_fails(tmp_path: Path, monk
     assert result.drafts[0] is over
     assert [label for label, _ in result.failed] == ["x"]
     assert "platform module missing" in result.failed[0][1]
+
+
+async def test_fit_drafts_never_raises_when_the_over_limit_check_itself_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = settings(tmp_path)
+    over, fine = make(cfg, "x", x_text(300)), make(cfg, "linkedin", "all good")
+
+    def boom(*_args: object) -> bool:
+        raise ImportError("platform module missing")
+
+    monkeypatch.setattr("mediaguru.fitting.is_over", boom)
+    result = await fit_drafts(cfg, [over, fine], chat_factory=Router())
+    assert result.drafts[0] is over
+    assert result.drafts[1] is fine
+    assert [label for label, _ in result.failed] == ["x", "linkedin"]
+    assert all("platform module missing" in why for _, why in result.failed)
+    assert result.fitted == ()
+
+
+async def test_a_failed_fit_returns_the_original_object_not_a_re_measured_copy(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    url = "https://e.com/q"
+    over = Draft(
+        "x", "en-US", "c" * 270 + f" see {url} here #tag", 1, 280, ()
+    )  # link in the middle: not in placed form
+    assert DraftSession(cfg).remeasure([over])[0] != over  # a re-measured copy would differ
+    too_long = "c" * 300 + f" {url}"
+    result = await fit_drafts(cfg, [over], chat_factory=Router(FakeChat(too_long, too_long, too_long)))
+    assert result.drafts[0] is over
+    assert result.fitted == ()
+    assert [label for label, _ in result.failed] == ["x/en-US"]
+
+
+def never_a_chat(_settings: object) -> None:
+    pytest.fail("no chat must be created for a text that fits as saved")
+
+
+FITS_AS_SAVED = (
+    "a" * 150 + " https://e.com/p " + "b" * 100 + " #tag"
+)  # weighted 280 as saved, 282 once the link is placed
+
+
+async def test_a_text_that_fits_as_saved_is_not_judged_on_its_placed_form(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    assert not is_over(cfg, "x", FITS_AS_SAVED)
+    assert is_over(cfg, "x", place_links(FITS_AS_SAVED))  # the fixture really is the edge case
+    fits = Draft("x", "en-US", FITS_AS_SAVED, 280, 280, ())
+    result = await fit_drafts(cfg, [fits], chat_factory=never_a_chat)  # type: ignore[arg-type]
+    assert result.drafts[0] is fits
+    assert result.fitted == ()
+    assert result.failed == ()

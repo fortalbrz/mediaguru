@@ -1,0 +1,185 @@
+"""Checks the saved scheduled posts against the current prompts and limits, and fixes the ones that do not comply.
+
+``review_all`` reviews the pending posts one after the other; ``review_post`` reviews one. Each post gets its own LLM
+chat, narrowed to the post's own platforms and languages (``post_view``), so a review never adds or drops a slot and
+never creates an image. Only drafts that are publishable are ever written: a post that still has problems after the
+review is reported ``unchanged`` and left as it is. The image, the time and the alt text are never touched.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
+
+from mediaguru.drafting import NO_ISSUES, ChatLike, Draft, DraftSession, default_chat
+from mediaguru.errors import MediaGuruError, ValidationError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+    from mediaguru.config import Settings
+    from mediaguru.scheduled_posts import SavedPost, ScheduledStore
+
+logger = logging.getLogger(__name__)
+
+SLOT_ORDER = ("linkedin", "x")
+CLAIMED_MEANWHILE = "the post changed or was claimed meanwhile; nothing was written"
+FIX_DISCARDED = "fix does not fit the limits; the saved text was kept"
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewResult:
+    """The outcome of reviewing one saved post.
+
+    Attributes:
+        post: The post as it was read.
+        status: ``ok`` (nothing to fix), ``fixed`` (new drafts, written unless dry), ``unchanged`` (a fix was not
+            possible or not applied; see ``detail``) or ``error``.
+        drafts: What the post holds after the review (the new drafts when fixed).
+        changes: ``platform`` or ``platform/language`` of every draft whose text changed.
+        applied: True only when the file was rewritten.
+        detail: The error text, or why nothing was changed.
+    """
+
+    post: SavedPost
+    status: Literal["ok", "fixed", "unchanged", "error"]
+    drafts: tuple[Draft, ...]
+    changes: tuple[str, ...]
+    applied: bool
+    detail: str | None = None
+
+
+class _Recorder:
+    """A chat that remembers its first reply (to tell "no issues" from a fix that was discarded)."""
+
+    def __init__(self, chat: ChatLike) -> None:
+        self._chat = chat
+        self.first: str | None = None
+
+    def set_system_message(self, text: str, /) -> None:
+        self._chat.set_system_message(text)
+
+    async def achat(self, prompt: str, /) -> str:
+        reply = await self._chat.achat(prompt)
+        if self.first is None:
+            self.first = reply
+        return reply
+
+
+def _label(draft: Draft) -> str:
+    """``platform`` or ``platform/language``."""
+    return f"{draft.platform}/{draft.language}" if draft.language else draft.platform
+
+
+def post_view(settings: Settings, drafts: Sequence[Draft]) -> Settings:
+    """``settings`` narrowed to the platforms and languages the saved ``drafts`` hold, with no image.
+
+    Args:
+        settings: The current settings.
+        drafts: The saved drafts of one post.
+
+    Returns:
+        A copy whose platforms (LinkedIn, X order) and languages (first-seen order) are exactly the post's.
+    """
+    present = {d.platform for d in drafts}
+    platforms = tuple(p for p in SLOT_ORDER if p in present)
+    languages = tuple(dict.fromkeys(d.language for d in drafts if d.language))
+    return dataclasses.replace(settings, platforms=platforms, languages=languages, create_image=False)
+
+
+def _judge(post: SavedPost, reviewed: tuple[Draft, ...], first_reply: str | None) -> ReviewResult:
+    """Classify a review; ``fixed`` here is not applied yet. Any draft with problems means ``unchanged``."""
+    problems = "; ".join(f"{_label(d)}: {p}" for d in reviewed for p in d.problems)
+    if problems:
+        return ReviewResult(post, "unchanged", post.drafts, (), False, f"still has problems: {problems}")
+    if reviewed == post.drafts:
+        reply = (first_reply or "").strip()
+        if reply and reply.upper().rstrip(".! ") != NO_ISSUES:  # the model sent a fix and areview discarded it
+            return ReviewResult(post, "unchanged", post.drafts, (), False, FIX_DISCARDED)
+        return ReviewResult(post, "ok", post.drafts, (), False)
+    changes = tuple(_label(new) for old, new in zip(post.drafts, reviewed, strict=True) if old.text != new.text)
+    return ReviewResult(post, "fixed", reviewed, changes, False)
+
+
+async def review_post(
+    settings: Settings,
+    store: ScheduledStore,
+    post: SavedPost,
+    *,
+    dry: bool = False,
+    chat_factory: Callable[[Settings], ChatLike] | None = None,
+) -> ReviewResult:
+    """Review one saved post and, unless ``dry``, write the fix.
+
+    Never raises (``KeyboardInterrupt`` and cancellation propagate): any failure is an ``error`` result. Only drafts
+    without problems are applied; a post that still has problems is ``unchanged`` and nothing is written.
+
+    Args:
+        settings: The current settings.
+        store: Where the post is saved.
+        post: The pending post.
+        dry: Only report what would change.
+        chat_factory: Builds the chat (default: the configured LLM; tests inject a fake).
+
+    Returns:
+        The outcome; ``applied`` is True only when the file was rewritten.
+    """
+    chats: list[_Recorder] = []
+
+    def factory(view: Settings) -> ChatLike:
+        chats.append(_Recorder((chat_factory or default_chat)(view)))
+        return chats[-1]
+
+    try:
+        session = DraftSession(post_view(settings, post.drafts), factory)
+        reviewed = tuple(await session.areview(post.drafts))
+        result = _judge(post, reviewed, chats[0].first if chats else None)
+        return _apply(store, result) if result.status == "fixed" and not dry else result
+    except (MediaGuruError, OSError) as exc:
+        logger.warning("review of scheduled post %s failed: %s", post.id, exc)
+        return ReviewResult(post, "error", post.drafts, (), False, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("review of scheduled post %s crashed", post.id)
+        return ReviewResult(post, "error", post.drafts, (), False, f"{type(exc).__name__}: {exc}")
+
+
+def _apply(store: ScheduledStore, fixed: ReviewResult) -> ReviewResult:
+    """Write a ``fixed`` result; ``unchanged`` when the post was claimed or changed meanwhile. Raises like the store."""
+    if not store.replace_drafts(fixed.post, fixed.drafts):
+        return ReviewResult(fixed.post, "unchanged", fixed.post.drafts, (), False, CLAIMED_MEANWHILE)
+    return dataclasses.replace(fixed, applied=True)
+
+
+async def review_all(
+    settings: Settings,
+    store: ScheduledStore,
+    ids: Sequence[str] = (),
+    *,
+    dry: bool = False,
+    chat_factory: Callable[[Settings], ChatLike] | None = None,
+) -> list[ReviewResult]:
+    """Review the pending posts (or just ``ids``), one after the other, oldest first.
+
+    Args:
+        settings: The current settings.
+        store: Where the posts are saved.
+        ids: Post ids to review; none means every pending post.
+        dry: Only report what would change.
+        chat_factory: Builds one chat per post (default: the configured LLM; tests inject a fake).
+
+    Returns:
+        One result per reviewed post, in ``pending()`` order.
+
+    Raises:
+        ValidationError: An id is not a pending post (raised before any LLM call).
+    """
+    pending = store.pending()
+    if ids:
+        known = {p.id for p in pending}
+        for post_id in ids:
+            if post_id not in known:
+                raise ValidationError(f"no scheduled post with id {post_id}")  # noqa: TRY003
+        pending = [p for p in pending if p.id in set(ids)]
+    return [await review_post(settings, store, p, dry=dry, chat_factory=chat_factory) for p in pending]

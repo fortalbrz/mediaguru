@@ -130,6 +130,12 @@ _TRANSLATOR_FORMAT = (
     "item quotes the exact defective passage of the target-language version and gives the concrete replacement. If "  # noqa: E501
     f"nothing is wrong, reply with exactly: {NO_ISSUES}"
 )
+REVIEW_INSTRUCTION = (
+    "Review the saved posts below. Check each one against your system instructions: the style of its platform, the "
+    "character limits, the language and its localization, the link at the end of the post before the hashtags, and "
+    f"the emoji and hashtag rules. If every post complies, reply with exactly: {NO_ISSUES}. Otherwise reply with ALL "
+    "the posts again, changing only what does not comply and keeping the facts, the language and the meaning."
+)
 
 
 def _render(draft: Draft) -> str:
@@ -521,6 +527,55 @@ class DraftSession:
         if self.settings.translator and len(self.settings.languages) > 1:
             drafts = await self._translate_review(chat, drafts)
         return drafts
+
+    def remeasure(self, drafts: Sequence[Draft]) -> list[Draft]:
+        """Rebuild saved drafts with the current limits, link placement and validation (no LLM).
+
+        Args:
+            drafts: Drafts as they were saved (a thread keeps its ``---`` separated text).
+
+        Returns:
+            One fresh draft per input, in the same order.
+        """
+        self._thread = any(d.thread for d in drafts)
+        return self._draft([(d.platform, d.language, d.text) for d in drafts])
+
+    async def areview(self, drafts: Sequence[Draft]) -> list[Draft]:
+        """Check saved drafts against the current system prompt with one chat turn, and fix them if they do not comply.
+
+        Args:
+            drafts: Drafts as they were saved.
+
+        Returns:
+            The corrected drafts when the model sent a fix and every fixed post is publishable; otherwise the
+            remeasured ``drafts`` (the model found nothing, or its fix does not fit the platform limits).
+            ``image_prompt`` is left as it was.
+
+        Raises:
+            ValidationError: The model reply does not follow the format.
+            ConfigError: The LLM could not be set up or the request failed.
+        """  # noqa: DOC502, E501
+        measured = self.remeasure(drafts)
+        blocks = "\n\n".join(f"{_marker(d.platform, d.language)}\n{d.text}" for d in measured)
+        known = "; ".join(
+            f"{d.platform}{f'/{d.language}' if d.language else ''}: {p}" for d in measured for p in d.problems
+        )
+        prompt = f"{REVIEW_INSTRUCTION}\n\n{blocks}\n\n"
+        if known:
+            prompt += f"Known problems: {known}\n\n"
+        chat = self._ask()
+        reply = (await _say(chat, f"{prompt}{self._reminder()}")).strip()
+        if not reply or reply.upper().rstrip(".! ") == NO_ISSUES:
+            return measured
+        previous_image = self.image_prompt
+        try:
+            fixed = await self._fit(chat, reply)
+        finally:
+            self.image_prompt = previous_image
+        if not all(d.ok for d in fixed):
+            logger.warning("the review fix does not fit the platform limits; keeping the saved drafts")
+            return measured
+        return fixed
 
     async def _fit(self, chat: ChatLike, reply: str) -> list[Draft]:
         """Parse a model reply into drafts; over-limit ones get one shorten request, then stay flagged.

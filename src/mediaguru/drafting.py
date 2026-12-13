@@ -15,7 +15,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from mediaguru.config import LINKEDIN_LIMIT, Settings
 from mediaguru.errors import ConfigError, ValidationError
@@ -198,6 +198,21 @@ class Draft:
             "problems": list(self.problems),
             "parts": list(self.parts),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewOutcome:
+    """What :meth:`DraftSession.areview` found.
+
+    Attributes:
+        drafts: The posts after the review (see ``verdict``).
+        verdict: ``no_issues`` (the model found nothing; ``drafts`` are the remeasured originals), ``fixed`` (the
+            model's corrections, every one publishable) or ``discarded`` (the model's corrections have problems;
+            ``drafts`` are the remeasured originals).
+    """
+
+    drafts: list[Draft]
+    verdict: Literal["no_issues", "fixed", "discarded"]
 
 
 def default_chat(settings: Settings) -> ChatLike:
@@ -540,15 +555,19 @@ class DraftSession:
         self._thread = any(d.thread for d in drafts)
         return self._draft([(d.platform, d.language, d.text) for d in drafts])
 
-    async def areview(self, drafts: Sequence[Draft]) -> list[Draft]:
+    async def areview(self, drafts: Sequence[Draft]) -> ReviewOutcome:
         """Check saved drafts against the current system prompt with one chat turn, and fix them if they do not comply.
+
+        The model is asked for exactly the posts given (their own platform and language slots), so a post that holds
+        only some of the platform/language combinations is reviewed as it is. An over-limit fix is not shortened:
+        it is discarded.
 
         Args:
             drafts: Drafts as they were saved.
 
         Returns:
-            The corrected drafts when the model sent a fix and every fixed post is publishable; otherwise the
-            remeasured ``drafts`` (the model found nothing, or its fix does not fit the platform limits).
+            The verdict and the drafts: ``no_issues`` (the model found nothing) and ``discarded`` (the fix has
+            problems) carry the remeasured ``drafts``; ``fixed`` carries the corrected drafts, all publishable.
             ``image_prompt`` is left as it was.
 
         Raises:
@@ -563,19 +582,26 @@ class DraftSession:
         prompt = f"{REVIEW_INSTRUCTION}\n\n{blocks}\n\n"
         if known:
             prompt += f"Known problems: {known}\n\n"
-        chat = self._ask()
-        reply = (await _say(chat, f"{prompt}{self._reminder()}")).strip()
+        wanted = ", ".join(_marker(d.platform, d.language) for d in measured)
+        x_mode = thread_rules(self.settings) if self._thread else "Every X block is a single post, not a thread."  # noqa: E501
+        reply = (await _say(self._ask(), f"{prompt}Reply with exactly these blocks: {wanted}. {x_mode}")).strip()
         if not reply or reply.upper().rstrip(".! ") == NO_ISSUES:
-            return measured
-        previous_image = self.image_prompt
-        try:
-            fixed = await self._fit(chat, reply)
-        finally:
-            self.image_prompt = previous_image
+            return ReviewOutcome(measured, "no_issues")
+        found = _blocks(reply)
+        parsed: list[tuple[str, str | None, str]] = []
+        for d in measured:
+            text = found.get((d.platform, d.language))
+            label = f"{d.platform.upper()}{f' ({d.language})' if d.language else ''}"
+            if text is None:
+                raise ValidationError(f"model reply is missing the {label} post")  # noqa: TRY003
+            if not text:
+                raise ValidationError(f"model reply has an empty {label} post")  # noqa: TRY003
+            parsed.append((d.platform, d.language, text))
+        fixed = self._draft(parsed)
         if not all(d.ok for d in fixed):
             logger.warning("the review fix does not fit the platform limits; keeping the saved drafts")
-            return measured
-        return fixed
+            return ReviewOutcome(measured, "discarded")
+        return ReviewOutcome(fixed, "fixed")
 
     async def _fit(self, chat: ChatLike, reply: str) -> list[Draft]:
         """Parse a model reply into drafts; over-limit ones get one shorten request, then stay flagged.

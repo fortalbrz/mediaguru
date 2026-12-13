@@ -48,14 +48,16 @@ def test_remeasure_keeps_thread(tmp_path: Path) -> None:
 async def test_areview_no_issues_returns_remeasured(tmp_path: Path) -> None:
     chat = FakeChat("NO ISSUES")
     got = await make(tmp_path, chat).areview(pair())
-    assert [d.text for d in got] == ["li text", "x text"]
+    assert got.verdict == "no_issues"
+    assert [d.text for d in got.drafts] == ["li text", "x text"]
     assert len(chat.prompts) == 1
 
 
 async def test_areview_returns_fixed_blocks(tmp_path: Path) -> None:
     chat = FakeChat("===LINKEDIN===\nfixed li\n===X===\nfixed x\n")
     got = await make(tmp_path, chat).areview(pair())
-    assert [d.text for d in got] == ["fixed li", "fixed x"]
+    assert got.verdict == "fixed"
+    assert [d.text for d in got.drafts] == ["fixed li", "fixed x"]
 
 
 async def test_areview_prompt_lists_posts_and_problems(tmp_path: Path) -> None:
@@ -70,13 +72,49 @@ async def test_areview_prompt_lists_posts_and_problems(tmp_path: Path) -> None:
     assert bad.problems[0] in prompt
 
 
-async def test_areview_discards_fix_that_does_not_fit(tmp_path: Path) -> None:
-    too_long = f"===LINKEDIN===\n{'a' * 3001}\n===X===\nx fixed\n"
-    chat = FakeChat(too_long, too_long)
+async def test_areview_discards_fix_that_does_not_fit_without_a_retry(tmp_path: Path) -> None:
+    chat = FakeChat(f"===LINKEDIN===\n{'a' * 3001}\n===X===\nx fixed\n")  # a second turn would raise IndexError
     session = make(tmp_path, chat)
     got = await session.areview(pair())
-    assert [d.text for d in got] == ["li text", "x text"]
+    assert got.verdict == "discarded"
+    assert [d.text for d in got.drafts] == ["li text", "x text"]
+    assert all(d.ok for d in got.drafts)
+    assert len(chat.prompts) == 1
     assert session.image_prompt is None
+
+
+async def test_areview_empty_reply_is_no_issues(tmp_path: Path) -> None:
+    got = await make(tmp_path, FakeChat("  ")).areview(pair())
+    assert got.verdict == "no_issues"
+
+
+async def test_areview_missing_block_raises(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="missing the X post"):
+        await make(tmp_path, FakeChat("===LINKEDIN===\nonly li\n")).areview(pair())
+
+
+async def test_areview_empty_block_raises(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="empty LINKEDIN"):
+        await make(tmp_path, FakeChat("===LINKEDIN===\n===X===\nx\n")).areview(pair())
+
+
+async def test_areview_sparse_post_asks_for_and_parses_only_its_own_slots(tmp_path: Path) -> None:
+    settings = Settings(env={}, data_dir=tmp_path, platforms=("linkedin", "x"), languages=("pt-BR", "en-US"))
+    chat = FakeChat("===LINKEDIN:pt-BR===\nli pt fixed\n===X:en-US===\nx en fixed\n")
+    drafts = [
+        Draft("linkedin", "pt-BR", "li pt", 5, 3000, ()),
+        Draft("x", "en-US", "x en", 4, 280, ()),
+    ]
+    got = await DraftSession(settings, Router(chat)).areview(drafts)
+    assert got.verdict == "fixed"
+    assert [(d.platform, d.language, d.text) for d in got.drafts] == [
+        ("linkedin", "pt-BR", "li pt fixed"),
+        ("x", "en-US", "x en fixed"),
+    ]
+    prompt = chat.prompts[0]
+    assert "Reply with exactly these blocks: ===LINKEDIN:pt-BR===, ===X:en-US===." in prompt
+    assert "===X:pt-BR===" not in prompt
+    assert "===LINKEDIN:en-US===" not in prompt
 
 
 async def test_areview_garbage_raises_validation_error(tmp_path: Path) -> None:

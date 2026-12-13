@@ -13,7 +13,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from mediaguru.drafting import NO_ISSUES, ChatLike, Draft, DraftSession, default_chat
+from mediaguru.drafting import ChatLike, Draft, DraftSession, ReviewOutcome
 from mediaguru.errors import MediaGuruError, ValidationError
 
 if TYPE_CHECKING:
@@ -51,23 +51,6 @@ class ReviewResult:
     detail: str | None = None
 
 
-class _Recorder:
-    """A chat that remembers its first reply (to tell "no issues" from a fix that was discarded)."""
-
-    def __init__(self, chat: ChatLike) -> None:
-        self._chat = chat
-        self.first: str | None = None
-
-    def set_system_message(self, text: str, /) -> None:
-        self._chat.set_system_message(text)
-
-    async def achat(self, prompt: str, /) -> str:
-        reply = await self._chat.achat(prompt)
-        if self.first is None:
-            self.first = reply
-        return reply
-
-
 def _label(draft: Draft) -> str:
     """``platform`` or ``platform/language``."""
     return f"{draft.platform}/{draft.language}" if draft.language else draft.platform
@@ -89,15 +72,15 @@ def post_view(settings: Settings, drafts: Sequence[Draft]) -> Settings:
     return dataclasses.replace(settings, platforms=platforms, languages=languages, create_image=False)
 
 
-def _judge(post: SavedPost, reviewed: tuple[Draft, ...], first_reply: str | None) -> ReviewResult:
+def _judge(post: SavedPost, outcome: ReviewOutcome) -> ReviewResult:
     """Classify a review; ``fixed`` here is not applied yet. Any draft with problems means ``unchanged``."""
+    reviewed = tuple(outcome.drafts)
     problems = "; ".join(f"{_label(d)}: {p}" for d in reviewed for p in d.problems)
     if problems:
         return ReviewResult(post, "unchanged", post.drafts, (), False, f"still has problems: {problems}")
+    if outcome.verdict == "discarded":
+        return ReviewResult(post, "unchanged", post.drafts, (), False, FIX_DISCARDED)
     if reviewed == post.drafts:
-        reply = (first_reply or "").strip()
-        if reply and reply.upper().rstrip(".! ") != NO_ISSUES:  # the model sent a fix and areview discarded it
-            return ReviewResult(post, "unchanged", post.drafts, (), False, FIX_DISCARDED)
         return ReviewResult(post, "ok", post.drafts, (), False)
     changes = tuple(_label(new) for old, new in zip(post.drafts, reviewed, strict=True) if old.text != new.text)
     return ReviewResult(post, "fixed", reviewed, changes, False)
@@ -126,16 +109,9 @@ async def review_post(
     Returns:
         The outcome; ``applied`` is True only when the file was rewritten.
     """
-    chats: list[_Recorder] = []
-
-    def factory(view: Settings) -> ChatLike:
-        chats.append(_Recorder((chat_factory or default_chat)(view)))
-        return chats[-1]
-
     try:
-        session = DraftSession(post_view(settings, post.drafts), factory)
-        reviewed = tuple(await session.areview(post.drafts))
-        result = _judge(post, reviewed, chats[0].first if chats else None)
+        session = DraftSession(post_view(settings, post.drafts), chat_factory)
+        result = _judge(post, await session.areview(post.drafts))
         return _apply(store, result) if result.status == "fixed" and not dry else result
     except (MediaGuruError, OSError) as exc:
         logger.warning("review of scheduled post %s failed: %s", post.id, exc)

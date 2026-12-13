@@ -151,14 +151,15 @@ async def test_discarded_fix_with_problems_is_unchanged(tmp_path: Path) -> None:
 
 async def test_llm_down_is_error_and_batch_continues(tmp_path: Path) -> None:
     store = ScheduledStore(tmp_path)
-    first, second = add(store), add(store)
+    add(store)
+    add(store)
+    order = [p.id for p in store.pending()]  # ids made in the same second sort by their random suffix
     router = Router(DownChat(), FakeChat(LI_X))
     results = await review_all(settings(tmp_path), store, chat_factory=router)
     assert [r.status for r in results] == ["error", "fixed"]
     assert results[0].detail is not None
     assert "down" in results[0].detail
-    assert results[0].post.id == first.id
-    assert results[1].post.id == second.id
+    assert [r.post.id for r in results] == order
 
 
 async def test_unexpected_crash_is_an_error_result(tmp_path: Path) -> None:
@@ -212,3 +213,47 @@ async def test_runner_race_is_unchanged(tmp_path: Path, monkeypatch: pytest.Monk
     assert "claimed" in result.detail
     assert result.drafts == post.drafts
     assert result.changes == ()
+
+
+SPARSE = [saved("linkedin", "li pt", "pt-BR"), saved("x", "x en", "en-US")]
+SPARSE_FIX = "===LINKEDIN:pt-BR===\nli pt fixed\n===X:en-US===\nx en fixed\n"
+
+
+async def test_sparse_post_is_fixed_and_written(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = add(store, SPARSE)
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(SPARSE_FIX)))
+    assert (result.status, result.applied) == ("fixed", True)
+    assert result.changes == ("linkedin/pt-BR", "x/en-US")
+    [now] = store.pending()
+    assert [(d.platform, d.language, d.text) for d in now.drafts] == [
+        ("linkedin", "pt-BR", "li pt fixed"),
+        ("x", "en-US", "x en fixed"),
+    ]
+
+
+async def test_sparse_post_with_no_issues_is_ok(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = add(store, SPARSE)
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat("NO ISSUES")))
+    assert (result.status, result.applied, result.detail) == ("ok", False, None)
+
+
+async def test_echo_of_the_original_is_ok_and_writes_nothing(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = add(store)
+    before = files(tmp_path, post, ".json").read_bytes()
+    echo = "===LINKEDIN===\nli text\n===X===\nx text\n"
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(echo)))
+    assert (result.status, result.applied, result.changes, result.detail) == ("ok", False, (), None)
+    assert files(tmp_path, post, ".json").read_bytes() == before
+    assert not files(tmp_path, post, ".bak").exists()
+
+
+async def test_discarded_over_limit_fix_is_unchanged(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = add(store)
+    too_long = f"===LINKEDIN===\n{'a' * 3001}\n===X===\nx text\n"
+    result = await review_post(settings(tmp_path), store, post, chat_factory=Router(FakeChat(too_long)))
+    assert (result.status, result.detail) == ("unchanged", "fix does not fit the limits; the saved text was kept")
+    assert not files(tmp_path, post, ".bak").exists()

@@ -222,7 +222,7 @@ mediaguru init [--env-file F] [--dry-run]   # guided setup: platforms, credentia
 mediaguru doctor [--fix] [--env-file F]     # diagnose config, credentials, authorization, servers, LLM; --fix repairs
 mediaguru auth <x|linkedin> [--no-browser]
 mediaguru post TEXT [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
-                    [--file PATH] [--markdown|--plain] [--dry-run] [--generate-image PROMPT]
+                    [--file PATH] [--markdown|--plain] [--dry-run] [--generate-image PROMPT] [--fit]
 mediaguru thread TEXT            # split a long text into an X thread
 mediaguru chat [--yes]            # chat with an LLM that drafts LinkedIn + X posts and publishes them on request
 mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # draft and SAVE what the `scheduler` setting (or the JSON FILE, instead of it) lists, at its hours, for DAYS days (1-31)
@@ -323,6 +323,13 @@ explicit argument and therefore wins over the environment. Executable paths and 
 The limits are always enforced: LinkedIn 3000 characters, X by tier (emoji count as 2 on X). They are appended to the
 prompt by code, so a custom prompt cannot remove them. A post that is too long is sent back to the LLM once to be
 shortened; if it is still too long it is flagged and cannot be published (text is never cut).
+Posts that are over their limit are also shortened automatically with the LLM (up to 3 attempts, links kept exactly) when they are
+drafted, published (`/post`, the pipelines and `run_scheduler`), saved for later and checked by `mediaguru review`; a post that cannot be
+fitted stays as it was and fails as before. A hopeless saved post is tried again at each `run_scheduler` round (up to 3 LLM attempts each time).
+Typed text is shortened only on request: `mediaguru post "..." --fit` shortens, per platform, the text of each platform that is over *its*
+limit (the others keep your text, so X and LinkedIn may get different texts), prints `x: 312 -> 278/280` per shortened platform on stderr
+(`--json` stdout stays pure; `--dry-run` shows the result and sends nothing) and does not move your links. Without `--fit` an over-limit text
+is refused with the hint `pass --fit to shorten it with the LLM`; if the LLM cannot shorten it the same error stays and nothing is sent.
 With two languages you get four posts, so one account receives several posts in a row.
 
 ### Proofreader (adversarial review)

@@ -94,7 +94,11 @@ after the request may have been processed; error bodies are truncated and redact
 mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root options go BEFORE the command
   auth <x|linkedin> [--no-browser]         authorize an account (browser; loopback callback server)
   post TEXT [--file F] [--media PATH ...] [--alt TEXT] [--to x --to linkedin] [--visibility PUBLIC|CONNECTIONS]
-            [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT]   (media and generate-image are exclusive)
+            [--markdown|--plain] [--dry-run] [--generate-image|-g PROMPT] [--fit]   (media and generate-image are exclusive)
+            --fit: shorten with the LLM (fitting.fit_text_sync, 3 attempts, links kept, none moved) the text of each platform that is over ITS limit; fitting
+            platforms keep the original, so platforms may send different texts (grouped by final text); stderr note per fitted platform "x: 312 -> 278/280"
+            (--json stdout stays pure; --dry-run shows the result, sends nothing); LLM cannot shorten it: same ValidationError, exit 2, nothing sent.
+            Without --fit an over-limit text fails with the same error plus "pass --fit to shorten it with the LLM".
   thread TEXT                              split a long text into an X thread
   preview TEXT                             formatted text, weighted length and problems per platform, no network
   chat [--yes|-y]                          LLM chat: free text is plain conversation (NEVER drafts or starts a pipeline); /write SUBJECT drafts posts; publishes on request (--yes skips EVERY confirmation: /post, the pipelines and /scheduler; answering an HH:MM to "Publish N posts?" saves the posts for later instead):
@@ -216,6 +220,9 @@ Authorize: begin_auth -> state (+ PKCE verifier for X) -> browser -> redirect to
   `mediaguru auth` runs a one-shot loopback callback server (or reuses `serve api` when X/LINKEDIN_AUTHORIZED_REDIRECT_URL forces a path).
 Publish: validate every post (no network) -> fresh token (one refresh + retry on 401) -> concurrent platform publish -> history entry.
   `post`/`/publish` group platforms that end up with the same text, preflight-validate every group, then send.
+Fit: over-limit drafts are shortened with the LLM, never truncated (fitting.fit_drafts: 3 attempts, links and thread size verified; a draft that cannot be fitted
+  stays as it was and fails as before). Hooks: DraftSession.adraft, publish_drafts (so run_scheduler too), _save_for_later, review. A hopeless saved post is retried every
+  run_scheduler round (up to 3 LLM attempts each). Typed text only with `post --fit` (fit_text_sync per platform, no finish step).
 Threads: adraft(instruction, thread=True) asks for the X block as tweets separated by a line holding only `---`
   (x_thread_prompt, every tweet within the X limit on its own); Draft.parts holds the tweets, Draft.length is the longest
   one; publish with MediaGuru.post_thread(parts). LinkedIn stays one post. Images are not attached to threads.

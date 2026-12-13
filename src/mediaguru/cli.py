@@ -50,7 +50,7 @@ from mediaguru.config import (
 from mediaguru.diagnose import Finding, diagnose as run_diagnose, has_errors, llm_info, probe_llm
 from mediaguru.drafting import Draft, DraftSession, TalkSession
 from mediaguru.errors import ConfigError, MediaGuruError, ValidationError
-from mediaguru.fitting import FitResult, fit_drafts_sync
+from mediaguru.fitting import FitResult, fit_drafts_sync, fit_text_sync, is_over
 from mediaguru.images import IMAGE_RULES
 from mediaguru.models import PostResult, Report, Visibility
 from mediaguru.pipelines.publishing import PostImage, try_make_image
@@ -1493,12 +1493,42 @@ def auth(
 # ---------------------------------------------------------------------- post / thread / preview
 
 
-def _group_by_text(names: tuple[str, ...], text: str, *, markdown: bool) -> dict[str, list[str]]:
+FIT_HINT = "pass --fit to shorten it with the LLM"
+
+
+def _group_texts(names: tuple[str, ...], texts: dict[str, str]) -> dict[str, list[str]]:
     """Group platforms that receive the same final text (one call, concurrent publishing)."""
     groups: dict[str, list[str]] = {}
     for n in names:
-        groups.setdefault(_format(text, n, markdown=markdown), []).append(n)
+        groups.setdefault(texts[n], []).append(n)
     return groups
+
+
+def _group_by_text(names: tuple[str, ...], text: str, *, markdown: bool) -> dict[str, list[str]]:
+    """Group platforms that receive the same final text once ``text`` is formatted for each."""
+    return _group_texts(names, {n: _format(text, n, markdown=markdown) for n in names})
+
+
+def _fit_texts(settings: Settings, texts: dict[str, str]) -> dict[str, str]:
+    """``post --fit``: shorten, with the LLM, the platform texts that are over their own limit.
+
+    A text that fits is returned as it was and creates no chat. Typed text is sent as written (no link is moved).
+    One note per shortened text goes to stderr, so ``--json`` stdout stays pure. A text the LLM cannot shorten is kept
+    as it was (with a note), so the pre-flight rejects it exactly as it does without ``--fit``.
+    """
+    fitted: dict[str, str] = {}
+    for name, text in texts.items():
+        fitted[name] = text
+        if not is_over(settings, name, text):
+            continue
+        try:
+            fitted[name] = fit_text_sync(settings, text, name)
+        except (ValidationError, ConfigError) as exc:
+            err.print(Text(f"{name}: could not shorten the text: {exc}", style="yellow"), soft_wrap=True)
+            continue
+        limit = settings.x_limit if name == "x" else LINKEDIN_LIMIT
+        err.print(Text(f"{name}: {_length(name, text)} -> {_length(name, fitted[name])}/{limit}"), soft_wrap=True)
+    return fitted
 
 
 @app.command()
@@ -1515,6 +1545,7 @@ def post(
     markdown: MarkdownOpt = True,
     dry_run: DryOpt = False,
     generate_image: GenImageOpt = None,
+    fit: Annotated[bool, typer.Option("--fit", help="Shorten a text that is over the limit with the LLM.")] = False,
 ) -> None:
     """Publish text (and optional media or a generated image) to X and/or LinkedIn."""
     body = _read_text(text, file)
@@ -1525,10 +1556,21 @@ def post(
         path, generated_alt = _make_image(mg.settings, generate_image)
         media, alt = [path], alt or generated_alt
     names = _names(mg, to)
-    groups = _group_by_text(names, body, markdown=markdown)
+    texts = {n: _format(body, n, markdown=markdown) for n in names}
+    final = _fit_texts(mg.settings, texts) if fit else texts
+    if fit and dry_run and not _json(ctx):  # a dry run sends nothing: show what would have been sent
+        for n in names:
+            if final[n] != texts[n]:
+                out.print(Text(f"{n}: {final[n]}"), soft_wrap=True)
+    groups = _group_texts(names, final)
     kwargs: dict[str, Any] = {"alt": alt, "visibility": visibility}
     for txt, group in groups.items():  # preflight: nothing is sent unless every group validates
-        mg.post(txt, media, to=group, dry_run=True, **kwargs)
+        try:
+            mg.post(txt, media, to=group, dry_run=True, **kwargs)
+        except ValidationError as exc:
+            if not fit and any(is_over(mg.settings, n, txt) for n in group):
+                raise ValidationError(f"{exc}; {FIT_HINT}") from exc
+            raise
     results: dict[str, PostResult] = {}
     for txt, group in groups.items():
         rep = mg.post(txt, media, to=group, dry_run=dry_run, **kwargs)

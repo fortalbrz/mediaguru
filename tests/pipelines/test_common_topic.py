@@ -97,9 +97,11 @@ async def test_draft_thread_mode_is_passed_on(tmp_path: Path) -> None:
 
 async def test_draft_that_cannot_fit_raises_before_anything_is_sent(tmp_path: Path) -> None:
     long = f"===LINKEDIN===\nli\n===X===\n{'a' * 400}\n"
-    svc, mg = make(tmp_path, FakeChat(long, long))
+    fit = FakeChat(*["a" * 400] * 3)  # the fit step is asked too and answers too long, three times
+    svc, mg = make(tmp_path, FakeChat(long, long), fit)
     with pytest.raises(ValidationError, match="x:"):
         await svc.prepare()
+    assert len(fit.prompts) == 3
     assert mg.posts == []
 
 

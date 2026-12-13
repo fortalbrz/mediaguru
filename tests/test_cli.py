@@ -2089,7 +2089,9 @@ def test_scheduled_list_json(tmp_path: Path) -> None:
 
 
 def test_run_scheduler_once_publishes_due_posts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delitem(sys.modules, "mediaguru.platforms.x")  # publishing re-measures the drafts: the real X rules
+    monkeypatch.delitem(
+        sys.modules, "mediaguru.platforms.x"
+    )  # the fit step measures with the real X rules, not the stub
     monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
     _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "past one")  # noqa: DTZ001
     _saved(tmp_path, datetime(2099, 1, 1, 9, 0), "future one")  # noqa: DTZ001
@@ -2104,12 +2106,17 @@ def test_run_scheduler_once_publishes_due_posts(tmp_path: Path, monkeypatch: pyt
 
 
 def test_run_scheduler_once_failure_exit_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(
+        sys.modules, "mediaguru.platforms.x"
+    )  # the fit step measures with the real X rules, not the stub
     monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
     FakeMG.fail = {"x"}
     _saved(tmp_path, datetime(2000, 1, 1, 9, 0), "doomed")  # noqa: DTZ001
     res = run("run_scheduler", "--once")
     assert res.exit_code == 1
     assert "FAILED" in res.output
+    assert "x: boom" in " ".join(res.output.split())  # the platform answered ok=False, nothing crashed
+    assert [p.subject for p in _store(tmp_path).pending()] == ["doomed"]  # still pending, to be retried
 
 
 def _orphan(tmp_path: Path, subject: str) -> Path:
@@ -2174,7 +2181,9 @@ def test_run_scheduler_loop_warns_about_stale_running_files_every_round(
 def test_run_scheduler_once_shows_each_failed_platform_with_its_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delitem(sys.modules, "mediaguru.platforms.x")  # publishing re-measures the drafts: the real X rules
+    monkeypatch.delitem(
+        sys.modules, "mediaguru.platforms.x"
+    )  # the fit step measures with the real X rules, not the stub
     monkeypatch.setattr(cli, "MediaGuru", FakeAsyncMG)
     FakeMG.fail = {"x"}
     _store(tmp_path).add(

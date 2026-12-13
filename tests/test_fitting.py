@@ -269,9 +269,38 @@ async def test_fit_drafts_measures_each_draft_alone_so_a_single_post_next_to_a_t
     tmp_path: Path,
 ) -> None:
     cfg = settings(tmp_path)
-    single = make(cfg, "x", "just one")
+    single = make(cfg, "x", x_text(300))
     tweets = thread(cfg, "first", "second")
-    result = await fit_drafts(cfg, [single, tweets], chat_factory=Router())
-    assert result.drafts == (single, tweets)
-    assert not result.drafts[0].thread
-    assert result.drafts[1].thread
+    result = await fit_drafts(cfg, [single, tweets], chat_factory=Router(FakeChat(x_text(250))))
+    fitted, untouched = result.drafts
+    assert result.fitted == ("x",)
+    assert not fitted.thread
+    assert fitted.text == place_links(x_text(250))
+    assert fitted.ok
+    assert untouched is tweets
+
+
+async def test_fit_drafts_returns_the_same_object_for_a_draft_that_fits_even_when_it_is_stale(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    text = "New study: https://example.com/p shows momentum decays. Thoughts? #quant"
+    stale = Draft("x", "en-US", text, 1, 280, ("old problem",))
+    result = await fit_drafts(cfg, [stale], chat_factory=Router())
+    assert result.drafts[0] is stale
+    assert result.fitted == ()
+    assert result.failed == ()
+
+
+async def test_fit_drafts_never_raises_when_measuring_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = settings(tmp_path)
+    over = make(cfg, "x", x_text(300))
+    fine = make(cfg, "x", "all good")
+
+    def boom(_self: DraftSession, _drafts: object) -> None:
+        raise ImportError("platform module missing")
+
+    monkeypatch.setattr(DraftSession, "remeasure", boom)
+    result = await fit_drafts(cfg, [over, fine], chat_factory=Router(FakeChat(x_text(250))))
+    assert result.drafts == (over, fine)
+    assert result.drafts[0] is over
+    assert [label for label, _ in result.failed] == ["x"]
+    assert "platform module missing" in result.failed[0][1]

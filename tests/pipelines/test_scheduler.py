@@ -46,8 +46,8 @@ TREND = entries(("07:00", "/common_topic"), ("16:00", "/common_topic trend"), ("
 def drafts_about(subject: str) -> list[Draft]:
     """One LinkedIn and one X draft about ``subject``."""
     return [
-        Draft("linkedin", "en-US", f"li {subject}", len(f"li {subject}"), 3000),
-        Draft("x", "en-US", f"x {subject}", len(f"x {subject}"), 280),
+        Draft("linkedin", "en-US", f"li {subject}", 10, 3000),
+        Draft("x", "en-US", f"x {subject}", 5, 280),
     ]
 
 

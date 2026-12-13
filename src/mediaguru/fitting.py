@@ -250,9 +250,10 @@ async def fit_drafts(
 ) -> FitResult:
     """Shorten every draft that is over its limit; idempotent, and the LLM is used only for the over ones.
 
-    The drafts are first re-measured with the current settings (limits, link placement, validation). A draft that
-    cannot be fitted comes back untouched (with its ``problems``) and is listed in ``failed``; it never stops the
-    others.
+    A draft is over when its own text (a thread: any tweet) is over the limit of the current settings; a draft that
+    fits is returned as the same object, never rewritten or re-measured. A draft that cannot be fitted is returned
+    untouched too (with its ``problems``) and is listed in ``failed``; it never stops the others, and nothing it does
+    raises. Only the drafts that were shortened are replaced, by re-measured copies.
 
     Args:
         settings: Loaded settings.
@@ -263,17 +264,17 @@ async def fit_drafts(
     Returns:
         The drafts in the same order, what was fitted and what failed.
     """
-    session = DraftSession(settings)
-    measured = [session.remeasure([d])[0] for d in drafts]  # one by one: a list may mix threads and single posts
     out: list[Draft] = []
     fitted: list[str] = []
     failed: list[tuple[str, str]] = []
-    for original, draft in zip(drafts, measured, strict=True):
+    for draft in drafts:
         label = _label(draft)
-        if not _is_over(settings, draft):
-            out.append(original if original == draft else draft)
-            continue
         try:
+            if not _is_over(
+                settings, draft
+            ):  # judged on the text as it would be sent; a draft that fits is never touched
+                out.append(draft)
+                continue
             out.append(await _fit_draft(settings, draft, chat_factory, attempts))
             fitted.append(label)
         except (ValidationError, ConfigError) as exc:

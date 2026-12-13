@@ -138,6 +138,7 @@ class FakeChat:
             "You are a quantitative researcher on a trading desk writing a briefing": "arxiv_summary",
             "You write a faithful summary": "page_summary",
             "You are a research assistant": "research",
+            "You shorten a": "fit",  # the shared fit step (mediaguru.fitting)
         }
         self.kind = next((k for s, k in starts.items() if text.startswith(s)), "")
         if "Do NOT rewrite the post" in text:
@@ -153,6 +154,9 @@ class FakeChat:
 
     def _talk(self, prompt: str) -> str:  # noqa: ARG002
         return "Hello! How can I help?"
+
+    def _fit(self, prompt: str) -> str:  # noqa: ARG002  (answers far too long, so a post that cannot fit stays refused)
+        return "too long " * 500
 
     def _research(self, prompt: str) -> str:  # noqa: ARG002  (the web search of ``/common_topic trend``)
         return "Rates repricing\nThe curve steepened 20bp this week."
@@ -800,6 +804,11 @@ def test_thread_off_returns_to_single_posts(bench: Bench) -> None:
     assert "Every X block is a single post" in bench.llm.chats[0].prompts[0]
 
 
+def fit_prompts(bench: Bench) -> int:
+    """How many requests the shared fit step sent to the fake model (every one answered "too long")."""
+    return sum(len(c.prompts) for c in bench.llm.of("fit"))
+
+
 def test_drafts_over_the_limit_are_flagged_and_refused(bench: Bench) -> None:
     bench.configure(tier="free")
     bench.llm.pad = 400
@@ -808,6 +817,7 @@ def test_drafts_over_the_limit_are_flagged_and_refused(bench: Bench) -> None:
     assert bench.llm.instructions == ["market risk"]  # no confirmation was asked, so nothing was swallowed
     assert "nothing sent: ask the LLM to shorten those posts first" in errs(res)
     assert [kind for kind, _ in bench.llm.log].count("author") == 2  # the draft and one "shorten" request
+    assert fit_prompts(bench) == 6  # two X posts, three attempts each, none fits
 
 
 def test_drafts_over_the_limit_are_shortened_once_and_then_sent(bench: Bench) -> None:
@@ -1065,6 +1075,7 @@ def test_common_topic_drafts_that_do_not_fit_are_never_sent(bench: Bench) -> Non
     assert bench.mg.calls == []
     assert "x/pt-BR" in errs(res)
     assert "x/en-US" in errs(res)
+    assert fit_prompts(bench) == 6
 
 
 def test_common_topic_shortens_an_over_long_draft_then_publishes(bench: Bench) -> None:
@@ -1429,6 +1440,7 @@ def test_arxiv_posts_that_do_not_fit_the_platform_are_never_sent(bench: Bench) -
     assert bench.mg.calls == []
     assert "x/pt-BR" in errs(res)
     assert not bench.blacklist_path.exists()
+    assert fit_prompts(bench) == 6
 
 
 # -- /arxiv: thread, proofreader, languages -----------------------------------------------------------------------
@@ -1739,6 +1751,7 @@ def test_resume_posts_that_do_not_fit_are_never_sent(bench: Bench) -> None:
     res = ok(bench.chat(f"/resume {PAGE_URL}", yes=True))
     assert "x/pt-BR" in errs(res)
     assert bench.mg.calls == []
+    assert fit_prompts(bench) == 6
 
 
 def test_resume_unusable_model_is_a_red_line(bench: Bench) -> None:

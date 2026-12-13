@@ -81,10 +81,11 @@ async def test_publish_drafts_without_overlong_drafts_creates_no_chat(
 ) -> None:
     monkeypatch.setattr(drafting, "default_chat", never_a_chat)
     mg = StubMG(settings(tmp_path))
-    fine = Draft("x", "en-US", "all good", 8, 280, ())
+    text = "New study: https://example.com/p shows momentum decays. Thoughts? #quant"  # a link in the middle
+    fine = Draft("x", "en-US", text, 1, 280, ())  # the saved length is stale
     [(sent, _)] = await publish_drafts(mg, [fine])  # type: ignore[arg-type]
-    assert sent == fine
-    assert mg.sent == [("x", "all good", False)]
+    assert sent is fine  # a draft that fits is never rewritten (place_links would move the link)
+    assert mg.posts == [("x", text, True), ("x", text, False)]
 
 
 async def test_publish_drafts_unfittable_fails_as_before(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -113,3 +114,17 @@ async def test_runner_retry_keeps_the_fitted_draft(tmp_path: Path, monkeypatch: 
     assert not second.ok
     assert len(router.made) == 1  # the retry does not ask the LLM again
     assert mg.sent[-1] == ("x", "a short X post", False)
+
+
+async def test_runner_keeps_a_saved_draft_that_fits_exactly_as_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(drafting, "default_chat", never_a_chat)
+    text = "New study: https://example.com/p shows momentum decays. Thoughts? #quant"
+    store = ScheduledStore(tmp_path)
+    store.add(NOW, "saved", [Draft("x", "en-US", text, 1, 280, ())])
+    mg = StubMG(settings(tmp_path), fail={"x"})
+    [result] = await run_due(mg, store, now=lambda: NOW)  # type: ignore[arg-type]
+    assert not result.ok
+    assert mg.sent == [("x", text, False)]
+    assert [d.text for d in store.pending()[0].drafts] == [text]

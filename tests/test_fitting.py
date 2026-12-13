@@ -1,0 +1,200 @@
+"""Tests for ``mediaguru.fitting`` (scripted fake chats; no LLM, no network)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from mediaguru.config import Settings
+from mediaguru.drafting import Draft, DraftSession, place_links
+from mediaguru.errors import ConfigError, ValidationError
+from mediaguru.fitting import FitResult, fit_drafts, fit_drafts_sync, fit_text, fit_text_sync, is_over
+from tests.pipelines.test_arxiv import FakeChat, Router
+
+URL = "https://example.com/paper"
+
+
+class BoomChat(FakeChat):
+    """A chat that crashes."""
+
+    async def achat(self, prompt: str) -> str:
+        raise RuntimeError("boom")
+
+
+def settings(tmp_path: Path) -> Settings:
+    return Settings(env={}, data_dir=tmp_path)
+
+
+def x_text(weighted: int, link: str = URL) -> str:
+    """An X text with a link and exactly ``weighted`` weighted characters."""
+    return "a" * (weighted - 24) + " " + link
+
+
+def make(cfg: Settings, platform: str, text: str, language: str | None = None, *, parts: tuple[str, ...] = ()) -> Draft:
+    """A draft measured the way the app measures it."""
+    return DraftSession(cfg).remeasure([Draft(platform, language, text, 0, 0, (), parts)])[0]
+
+
+def thread(cfg: Settings, *tweets: str) -> Draft:
+    return make(cfg, "x", "\n---\n".join(tweets), parts=tweets)
+
+
+def test_is_over_counts_weighted_x_length(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    assert is_over(cfg, "x", "\U0001f680" * 141)
+    assert not is_over(cfg, "x", "\U0001f680" * 140)
+    assert not is_over(cfg, "x", "a" * 270)
+    assert is_over(cfg, "linkedin", "a" * 3001)
+    assert not is_over(cfg, "linkedin", "a" * 3000)
+
+
+async def test_fit_text_untouched_when_it_fits(tmp_path: Path) -> None:
+    text = x_text(200)
+    assert await fit_text(settings(tmp_path), text, "x", chat_factory=Router()) == text
+
+
+async def test_fit_text_shortens_and_verifies(tmp_path: Path) -> None:
+    chat = FakeChat(x_text(250))
+    reply = await fit_text(settings(tmp_path), x_text(300), "x", language="pt-BR", chat_factory=Router(chat))
+    assert reply == x_text(250)
+    assert len(chat.prompts) == 1
+    assert "280" in chat.prompts[0]
+    assert "300" in chat.prompts[0]
+    assert "pt-BR" in chat.system
+
+
+async def test_fit_text_retries_with_feedback(tmp_path: Path) -> None:
+    chat = FakeChat(x_text(290), x_text(260))
+    assert await fit_text(settings(tmp_path), x_text(320), "x", chat_factory=Router(chat)) == x_text(260)
+    assert "290" in chat.prompts[1]
+    assert "280" in chat.prompts[1]
+
+
+@pytest.mark.parametrize("changed", ["no link at all " * 3, x_text(250, "https://example.com/other")])
+async def test_fit_text_rejects_changed_links(tmp_path: Path, changed: str) -> None:
+    chat = FakeChat(changed, changed, changed)
+    with pytest.raises(ValidationError, match="links"):
+        await fit_text(settings(tmp_path), x_text(300), "x", chat_factory=Router(chat))
+    assert len(chat.prompts) == 3
+
+
+async def test_fit_text_rejects_empty_and_gives_up_after_attempts(tmp_path: Path) -> None:
+    chat = FakeChat("  ", x_text(290), x_text(285))
+    with pytest.raises(ValidationError, match="3 attempts"):
+        await fit_text(settings(tmp_path), x_text(300), "x", chat_factory=Router(chat))
+    assert len(chat.prompts) == 3
+    assert "empty" in chat.prompts[1]
+
+
+async def test_fit_text_rejects_a_reply_with_a_thread_separator(tmp_path: Path) -> None:
+    merged = f"{x_text(120)}\n---\n{'b' * 100}"
+    chat = FakeChat(merged, merged, merged)
+    with pytest.raises(ValidationError, match="single text"):
+        await fit_text(settings(tmp_path), x_text(300), "x", chat_factory=Router(chat))
+
+
+async def test_fit_text_llm_unavailable_raises_config_error(tmp_path: Path) -> None:
+    def down(_settings: Settings) -> FakeChat:
+        raise ConfigError("no LLM")
+
+    with pytest.raises(ConfigError):
+        await fit_text(settings(tmp_path), x_text(300), "x", chat_factory=down)
+
+
+async def test_fit_text_uses_the_default_chat_resolved_at_call_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat = FakeChat(x_text(250))
+    monkeypatch.setattr("mediaguru.drafting.default_chat", lambda _s: chat)
+    assert await fit_text(settings(tmp_path), x_text(300), "x") == x_text(250)
+
+
+def test_sync_wrappers(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    assert fit_text_sync(cfg, x_text(300), "x", chat_factory=Router(FakeChat(x_text(250)))) == x_text(250)
+    result = fit_drafts_sync(cfg, [make(cfg, "x", x_text(300))], chat_factory=Router(FakeChat(x_text(250))))
+    assert result.fitted == ("x",)
+
+
+async def test_fit_drafts_fits_only_over_limit_drafts(tmp_path: Path) -> None:
+    cfg = Settings(env={}, data_dir=tmp_path, languages=("en-US", "pt-BR"))
+    li = make(cfg, "linkedin", "fine " * 20, "en-US")
+    over_en = make(cfg, "x", x_text(300), "en-US")
+    over_pt = make(cfg, "x", x_text(310), "pt-BR")
+    router = Router(FakeChat(x_text(250)), FakeChat(x_text(260)))
+    result = await fit_drafts(cfg, [li, over_en, over_pt], chat_factory=router)
+    assert isinstance(result, FitResult)
+    assert len(router.made) == 2
+    assert result.fitted == ("x/en-US", "x/pt-BR")
+    assert result.failed == ()
+    assert result.drafts[0] is li
+    assert [d.text for d in result.drafts[1:]] == [place_links(x_text(250)), place_links(x_text(260))]
+    assert [d.language for d in result.drafts] == ["en-US", "en-US", "pt-BR"]
+    assert all(d.ok for d in result.drafts)
+    assert [d.length for d in result.drafts[1:]] == [251, 261]  # the link moved to its own line
+
+
+async def test_fit_drafts_failure_is_returned_untouched(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    stuck = make(cfg, "x", x_text(300))
+    other = make(cfg, "linkedin", "word " * 700)
+    router = Router(FakeChat(x_text(299), x_text(298), x_text(297)), FakeChat("short " * 100))
+    result = await fit_drafts(cfg, [stuck, other], chat_factory=router)
+    assert result.drafts[0] == stuck
+    assert result.drafts[0].problems
+    assert result.fitted == ("linkedin",)
+    assert [label for label, _ in result.failed] == ["x"]
+    assert "limit is 280" in result.failed[0][1]
+    assert result.drafts[1].text == ("short " * 100).strip()
+
+
+async def test_fit_drafts_thread_keeps_tweet_count(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    draft = thread(cfg, "first tweet", x_text(300), "last tweet")
+    chat = FakeChat(x_text(250))
+    result = await fit_drafts(cfg, [draft], chat_factory=Router(chat))
+    fitted = result.drafts[0]
+    assert fitted.parts == ("first tweet", place_links(x_text(250)), "last tweet")
+    assert fitted.ok
+    assert fitted.thread
+    assert result.fitted == ("x",)
+    assert len(chat.prompts) == 1
+
+
+async def test_fit_drafts_thread_rejects_merged_tweets(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    draft = thread(cfg, "first tweet", x_text(300), "last tweet")
+    merged = f"{x_text(120)}\n---\n{'b' * 100}"
+    result = await fit_drafts(cfg, [draft], chat_factory=Router(FakeChat(merged, merged, merged)))
+    assert result.drafts[0] == draft
+    assert result.fitted == ()
+    assert result.failed[0][0] == "x"
+
+
+async def test_fit_drafts_nothing_over_creates_no_chat(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    drafts = [make(cfg, "linkedin", "fine"), make(cfg, "x", x_text(100))]
+    result = await fit_drafts(cfg, drafts, chat_factory=Router())
+    assert result.drafts == tuple(drafts)
+    assert result.fitted == ()
+    assert result.failed == ()
+
+
+async def test_fit_drafts_survives_a_crashing_chat(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    crashed = make(cfg, "x", x_text(300))
+    result = await fit_drafts(cfg, [crashed], chat_factory=Router(BoomChat()))
+    assert result.drafts[0] == crashed
+    assert result.failed == (("x", "unexpected error: boom"),)
+
+
+async def test_fit_drafts_reports_an_unavailable_llm(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+
+    def down(_settings: Settings) -> FakeChat:
+        raise ConfigError("no LLM")
+
+    result = await fit_drafts(cfg, [make(cfg, "x", x_text(300))], chat_factory=down)
+    assert result.failed == (("x", "no LLM"),)
+    assert result.fitted == ()

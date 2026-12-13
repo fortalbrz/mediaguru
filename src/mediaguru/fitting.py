@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from mediaguru import drafting
 from mediaguru.config import LINKEDIN_LIMIT, Settings
-from mediaguru.drafting import _SEPARATOR, THREAD_SEPARATOR, ChatLike, Draft, DraftSession, _links, _say
+from mediaguru.drafting import _SEPARATOR, THREAD_SEPARATOR, ChatLike, Draft, DraftSession, _links, _say, place_links
 from mediaguru.errors import ConfigError, ValidationError
 from mediaguru.models import Post
 
@@ -95,8 +96,28 @@ def _first_prompt(settings: Settings, platform: str, text: str) -> str:
     )
 
 
+_QUOTES = ('"', "'", "`", "**", "\u201c", "\u201d", "\u2018", "\u2019", "\u00ab", "\u00bb")
+_LABEL = re.compile(r"(here is|here's|here are|sure|shortened)\b", re.IGNORECASE)
+
+
+def _wrapped(original: str, reply: str) -> str | None:
+    """Why ``reply`` looks wrapped in model chatter (a label line, quotes, Markdown) the original does not have."""
+    if not reply:
+        return None
+    first, first_original = reply.split("\n", 1)[0].rstrip(), original.lstrip().split("\n", 1)[0].rstrip()
+    if first.endswith(":") and not first_original.endswith(":"):
+        return "the reply starts with a label line ending in ':': reply with the post text only"
+    if _LABEL.match(reply) and not _LABEL.match(original.lstrip()):
+        return "the reply starts with an introduction: reply with the post text only"
+    if reply.startswith(_QUOTES) and not original.lstrip().startswith(_QUOTES):
+        return "the reply starts with a quote or Markdown mark: reply with the post text only"
+    if reply.endswith(_QUOTES) and not original.rstrip().endswith(_QUOTES):
+        return "the reply ends with a quote or Markdown mark: reply with the post text only"
+    return None
+
+
 def _rejection(settings: Settings, platform: str, original: str, reply: str) -> str | None:
-    """Why ``reply`` cannot replace ``original``, or None when it can."""
+    """Why ``reply`` (already finished, see ``fit_text``) cannot replace ``original``, or None when it can."""
     if not reply:
         return "the reply was empty"
     if _SEPARATOR.search(reply) and not _SEPARATOR.search(original):
@@ -119,6 +140,7 @@ async def fit_text(
     language: str | None = None,
     chat_factory: Callable[[Settings], ChatLike] | None = None,
     attempts: int = 3,
+    finish: Callable[[str], str] = lambda t: t,
 ) -> str:
     """Shorten one text to the limit of ``platform`` with the LLM (the text itself when it already fits).
 
@@ -130,6 +152,8 @@ async def fit_text(
         chat_factory: Builds the chat (default ``mediaguru.drafting.default_chat``, resolved at call time; tests
             inject a fake). Not called when the text already fits.
         attempts: How many tries the model gets; each retry is told why the last one was refused.
+        finish: Applied to every reply before it is checked and returned (idempotent). Drafts pass ``place_links`` so
+            the length checked is the length that will be sent; typed text keeps the identity.
 
     Returns:
         The text, unchanged when it fits, otherwise the shortened one: non-empty, valid for the platform, with exactly
@@ -147,16 +171,17 @@ async def fit_text(
     why = "no attempt was made"
     for attempt in range(1, attempts + 1):
         reply = (await _say(chat, prompt)).strip()
-        reason = _rejection(settings, platform, text, reply)
+        candidate = finish(reply)
+        reason = _wrapped(text, reply) or _rejection(settings, platform, text, candidate)
         if reason is None:
             logger.info(
                 "fitted a %s post: %d -> %d characters (attempt %d)",
                 platform,
                 _length(platform, text),
-                _length(platform, reply),
+                _length(platform, candidate),
                 attempt,
             )
-            return reply
+            return candidate
         why = reason
         logger.info("fit attempt %d of %d for a %s post refused: %s", attempt, attempts, platform, reason)
         prompt = (
@@ -179,7 +204,13 @@ async def _fit_draft(
         parts = tuple(
             [
                 await fit_text(
-                    settings, t, draft.platform, language=draft.language, chat_factory=chat_factory, attempts=attempts
+                    settings,
+                    t,
+                    draft.platform,
+                    language=draft.language,
+                    chat_factory=chat_factory,
+                    attempts=attempts,
+                    finish=place_links,
                 )
                 for t in draft.parts
             ]
@@ -187,7 +218,13 @@ async def _fit_draft(
         candidate = replace(draft, text=f"\n{THREAD_SEPARATOR}\n".join(parts), parts=parts)
     else:
         text = await fit_text(
-            settings, draft.text, draft.platform, language=draft.language, chat_factory=chat_factory, attempts=attempts
+            settings,
+            draft.text,
+            draft.platform,
+            language=draft.language,
+            chat_factory=chat_factory,
+            attempts=attempts,
+            finish=place_links,
         )
         candidate = replace(draft, text=text)
     fresh = DraftSession(settings).remeasure([candidate])[0]

@@ -198,3 +198,68 @@ async def test_fit_drafts_reports_an_unavailable_llm(tmp_path: Path) -> None:
     result = await fit_drafts(cfg, [make(cfg, "x", x_text(300))], chat_factory=down)
     assert result.failed == (("x", "no LLM"),)
     assert result.fitted == ()
+
+
+async def test_fit_drafts_validates_the_placed_text_and_retries_with_the_real_length(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    draft = make(cfg, "x", x_text(300))
+    chat = FakeChat(x_text(280), x_text(270))  # 280 inline is 281 once the link moves to its own line
+    result = await fit_drafts(cfg, [draft], chat_factory=Router(chat))
+    assert result.failed == ()
+    assert result.drafts[0].text == place_links(x_text(270))
+    assert "281" in chat.prompts[1]
+    assert "280" in chat.prompts[1]
+
+
+async def test_fit_drafts_accepts_a_reply_that_is_exactly_the_limit_once_placed(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    chat = FakeChat(x_text(279))
+    result = await fit_drafts(cfg, [make(cfg, "x", x_text(300))], chat_factory=Router(chat))
+    assert len(chat.prompts) == 1
+    assert result.drafts[0].length == 280
+    assert result.drafts[0].ok
+
+
+async def test_fit_drafts_thread_tweet_is_checked_placed_too(tmp_path: Path) -> None:
+    cfg = settings(tmp_path)
+    chat = FakeChat(x_text(280), x_text(270))
+    result = await fit_drafts(cfg, [thread(cfg, "one", x_text(300), "three")], chat_factory=Router(chat))
+    assert result.failed == ()
+    assert result.drafts[0].parts[1] == place_links(x_text(270))
+    assert "281" in chat.prompts[1]
+
+
+async def test_fit_text_keeps_typed_text_as_is(tmp_path: Path) -> None:
+    reply = x_text(280)  # no ``finish``: typed text is sent as it is, the link stays inline
+    assert await fit_text(settings(tmp_path), x_text(300), "x", chat_factory=Router(FakeChat(reply))) == reply
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "Here is the shortened post:\n\n{body}",
+        "Sure! {body}",
+        "Shortened: {body}",
+        "here's a shorter version {body}",
+        "Result:\n{body}",
+        '"{body}"',
+        "'{body}'",
+        "`{body}`",
+        "```\n{body}\n```",
+        "**{body}**",
+        "“{body}”",
+    ],
+)
+async def test_fit_text_rejects_wrapped_replies(tmp_path: Path, wrapper: str) -> None:
+    body = x_text(250)
+    chat = FakeChat(wrapper.format(body=body), body)
+    out = await fit_text(settings(tmp_path), x_text(300), "x", chat_factory=Router(chat))
+    assert out == body
+    assert len(chat.prompts) == 2
+    assert "text only" in chat.prompts[1]
+
+
+async def test_fit_text_allows_what_the_original_already_has(tmp_path: Path) -> None:
+    original = '"' + "a" * 300 + '"'
+    reply = '"' + "a" * 200 + '"'
+    assert await fit_text(settings(tmp_path), original, "x", chat_factory=Router(FakeChat(reply))) == reply

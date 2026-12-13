@@ -292,13 +292,15 @@ class ScheduledStore:
         )
         self._path(post, ".running").unlink(missing_ok=True)
 
-    def _still_holds(self, running: Path, post: SavedPost) -> bool:
-        """True when the claimed file at ``running`` still holds exactly ``post.drafts`` (False when unreadable)."""
+    def _read_claimed(self, running: Path, post: SavedPost) -> tuple[SavedPost, str | None] | None:
+        """The claimed file as it is now and its ``last_error``; None when unreadable or its drafts are not ``post.drafts``."""  # noqa: E501
         try:
-            return self._load(running).drafts == post.drafts
+            current = self._load(running)
+            last_error = json.loads(running.read_text(encoding="utf-8-sig")).get("last_error")
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             logger.warning("not replacing the drafts of unreadable scheduled post %s: %s", running, exc)
-            return False
+            return None
+        return (current, last_error) if current.drafts == post.drafts else None
 
     def replace_drafts(self, post: SavedPost, drafts: Sequence[Draft]) -> bool:
         """Swap the drafts of a pending post for ``drafts``, keeping the previous file as ``<id>.bak``.
@@ -307,6 +309,8 @@ class ScheduledStore:
         published part of it (and put the rest back with fewer drafts) between the moment ``post`` was read and the
         claim: the claimed file is read again and, when its drafts are not ``post.drafts``, the claim is undone and
         nothing is replaced, because the stale copy would publish the same drafts twice.
+        Everything else (``when``, ``sent``, ``last_error`` ...) comes from the claimed file, so later runner rounds
+        and hand edits are kept.
 
         Args:
             post: The pending post as it was read.
@@ -327,11 +331,12 @@ class ScheduledStore:
         running = self._path(post, ".running")
         pending = self._path(post, ".json")
         try:
-            if not self._still_holds(running, post):
+            claimed = self._read_claimed(running, post)
+            if claimed is None:
                 running.replace(pending)
                 return False
             shutil.copyfile(running, self._path(post, ".bak"))
-            self.release(post, drafts, [])
+            self.release(claimed[0], drafts, [], claimed[1])  # the file's own fields, not the stale ``post``
         except OSError:
             if not pending.exists():  # never undo over a file ``release`` already wrote
                 with contextlib.suppress(OSError):

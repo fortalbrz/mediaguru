@@ -331,3 +331,21 @@ def test_replace_drafts_unclaims_the_post_when_the_backup_fails(
     [again] = store.pending()
     assert again.drafts == DRAFTS
     assert not list((tmp_path / "scheduled").glob("*.running"))
+
+
+def test_replace_drafts_keeps_what_changed_on_disk_since_the_read(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    stale = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(stale)  # a runner round that fails and keeps every draft ...
+    store.release(stale, stale.drafts, [{"ok": False}], "x: 429")
+    path = tmp_path / "scheduled" / f"{stale.id}.json"
+    edited = json.loads(path.read_text(encoding="utf-8"))
+    new_when = WHEN.replace(hour=9)
+    edited["when"] = new_when.isoformat()  # ... and the user moves the post meanwhile
+    path.write_text(json.dumps(edited), encoding="utf-8")
+    assert store.replace_drafts(stale, NEW_DRAFTS) is True
+    [again] = store.pending()
+    assert again.drafts == NEW_DRAFTS
+    assert again.when == new_when
+    assert again.sent == ({"ok": False},)
+    assert json.loads(path.read_text(encoding="utf-8"))["last_error"] == "x: 429"

@@ -214,3 +214,10 @@ async def test_402_gets_the_friendly_message(px: XPlatform) -> None:
     _, http = recorder({}, status=402)
     with pytest.raises(PlatformError, match="credits"):
         await px.user_posts(http, TOKEN, "42")
+
+
+@pytest.mark.parametrize("body", [b"<html>", b"[1]"])
+async def test_a_non_object_body_is_a_platform_error(px: XPlatform, body: bytes) -> None:
+    http = client(lambda _r: httpx.Response(200, content=body))
+    with pytest.raises(PlatformError, match="X returned"):
+        await px.user_by_id(http, TOKEN, "7")

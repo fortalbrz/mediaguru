@@ -35,6 +35,7 @@ Images: a post carries either a file or a pyllmrouter-generated image (`post --g
 - [src/mediaguru/config.py](src/mediaguru/config.py): `Settings.load()` (TOML + env), limits, `ScheduleEntry`, `SCHEDULER_COMMANDS`, `find_config`, `read_dotenv`, `EXAMPLE_TOML`
 - [src/mediaguru/errors.py](src/mediaguru/errors.py): `MediaGuruError` -> `ConfigError`, `AuthError`, `ValidationError`, `PlatformError`
 - [src/mediaguru/platforms/x.py](src/mediaguru/platforms/x.py): `XPlatform`, `x_weighted_length`
+- [src/mediaguru/platforms/x_read.py](src/mediaguru/platforms/x_read.py): `XPost`, `XUser`, `XPage`, `parse_page`, `parse_posts`, `parse_user`: pure parsers of the X read endpoints
 - [src/mediaguru/platforms/linkedin.py](src/mediaguru/platforms/linkedin.py): `LinkedInPlatform`
 - [src/mediaguru/platforms/base.py](src/mediaguru/platforms/base.py): `Platform` ABC, `AuthRequest`
 - [src/mediaguru/platforms/registry.py](src/mediaguru/platforms/registry.py): platform factory

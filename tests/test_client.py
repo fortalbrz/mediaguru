@@ -688,3 +688,53 @@ async def test_post_thread_attaches_the_media_to_the_first_post_only(
 async def test_post_thread_rejects_empty(mg: MediaGuru, world: dict) -> None:
     with pytest.raises(ValidationError, match="empty thread"):
         await mg.apost_thread(["", "  "])
+
+
+# ------------------------------------------------------------------ acall (authenticated call)
+
+
+async def test_acall_runs_op_with_a_fresh_token(make_mg: Callable[..., MediaGuru]) -> None:
+    seen: list[str] = []
+
+    async def op(p: Platform, http: httpx.AsyncClient, token: Token) -> str:
+        await asyncio.sleep(0)
+        seen.append(f"{p.name}:{token.access_token}")
+        return "done"
+
+    assert await make_mg(lambda _r: httpx.Response(200)).acall("x", op) == "done"
+    assert seen == ["x:x-access"]
+
+
+async def test_acall_refreshes_once_on_401(make_mg: Callable[..., MediaGuru]) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/oauth2/token"):
+            return httpx.Response(200, json={"access_token": "renewed", "refresh_token": "r2", "expires_in": 7200})
+        if request.headers["Authorization"] == "Bearer x-access":
+            return httpx.Response(401, json={"title": "Unauthorized"})
+        return httpx.Response(200, json={"data": {"id": "1", "username": "me"}})
+
+    mg = make_mg(handler)
+
+    async def op(p: Platform, http: httpx.AsyncClient, token: Token) -> dict[str, str]:
+        return await p.whoami(http, token)  # type: ignore[attr-defined]
+
+    assert (await mg.acall("x", op))["username"] == "me"
+    assert calls == ["/2/users/me", "/2/oauth2/token", "/2/users/me"]
+    stored = mg.store.get("x")
+    assert stored is not None
+    assert stored.access_token == "renewed"
+
+
+async def test_acall_without_token_raises_auth_error(make_mg: Callable[..., MediaGuru]) -> None:
+    mg = make_mg(lambda _r: httpx.Response(200))
+    mg.store.delete("x")
+
+    async def op(p: Platform, http: httpx.AsyncClient, token: Token) -> None:
+        await asyncio.sleep(0)
+        raise AssertionError("must not run")
+
+    with pytest.raises(AuthError):
+        await mg.acall("x", op)

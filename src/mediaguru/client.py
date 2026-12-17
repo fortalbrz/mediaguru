@@ -351,6 +351,23 @@ class MediaGuru:
         self.store.put(platform, token)
         return token
 
+    async def acall(self, platform: str, op: Callable[[Platform, httpx.AsyncClient, Token], Awaitable[T]]) -> T:
+        """Run ``op(platform, http, token)`` with a fresh token (one refresh and retry on HTTP 401).
+
+        The public door for calls that are not a post (reads, replies by other pipelines). It raises ``AuthError``
+        when the platform is not authorized or its token cannot be refreshed.
+
+        Args:
+            platform: ``"x"`` or ``"linkedin"``.
+            op: Async callable given the platform object, the shared client and a valid token.
+
+        Returns:
+            Whatever ``op`` returns.
+        """
+        p = self.platform(platform)
+        async with self._client() as http:
+            return await self._authed(http, p, lambda token: op(p, http, token))
+
     # ------------------------------------------------------------------ blocking twins
 
     def post(self, text: str | Post, media: Any = None, **kwargs: Any) -> Report:

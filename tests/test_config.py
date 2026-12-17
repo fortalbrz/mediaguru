@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from mediaguru.config import DEFAULT_LINKEDIN_VERSION, DEFAULT_X_SCOPES, Settings, read_dotenv
+from mediaguru.config import DEFAULT_LINKEDIN_VERSION, DEFAULT_X_SCOPES, AutoResponseConfig, Settings, read_dotenv
 from mediaguru.errors import ConfigError
 
 
@@ -289,6 +289,58 @@ def test_arxiv_topics_must_be_a_list_of_strings(tmp_path: Path, body: str) -> No
 def test_arxiv_must_be_a_table(tmp_path: Path) -> None:
     cfg = write(tmp_path / "c.toml", 'arxiv = "yes"\n')
     with pytest.raises(ConfigError, match="table"):
+        Settings.load(cfg, env={})
+
+
+def test_auto_response_defaults() -> None:
+    config = Settings().auto_response
+    assert config == AutoResponseConfig()
+    assert (config.source, config.interval, config.gap, config.jitter) == ("mentions", 600.0, 60.0, 30.0)
+    assert (config.max_depth, config.posts, config.min_followers) == (3, 50, 0)
+
+
+def test_auto_response_table_is_parsed(tmp_path: Path) -> None:
+    cfg = write(
+        tmp_path / "c.toml",
+        '[auto_response]\nsource = "timeline"\nmax_depth = 5\ninterval = 90\ngap = 0\njitter = 2.5\n'
+        "posts = 100\nmin_followers = 10\n",
+    )
+    config = Settings.load(cfg, env={}).auto_response
+    assert (config.source, config.max_depth, config.posts, config.min_followers) == ("timeline", 5, 100, 10)
+    assert (config.interval, config.gap, config.jitter) == (90.0, 0.0, 2.5)
+    assert isinstance(config.interval, float)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'source = "rss"',
+        "source = 1",
+        "max_depth = 0",
+        "max_depth = true",
+        'max_depth = "3"',
+        "posts = 4",
+        "posts = 101",
+        "interval = 0",
+        "interval = inf",
+        'interval = "600"',
+        "gap = -1",
+        "gap = nan",
+        "jitter = -1",
+        "jitter = false",
+        "min_followers = -1",
+        "min_followers = 1.5",
+    ],
+)
+def test_auto_response_rejects_bad_values(tmp_path: Path, body: str) -> None:
+    cfg = write(tmp_path / "c.toml", f"[auto_response]\n{body}\n")
+    with pytest.raises(ConfigError, match=r"^\[auto_response\]"):
+        Settings.load(cfg, env={})
+
+
+def test_auto_response_must_be_a_table(tmp_path: Path) -> None:
+    cfg = write(tmp_path / "c.toml", 'auto_response = "yes"\n')
+    with pytest.raises(ConfigError, match=r"^\[auto_response\]"):
         Settings.load(cfg, env={})
 
 

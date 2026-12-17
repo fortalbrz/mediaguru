@@ -41,7 +41,7 @@ Report(results) .ok (all succeeded) .any_ok  report["x"] -> PostResult  .to_dict
 Visibility: PUBLIC | CONNECTIONS (LinkedIn only; X posts are always public)
 Settings: immutable; Settings.load(path=None, env=None); fields host, port, public_url, timeout, data_dir, platforms,
   x_scopes, linkedin_scopes, linkedin_version, max_retries, media_dir, languages, llm_provider, llm_model, linkedin_prompt,
-  proofreader, proofreader_prompt, translator, translator_prompt, common_topics, scheduler, arxiv_categories, arxiv_topics, arxiv_candidates, arxiv_summary_chars, x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
+  proofreader, proofreader_prompt, translator, translator_prompt, common_topics, scheduler, arxiv_categories, arxiv_topics, arxiv_candidates, arxiv_summary_chars, auto_response, x_prompt, x_thread_prompt, x_tier, create_image, image_provider, image_model, env; .x_limit; .credentials(platform); .redirect_uri(platform)
 Constants in mediaguru.config: PLATFORMS=("x","linkedin"), LINKEDIN_LIMIT=3000, X_LIMITS={"free":280,"pro":4000 ,"premium":25000},
   SCHEDULER_COMMANDS=("/write","/arxiv","/resume","/common_topic","/github"), ScheduleEntry(hour: datetime.time, post: str) (an item of Settings.scheduler)
 
@@ -192,6 +192,10 @@ data_dir holds: tokens.json, queue.json (schedule queue), history.jsonl, images/
        x_tier                          "free" (280) | "pro" (4000) | "premium" (25000)
 [arxiv] categories (q-fin.XX subjects, default all nine), topics (preferred topics: trading, derivatives strategies,
         AI), candidates (5-100 recent papers ranked, default 30), summary_chars (500-20000, default 4000)
+[auto_response] source ("mentions" | "timeline", default "mentions"), interval (seconds between cycles, default 600), gap (seconds between
+        replies, default 60), jitter (random 0..jitter seconds added to gap, default 30), max_depth (thread comments in the prompt, default 3),
+        posts (5-100 latest posts read by "timeline", default 50), min_followers (default 0: never read an author profile);
+        Settings.auto_response is a frozen AutoResponseConfig(source, interval, gap, jitter, max_depth, posts, min_followers)
 A value set in config.toml is passed as an explicit argument to pyllmrouter and wins over its environment variables.
 Templates: config.example.toml, .env.example.
 </configuration>

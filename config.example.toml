@@ -55,3 +55,12 @@ image_model = "gemini-2.5-flash-image"  # unset: the provider's default
 # topics = ["trading", "derivatives strategies", "artificial intelligence and machine learning"]  # preferred topics
 # candidates = 30                       # recent papers ranked per search (5-100)
 # summary_chars = 4000                  # target length of the paper summary (500-20000)
+
+[auto_response]                         # `mediaguru auto_response`: answers the comments that @mention the account
+# source = "mentions"                   # "mentions" (the account's mentions) or "timeline" (replies under its latest posts)
+# interval = 600                        # seconds between two cycles of --forever (above 0)
+# gap = 60                              # seconds between two replies of one cycle (0 or more)
+# jitter = 30                           # up to this many random seconds added to gap (0 or more)
+# max_depth = 3                         # comments of the thread above a comment that go into the prompt (1 or more)
+# posts = 50                            # latest posts the "timeline" source reads (5-100)
+# min_followers = 0                     # answer only authors with this many followers (0: never read a profile)

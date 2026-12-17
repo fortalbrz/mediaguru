@@ -111,7 +111,7 @@ replies with `--dry` and a depth limit. Both A and B are built behind one `Comme
 
 ## My calls (not agreed with the user, change freely)
 Depth default 3; 30-day cache for author data; first run answers nothing; the vendored prompt lives in its own module
-(`humanizer_prompt.py`) because 27 KB would triple `drafting.py`; `--since-id` option; ancestors-only context; search is used only by A; retries 3 rounds; reply text goes through
+(`humanizer_prompt.py`) because 27 KB would triple `drafting.py`; `--since-id` option; `--dry` on a first start (no cursor) previews the 5 newest comments instead of answering nothing (`preview` flag of the sources); ancestors-only context; search is used only by A; retries 3 rounds; reply text goes through
 `fit_text` when over 280; the link check lives in the pipeline, not in `review`.
 
 ## Left to the builder

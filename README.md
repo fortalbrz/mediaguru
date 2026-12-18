@@ -565,7 +565,7 @@ mediaguru auto_response --dry --once     # show the replies it WOULD send: nothi
 mediaguru auto_response --once           # one real cycle, then exit (exit 1 if a reply failed)
 mediaguru auto_response                  # run unattended: a reply, 60 s + 0-30 s, the next one; 10 min when idle (Ctrl+C stops)
 mediaguru auto_response --source timeline --max-depth 2   # find comments through your latest posts; 2 replies per conversation at most
-mediaguru auto_response --since-id 1870000000000000000    # start the mentions cursor at a post id (comments after it are answered)
+mediaguru auto_response --since-id 1870000000000000000    # start the mentions cursor at a post id (mentions source only; comments after it are answered)
 ```
 
 > **It posts publicly, with no approval step.** Always start with `--dry --once` and read the replies. The first real
@@ -573,11 +573,21 @@ mediaguru auto_response --since-id 1870000000000000000    # start the mentions c
 
 - **Where its state lives**, under the data dir: `x_mentions_cursor.json` (newest mention seen), `x_users.json` (author
   cache, 30 days, only used when `min_followers > 0`) and `auto_response/state.json` (queue, what happened to each
-  comment, replies per conversation). A crash never sends a reply twice: a comment that was being sent becomes `failed`.
-- **Cost guards** (X is pay-per-use): an idle poll costs nothing thanks to the cursor; author profiles are not read
-  unless `min_followers > 0`; a reply never contains a link or domain (a post with a URL costs far more) nor an `@mention`.
-- **Limits**: `max_depth` (`--max-depth`, default 3) is the most replies it sends in one conversation, which stops a
-  ping-pong with a bot. Options live in `[auto_response]` of `config.toml` (`source`, `interval`, `gap`, `jitter`,
+  comment, replies per conversation). A crash never sends a reply twice: a comment that was being sent becomes `failed`
+  (and counts toward its conversation's limit, since it may be public).
+- **One process per data dir.** A real run holds a lock on `auto_response/.lock` (the OS releases it if the process
+  dies), so a second `auto_response` on the same data dir stops with `another auto_response is running on ...` (exit
+  2) instead of answering the same comment twice. A `--dry` run takes no lock. The lock is per machine: two machines
+  sharing one data dir over a network drive are not protected.
+- **It checks first**: before the loop it builds the LLM chat and asks X for a valid token, so a missing
+  `mediaguru[llm]` or a revoked token is one error line (exit 2) rather than a failed comment.
+- **Cost guards** (X is pay-per-use): with the mentions source an idle poll costs nothing thanks to the cursor; the
+  timeline source reads your latest `posts` posts every poll (at the owned-read price), so it is not free when idle;
+  author profiles are not read unless `min_followers > 0`; a reply never contains a link or domain (a post with a URL
+  costs far more) nor an `@mention`, nor the humanizer's draft/audit labels (it is asked to rewrite once, then the
+  comment is skipped; a harmless `Node.js` can cost that retry).
+- **Limits**: `max_depth` (`--max-depth`, default 3) is the most replies it sends in one *conversation*: everything
+  under one of your posts, across all commenters, not per person. It stops a ping-pong with a bot. Options live in `[auto_response]` of `config.toml` (`source`, `interval`, `gap`, `jitter`,
   `max_depth`, `posts`, `min_followers`; see [config.example.toml](config.example.toml)).
 
 ## REST API

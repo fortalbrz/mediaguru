@@ -337,7 +337,9 @@ class AutoState:
         self.search_attempts: dict[str, int] = {}
         self.prepare_attempts: dict[str, int] = {}
         self._queue: dict[str, XPost] = {}
-        self._done: dict[str, dict[str, Any]] = {}
+        self._done: dict[
+            str, dict[str, Any]
+        ] = {}  # never pruned: the --since-id rewind is only safe if it keeps every id
         self._threads: dict[str, int] = {}
         self._tweets: dict[str, XPost] = {}
 

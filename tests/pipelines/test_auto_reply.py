@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -107,6 +108,7 @@ def test_nothing_in_the_project_references_the_external_skill() -> None:
     for path in files:
         text = path.read_text(encoding="utf-8")
         assert "SKILL.md" not in text, path
+        assert not re.search(r"\bthesis\b", text, re.IGNORECASE), path
         assert "thesis/.claude" not in text.replace("\\", "/"), path
         assert "thesis.claude" not in text.replace("\\", "/"), path
 
@@ -128,8 +130,8 @@ async def test_thread_is_root_first_and_uses_the_cache(make_mg: Callable[..., Me
     comment = _thread()[-1]
     thread = await build_thread(mg, state, comment)
     assert [p.id for p in thread] == ["1", "2", "3"]
+    assert server.asked == [["2", "1"]]  # the root is prefetched with the first missing parent
     requests = len(server.asked)
-    assert requests >= 1
     assert state.recall("2") is not None
     assert state.recall("1") is not None
     again = await build_thread(mg, state, comment)
@@ -141,13 +143,24 @@ async def test_thread_stops_when_a_parent_is_gone(make_mg: Callable[..., MediaGu
     posts = _thread()
     server = Server([posts[0], posts[2]])  # the middle post was deleted
     thread = await build_thread(make_mg(server), state, posts[2])
-    assert [p.id for p in thread] == ["3"]
+    assert [p.id for p in thread] == ["1", "3"]  # the prefetched root is kept: the model sees the original post
 
 
 async def test_thread_respects_max_hops(make_mg: Callable[..., MediaGuru], state: AutoState) -> None:
     posts = [_post("1", "root", ME, None)] + [_post(str(i), f"c{i}", "7", str(i - 1)) for i in range(2, 8)]
     thread = await build_thread(make_mg(Server(posts)), state, posts[-1], max_hops=2)
-    assert [p.id for p in thread] == ["5", "6", "7"]
+    assert [p.id for p in thread] == ["1", "5", "6", "7"]  # the cached root is prepended
+
+
+async def test_thread_with_a_cycle_in_the_parents_does_not_loop(
+    make_mg: Callable[..., MediaGuru], state: AutoState
+) -> None:
+    a = _post("5", "a", "7", "6", "5")
+    b = _post("6", "b", "9", "5", "5")
+    server = Server([a, b])
+    thread = await build_thread(make_mg(server), state, a)
+    assert [p.id for p in thread] == ["6", "5"]
+    assert server.asked == [["6"]]
 
 
 async def test_thread_of_a_top_level_comment_makes_no_request(
@@ -190,13 +203,61 @@ async def test_thread_text_cannot_fake_a_line_or_close_the_marker() -> None:
     [
         ("@bob @alice thanks!", "thanks!"),
         ("  @bob, good point", "good point"),
-        ("\uff20bob good point", "good point"),
-        ("good point @bob", "good point @bob"),
+        ("ME: Fair point", "Fair point"),
+        ("them:   Fair point", "Fair point"),
+        ("ME : @bob Fair point", "Fair point"),
+        ("@bob ME: Fair point", "Fair point"),
     ],
 )
 async def test_leading_mentions_are_stripped(raw: str, clean: str) -> None:
     chat = FakeChat([raw])
     assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == clean
+
+
+@pytest.mark.parametrize("bad", ["hi @bob", "@@bob hi", "@ bob hi", "\uff20bob hi", "hi \uff20bob", "hi \ufe6bbob"])
+async def test_mention_is_retried_once_then_rejected(bad: str) -> None:
+    chat = FakeChat([bad, bad])
+    with pytest.raises(ReplyRejected) as info:
+        await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert info.value.reason == "mention"
+    assert len(chat.prompts) == 2
+    assert "no @mentions at all" in chat.prompts[1]
+    assert "X adds the reply mention itself" in chat.prompts[1]
+    assert "link" not in chat.prompts[1]
+
+
+async def test_mention_removed_on_retry_is_accepted() -> None:
+    chat = FakeChat(["hi @bob", "hi there"])
+    assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == "hi there"
+    assert len(chat.prompts) == 2
+
+
+async def test_link_and_mention_share_one_retry() -> None:
+    chat = FakeChat(["hi @bob see https://a.com", "hi there"])
+    assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == "hi there"
+    assert len(chat.prompts) == 2
+    assert "without any link or domain" in chat.prompts[1]
+    assert "no @mentions at all" in chat.prompts[1]
+
+
+async def test_link_and_mention_still_present_after_the_only_retry_is_rejected() -> None:
+    chat = FakeChat(["hi @bob see https://a.com", "hi @bob see https://a.com"])
+    with pytest.raises(ReplyRejected) as info:
+        await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert info.value.reason == "link"
+    assert len(chat.prompts) == 2
+
+
+async def test_hashtags_and_cashtags_are_allowed() -> None:
+    chat = FakeChat(["Fair point #quant $SPY"])
+    reply = await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert reply == "Fair point #quant $SPY"
+
+
+async def test_leading_handle_alone_is_stripped_without_a_retry() -> None:
+    chat = FakeChat(["@bob thanks"])
+    assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == "thanks"
+    assert len(chat.prompts) == 1
 
 
 @pytest.mark.parametrize("bad", ["see https://a.com", "see example.com/x", "see example.com/x)."])
@@ -216,7 +277,7 @@ async def test_link_removed_on_retry_is_accepted() -> None:
     assert len(chat.prompts) == 2
 
 
-@pytest.mark.parametrize("empty", ["", "   \n", "@bob @alice"])
+@pytest.mark.parametrize("empty", ["", "   \n", "@bob @alice", "ME:", "THEM: @bob"])
 async def test_empty_reply_is_rejected(empty: str) -> None:
     chat = FakeChat([empty])
     with pytest.raises(ReplyRejected) as info:
@@ -226,17 +287,18 @@ async def test_empty_reply_is_rejected(empty: str) -> None:
 
 
 async def test_long_reply_goes_through_fit_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, object]] = []
 
     async def fake_fit(settings: Settings, text: str, platform: str, **kwargs: Any) -> str:  # noqa: ARG001  # ruff: ignore[unused-async]
-        calls.append((text, platform))
+        calls.append((text, platform, kwargs.get("chat_factory")))
         return "short and sweet"
 
     monkeypatch.setattr(auto_reply, "fit_text", fake_fit)
     chat = FakeChat(["word " * 100])
-    reply = await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    factory = _factory(chat)
+    reply = await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=factory)
     assert reply == "short and sweet"
-    assert calls == [(("word " * 100).strip(), "x")]
+    assert calls == [(("word " * 100).strip(), "x", factory)]
 
 
 async def test_short_reply_never_calls_fit_text(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -268,3 +330,26 @@ async def test_fitted_text_with_a_link_is_rejected(monkeypatch: pytest.MonkeyPat
     with pytest.raises(ReplyRejected) as info:
         await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
     assert info.value.reason == "link"
+
+
+@pytest.mark.parametrize("fitted", ["@bob short", "\uff20bob short", "short @bob"])
+async def test_fitted_text_with_a_mention_is_rejected(monkeypatch: pytest.MonkeyPatch, fitted: str) -> None:
+    async def mentions(*_args: Any, **_kwargs: Any) -> str:  # ruff: ignore[unused-async]
+        return fitted
+
+    monkeypatch.setattr(auto_reply, "fit_text", mentions)
+    chat = FakeChat(["word " * 100])
+    with pytest.raises(ReplyRejected) as info:
+        await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert info.value.reason == "mention"
+
+
+async def test_fitted_text_that_is_empty_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def nothing(*_args: Any, **_kwargs: Any) -> str:  # ruff: ignore[unused-async]
+        return "  "
+
+    monkeypatch.setattr(auto_reply, "fit_text", nothing)
+    chat = FakeChat(["word " * 100])
+    with pytest.raises(ReplyRejected) as info:
+        await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert info.value.reason == "empty"

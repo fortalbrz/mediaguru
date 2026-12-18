@@ -9,7 +9,15 @@ from pathlib import Path
 import pytest
 
 from mediaguru.errors import ConfigError
-from mediaguru.pipelines.auto_state import AutoState, CursorStore, UserCache, write_json_atomic
+from mediaguru.pipelines import auto_state
+from mediaguru.pipelines.auto_state import (
+    AutoState,
+    CursorStore,
+    InstanceLock,
+    UserCache,
+    hold_instance_lock,
+    write_json_atomic,
+)
 from mediaguru.platforms.x_read import XPost, XUser
 
 
@@ -32,6 +40,46 @@ def test_write_json_atomic_leaves_no_temp_file(tmp_path: Path) -> None:
     write_json_atomic(target, {"a": "é"})
     assert json.loads(target.read_text(encoding="utf-8")) == {"a": "é"}
     assert [p.name for p in target.parent.iterdir()] == ["file.json"]
+
+
+def test_a_failed_write_leaves_no_temp_file_and_keeps_the_old_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "file.json"
+    write_json_atomic(target, {"old": 1})
+
+    def refuse(_fd: int) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(auto_state.os, "fsync", refuse)
+    with pytest.raises(OSError, match="disk full"):
+        write_json_atomic(target, {"new": 2})
+    assert [p.name for p in tmp_path.iterdir()] == ["file.json"]
+    assert json.loads(target.read_text(encoding="utf-8")) == {"old": 1}
+
+
+def test_a_payload_that_cannot_be_encoded_leaves_no_temp_file(tmp_path: Path) -> None:
+    with pytest.raises(TypeError):
+        write_json_atomic(tmp_path / "file.json", {"bad": object()})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_data_is_flushed_to_disk_before_the_rename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    order: list[str] = []
+    real_fsync, real_replace = auto_state.os.fsync, Path.replace
+
+    def fsync(fd: int) -> None:
+        order.append("fsync")
+        real_fsync(fd)
+
+    def replace(self: Path, target: Path) -> Path:
+        order.append("replace")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(auto_state.os, "fsync", fsync)
+    monkeypatch.setattr(Path, "replace", replace)
+    write_json_atomic(tmp_path / "file.json", {"a": 1})
+    assert order == ["fsync", "replace"]
 
 
 def test_cursor_only_moves_forward(tmp_path: Path) -> None:
@@ -236,6 +284,101 @@ def test_sending_becomes_failed_unknown_on_recovery(tmp_path: Path) -> None:
     state.save()
     done = json.loads((tmp_path / "auto_response" / "state.json").read_text(encoding="utf-8"))["done"]
     assert done["1"]["reason"] == "unknown outcome after a crash"
+
+
+def test_recovery_counts_the_possibly_sent_reply_in_its_conversation(tmp_path: Path) -> None:
+    state = AutoState.open(tmp_path)
+    state.enqueue([_post("1", "9")])
+    state.mark("1", "sending", conversation_id="9")
+    state.save()
+    reopened = AutoState.open(tmp_path)  # the process died here
+    assert reopened.replies_in("9") == 0
+    assert reopened.recover_unknown() == ["1"]
+    assert reopened.status("1") == "failed"
+    assert reopened.replies_in("9") == 1  # it may be public: it counts against max_depth
+    assert reopened.recover_unknown() == []
+    assert reopened.replies_in("9") == 1  # and only once
+
+
+def test_recovery_of_a_sending_entry_without_a_conversation_still_fails_it(tmp_path: Path) -> None:
+    state = AutoState.open(tmp_path)
+    state.mark("1", "sending")  # written by an older version
+    assert state.recover_unknown() == ["1"]
+    assert state.replies_in("1") == 0
+
+
+def test_a_comment_that_is_both_queued_and_done_is_not_queued_again(tmp_path: Path) -> None:
+    state = AutoState.open(tmp_path)
+    state.enqueue([_post("1"), _post("2")])
+    state.save()
+    path = tmp_path / "auto_response" / "state.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["done"] = {"1": {"status": "replied", "reason": None, "reply_id": "9", "at": "x"}}  # a crash between steps
+    path.write_text(json.dumps(data), encoding="utf-8")
+    again = AutoState.open(tmp_path)
+    assert again.status("1") == "replied"
+    nxt = again.next_pending()
+    assert nxt is not None
+    assert nxt.id == "2"
+    again.mark("2", "skipped", reason="x")
+    assert again.next_pending() is None
+
+
+def test_a_done_entry_without_a_status_counts_as_failed(tmp_path: Path) -> None:
+    path = tmp_path / "auto_response" / "state.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"done": {"1": {"reason": "old"}, "2": {"status": None}}}), encoding="utf-8")
+    state = AutoState.open(tmp_path)
+    assert state.status("1") == "failed"
+    assert state.status("2") == "failed"
+    assert state.enqueue([_post("1")]) == 0
+
+
+def test_the_lock_path_is_beside_the_state(tmp_path: Path) -> None:
+    assert AutoState.open(tmp_path, persist=False).lock_path == tmp_path / "auto_response" / ".lock"
+
+
+def test_a_second_lock_on_the_same_file_fails_until_the_first_is_released(tmp_path: Path) -> None:
+    path = tmp_path / "auto_response" / ".lock"
+    with InstanceLock(path):
+        with pytest.raises(ConfigError, match=r"another auto_response is running on .*" + tmp_path.name):
+            InstanceLock(path).acquire()
+        assert path.exists()
+    with InstanceLock(path):  # released: the file is only a rendezvous point
+        pass
+
+
+def test_a_lock_that_was_never_taken_releases_quietly(tmp_path: Path) -> None:
+    InstanceLock(tmp_path / ".lock").release()
+
+
+def test_the_lock_is_released_when_the_block_raises(tmp_path: Path) -> None:
+    path = tmp_path / ".lock"
+    with pytest.raises(RuntimeError), InstanceLock(path):
+        raise RuntimeError("boom")
+    with InstanceLock(path):
+        pass
+
+
+def test_hold_instance_lock_is_reentrant_in_one_process_and_still_excludes_others(tmp_path: Path) -> None:
+    path = tmp_path / "auto_response" / ".lock"
+    with hold_instance_lock(path):
+        with hold_instance_lock(path), pytest.raises(ConfigError, match="another auto_response"):
+            InstanceLock(path).acquire()  # run_cycle inside a CLI that already holds it
+        with pytest.raises(ConfigError, match="another auto_response"):
+            InstanceLock(path).acquire()  # the inner exit did not release the outer hold
+    with InstanceLock(path):  # fully released
+        pass
+    with hold_instance_lock(path):
+        pass
+
+
+def test_hold_instance_lock_fails_when_another_holder_has_it(tmp_path: Path) -> None:
+    path = tmp_path / "auto_response" / ".lock"
+    with InstanceLock(path), pytest.raises(ConfigError, match="another auto_response"), hold_instance_lock(path):
+        pytest.fail("must not get the lock")
+    with hold_instance_lock(path):  # a failed attempt leaves nothing behind
+        pass
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,10 @@ Three files live under ``<data_dir>``: ``x_mentions_cursor.json`` (:class:`Curso
 (:class:`UserCache`) and ``auto_response/state.json`` (:class:`AutoState`). Every write is atomic
 (:func:`write_json_atomic`). A dry run (``persist=False``) keeps everything in memory and writes nothing.
 
+One process at a time: :class:`InstanceLock` (an OS lock on ``auto_response/.lock``, released by the OS when the
+process dies) keeps two ``auto_response`` runs on one data folder from answering the same comment twice or
+overwriting each other's state.
+
 A wrong cursor or user cache only costs a warning and is treated as empty; a corrupt ``state.json`` raises
 :class:`~mediaguru.errors.ConfigError`, because answering twice (or never) is worse than stopping.
 """
@@ -12,15 +16,23 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import sys
 import time
 import uuid
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Self
+from typing import IO, Any, Self
 
 from mediaguru.errors import ConfigError
 from mediaguru.platforms.x_read import XPost, XUser
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +42,9 @@ UNKNOWN_REASON = "unknown outcome after a crash"
 
 
 def write_json_atomic(path: Path, payload: dict[str, object]) -> None:
-    """Write ``payload`` atomically (temp file in the same folder, then rename).
+    """Write ``payload`` atomically and durably (temp file in the same folder, fsync, then rename).
+
+    A failed write leaves the old file in place and no temp file behind.
 
     Args:
         path: Target file; its folder is created when missing.
@@ -38,8 +52,101 @@ def write_json_atomic(path: Path, payload: dict[str, object]) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+class InstanceLock:
+    """An exclusive OS lock on a file, held until :meth:`release` (or until the process dies).
+
+    ``msvcrt.locking`` on Windows, ``fcntl.flock`` elsewhere: the OS drops the lock when the process ends, so a crash
+    leaves nothing stale. Two ``InstanceLock`` objects on one file exclude each other even inside one process; use
+    :func:`hold_instance_lock` where the same process may ask twice.
+    """
+
+    def __init__(self, path: Path) -> None:
+        """Create the lock (nothing is taken yet).
+
+        Args:
+            path: The lock file; its folder is created when needed.
+        """
+        self._path = path
+        self._handle: IO[bytes] | None = None
+
+    def acquire(self) -> None:
+        """Take the lock without waiting.
+
+        Raises:
+            ConfigError: Another ``auto_response`` holds it; the message names the data folder.
+        """
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        handle = self._path.open("a+b")
+        try:
+            handle.seek(0)
+            if sys.platform == "win32":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise ConfigError(f"another auto_response is running on {self._path.parent.parent}") from exc  # noqa: EM102, TRY003
+        self._handle = handle
+
+    def release(self) -> None:
+        """Give the lock back (does nothing when it is not held)."""
+        handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            if sys.platform == "win32":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            handle.close()  # also drops a ``flock``
+
+    def __enter__(self) -> Self:
+        """Take the lock."""
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Give the lock back."""
+        self.release()
+
+
+_HELD: set[Path] = set()  # lock files this process holds through :func:`hold_instance_lock`
+
+
+@contextmanager
+def hold_instance_lock(path: Path) -> Generator[None]:
+    """Hold the lock on ``path`` for the block, unless this process already holds it (then do nothing).
+
+    The CLI takes it for the whole command; ``run_cycle`` and ``run_forever`` take it for SDK callers, and find it held
+    when the CLI called them. Process-wide and not thread-safe: one event loop per process is the supported shape.
+
+    Args:
+        path: The lock file (:attr:`AutoState.lock_path`).
+
+    Yields:
+        Nothing.
+    """
+    key = path.resolve()
+    if key in _HELD:
+        yield
+        return
+    with InstanceLock(path):
+        _HELD.add(key)
+        try:
+            yield
+        finally:
+            _HELD.discard(key)
 
 
 def _read_object(path: Path) -> dict[str, Any] | None:
@@ -254,7 +361,10 @@ class AutoState:
         done = data.get("done") or {}
         if not isinstance(done, dict) or not all(isinstance(v, dict) for v in done.values()):
             raise TypeError("done must map ids to objects")  # noqa: EM101, TRY003
-        self._done = {str(k): dict(v) for k, v in done.items()}
+        # ``done`` is never pruned: the ``--since-id`` rewind only stays safe because every id ever handled stays here.
+        self._done = {str(k): self._entry(v) for k, v in done.items()}
+        for done_id in self._done:  # a crash between "recorded" and "saved without the queue entry"
+            self._queue.pop(done_id, None)
         self._threads = self._int_map(data.get("threads"), "threads")
         self.reply_counts = self._int_map(data.get("reply_counts"), "reply_counts")
         self.timeline_started = bool(data.get("timeline_started"))
@@ -270,6 +380,14 @@ class AutoState:
         self._tweets = {str(k): XPost.from_dict(v) for k, v in tweets.items()}
 
     @staticmethod
+    def _entry(raw: dict[str, Any]) -> dict[str, Any]:
+        """A ``done`` entry as stored, with a missing or empty status read as ``failed`` (the outcome is unknown)."""
+        entry = dict(raw)
+        if not isinstance(entry.get("status"), str) or not entry["status"]:
+            entry["status"] = "failed"
+        return entry
+
+    @staticmethod
     def _int_map(value: object, name: str) -> dict[str, int]:
         """``value`` as ``{str: int}``; ``None`` is empty; anything else is a ``TypeError``."""
         if value is None:
@@ -279,6 +397,11 @@ class AutoState:
         ):
             raise TypeError(f"{name} must map ids to integers")  # noqa: EM102, TRY003
         return {str(k): v for k, v in value.items()}
+
+    @property
+    def lock_path(self) -> Path:
+        """The single-instance lock file, beside ``state.json`` (see :class:`InstanceLock`)."""
+        return self._path.with_name(".lock")
 
     def save(self) -> None:
         """Write the state atomically; does nothing when ``persist`` is off."""
@@ -355,7 +478,15 @@ class AutoState:
         entry = self._done.get(comment_id)
         return None if entry is None else str(entry["status"])
 
-    def mark(self, comment_id: str, status: str, *, reason: str | None = None, reply_id: str | None = None) -> None:
+    def mark(  # noqa: PLR0913
+        self,
+        comment_id: str,
+        status: str,
+        *,
+        reason: str | None = None,
+        reply_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> None:
         """Record the outcome of a comment and remove it from the queue.
 
         Args:
@@ -363,6 +494,8 @@ class AutoState:
             status: One of ``sending``, ``replied``, ``skipped``, ``failed``.
             reason: Why it was skipped or failed.
             reply_id: Id of our reply when posted.
+            conversation_id: Conversation of the comment, stored with ``sending`` so that a recovery after a crash can
+                count the reply that may have gone out against the depth limit.
 
         Raises:
             ValueError: ``status`` is not one of the four.
@@ -371,21 +504,29 @@ class AutoState:
             raise ValueError(f"unknown status {status!r}")  # noqa: EM102, TRY003
         self._queue.pop(comment_id, None)
         self.prepare_attempts.pop(comment_id, None)
-        self._done[comment_id] = {
+        entry: dict[str, Any] = {
             "status": status,
             "reason": reason,
             "reply_id": reply_id,
             "at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
+        if conversation_id is not None:
+            entry["conversation_id"] = conversation_id
+        self._done[comment_id] = entry
 
     def recover_unknown(self) -> list[str]:
         """Turn every ``sending`` comment (a crash between the POST and its record) into ``failed``.
+
+        The reply may be public, so it counts against the depth limit of its conversation (when the entry knows it).
 
         Returns:
             The ids that were changed.
         """
         ids = [cid for cid, entry in self._done.items() if entry.get("status") == "sending"]
         for cid in ids:
+            conversation = self._done[cid].get("conversation_id")
+            if isinstance(conversation, str):
+                self.bump_thread(conversation)
             self.mark(cid, "failed", reason=UNKNOWN_REASON)
         return ids
 

@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -1990,17 +1991,22 @@ class AutoSource(StrEnum):
     TIMELINE = "timeline"
 
 
+def _printable(text: str) -> str:
+    """``text`` without control characters (C0 but newline, DEL, C1: terminals run them); tabs become spaces."""
+    return "".join(" " if c == "\t" else c for c in text if c in "\n\t" or unicodedata.category(c) != "Cc")
+
+
 def _show_outcome(outcome: Any) -> None:
-    """Print one line for a comment ``auto_response`` handled (X and LLM text is plain text, never rich markup)."""
+    """Print one line for a comment ``auto_response`` handled (X and LLM text: plain text, no markup, no controls)."""
     status = outcome.status
     line = Text(
-        f"{status} {outcome.comment.id}",
+        f"{status} {_printable(outcome.comment.id)}",
         style={"replied": "green", "skipped": "yellow", "failed": "red"}.get(status, "cyan"),
     )
     if status in {"skipped", "failed"}:
-        line.append(f": {outcome.reason or 'no reason'}")
+        line.append(f": {_printable(outcome.reason or 'no reason')}")
     elif outcome.reply:
-        line.append(f": {outcome.reply}", style="default")
+        line.append(f": {_printable(outcome.reply)}", style="default")
     out.print(line, soft_wrap=True)
 
 
@@ -2048,6 +2054,16 @@ def auto_response(
             Text("note: --since-id is ignored with --dry (a dry run writes nothing)", style="yellow"), soft_wrap=True
         )
     elif since_id is not None:
+        stored = cursor.get()
+        if stored is not None and int(since_id) < int(stored):
+            err.print(
+                Text(
+                    f"note: rewinding the cursor from {stored} to {since_id}:"
+                    f" comments never recorded after {since_id} will be answered",
+                    style="yellow",
+                ),
+                soft_wrap=True,
+            )
         write_json_atomic(cursor_file, {"since_id": since_id})
     try:
         if once:

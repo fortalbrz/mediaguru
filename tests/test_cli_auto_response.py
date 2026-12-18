@@ -239,8 +239,9 @@ def test_dry_persists_nothing_and_a_real_run_does(
         return []
 
     monkeypatch.setattr(auto_pipeline, "run_cycle", writes)
+    before = set(tmp_path.rglob("*"))
     assert run("auto_response", "--once", "--dry").exit_code == 0
-    assert list(tmp_path.glob("**/*.json")) == []
+    assert set(tmp_path.rglob("*")) == before  # no file, no folder, no temp file
     assert run("auto_response", "--once").exit_code == 0
     written = {p.relative_to(tmp_path).as_posix() for p in tmp_path.glob("**/*.json")}
     assert written == {"auto_response/state.json", "x_mentions_cursor.json", "x_users.json"}
@@ -267,3 +268,63 @@ def test_a_bad_config_is_a_clean_error(cycle: dict[str, Any], tmp_path: Path) ->
 
 def test_there_is_no_humanizer_option() -> None:
     assert "humaniz" not in _flat(run("auto_response", "--help").output).lower()
+
+
+HOSTILE = "hi \x1b[31mred\x1b[0m \x1b]0;x\x07 there"
+
+
+def _clean(text: str) -> None:
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    assert "\x9b" not in text
+
+
+def test_a_dry_reply_never_prints_terminal_control_sequences(cycle: dict[str, Any]) -> None:
+    cycle["outcomes"] = [_outcome("dry", reply=HOSTILE)]
+    res = run("auto_response", "--once", "--dry")
+    assert res.exit_code == 0
+    _clean(res.output)
+    out_ = _flat(res.output)
+    assert "hi" in out_
+    assert "red" in out_
+    assert "there" in out_
+
+
+def test_a_reply_and_a_reason_are_stripped_of_every_control_character(cycle: dict[str, Any]) -> None:
+    cycle["outcomes"] = [
+        _outcome("replied", reply="a\x9b31m\x7fb\x00c", reply_id="9"),
+        _outcome("failed", reason="X said \x1b[2J\x1b]52;c;ZXZpbA==\x07 no"),
+        _outcome("skipped", reason="\x1b]0;t\x07why"),
+    ]
+    res = run("auto_response", "--once")
+    _clean(res.output)
+    assert "\x7f" not in res.output
+    assert "\x00" not in res.output
+    out_ = _flat(res.output)
+    assert "abc" in out_.replace("31m", "")
+    assert "X said" in out_
+    assert "no" in out_
+    assert "why" in out_
+
+
+def test_newlines_of_a_dry_reply_are_kept_and_tabs_become_spaces(cycle: dict[str, Any]) -> None:
+    cycle["outcomes"] = [_outcome("dry", reply="line one\nline\ttwo")]
+    res = run("auto_response", "--once", "--dry")
+    assert "line one\nline two" in res.output
+
+
+def test_since_id_older_than_the_stored_cursor_prints_a_rewind_note(cycle: dict[str, Any], tmp_path: Path) -> None:
+    (tmp_path / "x_mentions_cursor.json").write_text('{"since_id": "900"}', encoding="utf-8")
+    res = run("auto_response", "--once", "--since-id", "100")
+    assert res.exit_code == 0
+    note = _flat(res.stderr)
+    assert "rewinding the cursor from 900 to 100" in note
+    assert "will be answered" in note
+
+
+def test_since_id_forward_or_without_a_stored_cursor_prints_no_note(cycle: dict[str, Any], tmp_path: Path) -> None:
+    assert "rewinding" not in run("auto_response", "--once", "--since-id", "100").stderr  # nothing stored
+    assert "rewinding" not in run("auto_response", "--once", "--since-id", "900").stderr  # forward
+    assert "rewinding" not in run("auto_response", "--once", "--since-id", "900").stderr  # the same
+    (tmp_path / "x_mentions_cursor.json").write_text('{"since_id": "900"}', encoding="utf-8")
+    assert "rewinding" not in run("auto_response", "--once", "--dry", "--since-id", "100").stderr  # dry writes nothing

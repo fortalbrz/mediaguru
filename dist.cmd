@@ -2,7 +2,7 @@
 cd %~dp0
 set "TORCH_INDEX=https://download.pytorch.org/whl/cu132"
 echo - cleaning
-del /q /f "%~dp0dist\*.*"
+del /q /f "%~dp0dist\*.*" 2>nul
 if exist "%~dp0src\mediaguru.egg-info\" (
     rmdir /s /q "%~dp0src\mediaguru.egg-info"
 )

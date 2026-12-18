@@ -29,6 +29,8 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 > Machine-readable docs for LLMs and agents: [`llms.txt`](llms.txt) (index), [`llms-full.txt`](llms-full.txt)
 > (complete reference), [`docs/llms.md`](docs/llms.md) and [`AGENTS.md`](AGENTS.md).
 
+<img alt="Follow on X" src="https://img.shields.io/badge/Follow%20us%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" height="40"></a>
+
 ## Contents
 
 - [Install](#install) 

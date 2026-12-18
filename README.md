@@ -239,6 +239,22 @@ mediaguru serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]
 mediaguru config show | init      # show also lists the mediaguru / pyllmrouter versions and the LLM and image provider/model
 ```
 
+**Authorizing on a server without a browser** (headless Ubuntu, a VM, a container): `mediaguru auth` waits for the
+provider to redirect the browser to `http://127.0.0.1:8083/<platform>/auth` (the redirect URI), so the browser must
+reach that port on the server. Forward it over SSH from the machine that has the browser:
+
+```bash
+ssh -L 8083:127.0.0.1:8083 user@your-server       # keep this session open
+mediaguru auth x --no-browser                     # in that session: prints the "Authorize at:" URL
+```
+
+Open the printed URL in the local browser and approve; the redirect travels through the tunnel and the token is
+stored on the server. Forward the port of your redirect URI if you changed it (`X_AUTHORIZED_REDIRECT_URL`,
+`LINKEDIN_AUTHORIZED_REDIRECT_URL`); `mediaguru auth` prints the exact `ssh -L` command. A text browser such as lynx
+cannot do the provider login. Alternatives: run `mediaguru auth` on a desktop and copy `~/.mediaguru/tokens.json`
+to the server (X refresh tokens are single use, so use the token from one machine only), or seed the tokens from the
+environment (`X_REFRESH_TOKEN`, `LINKEDIN_ACCESS_TOKEN`, see Configuration).
+
 **`mediaguru init`** asks for the platforms, the OAuth credentials (secrets are typed hidden and stored in `.env`, never
 shown) and the `[llm]` options, shows a review (secrets masked) and writes only after you confirm. Existing files are
 backed up (`*.bak-<timestamp>`) and `.env` keeps its comments and other variables; comments of `config.toml` are not

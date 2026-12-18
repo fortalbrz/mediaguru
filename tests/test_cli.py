@@ -445,6 +445,19 @@ def test_auth_prints_redirect_and_url(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "https://auth.example/authorize?x=1" in flat
 
 
+def test_auth_prints_ssh_tunnel_hint_for_the_callback_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_auth(mg: Any, platform: str, *, open_browser: bool = True, on_url: Any = None) -> None:
+        await asyncio.sleep(0)
+        on_url("https://auth.example/authorize?x=1")
+
+    monkeypatch.setattr("mediaguru.oauth.run_local_auth", fake_auth)
+    flat = run("auth", "x", "--no-browser").output.replace("\n", "")
+    assert "ssh -L 8083:127.0.0.1:8083" in flat
+    monkeypatch.setenv("X_AUTHORIZED_REDIRECT_URL", "http://localhost:9000/x/auth")
+    flat = run("auth", "x", "--no-browser").output.replace("\n", "")
+    assert "ssh -L 9000:127.0.0.1:9000" in flat
+
+
 def test_auth_without_on_url_support(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_auth(mg: Any, platform: str, *, open_browser: bool = True) -> None:
         await asyncio.sleep(0)

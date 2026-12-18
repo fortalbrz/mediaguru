@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 import typer
 from rich import box
@@ -1458,6 +1459,20 @@ def _run_init(ctx: typer.Context, env_file: Path, *, dry_run: bool) -> None:  # 
 # ---------------------------------------------------------------------- auth
 
 
+def _tunnel_hint(redirect: str) -> str | None:
+    """The ``ssh -L`` command that lets a browser elsewhere reach the local callback, or ``None`` if not local."""
+    from mediaguru.oauth import LOOPBACK  # noqa: PLC0415
+
+    uri = urlsplit(redirect)
+    try:
+        port = uri.port or 80
+    except ValueError:
+        return None
+    if uri.scheme != "http" or (uri.hostname or "").lower() not in LOOPBACK:
+        return None
+    return f"ssh -L {port}:127.0.0.1:{port} USER@THIS_SERVER"
+
+
 def _on_url_kwargs(settings: Settings, platform: str) -> dict[str, Any]:
     """Callback printing the redirect URI and authorize URL (when ``run_local_auth`` supports it)."""
     redirect = settings.redirect_uri(platform)
@@ -1465,6 +1480,11 @@ def _on_url_kwargs(settings: Settings, platform: str) -> dict[str, Any]:
     def on_url(url: str) -> None:
         err.print(f"Register this redirect URI in the developer console: {redirect}", soft_wrap=True)
         err.print(f"Authorize at: {url}", soft_wrap=True)
+        if tunnel := _tunnel_hint(redirect):
+            err.print(
+                f"No browser on this machine? Open the URL on another one, connected with: {escape(tunnel)}",
+                soft_wrap=True,
+            )
 
     from mediaguru.oauth import run_local_auth  # noqa: PLC0415
 

@@ -165,6 +165,7 @@ def test_state_round_trips_through_disk(tmp_path: Path) -> None:
     state.timeline_started = True
     state.truncated_polls = 2
     state.search_attempts["8"] = 1
+    state.prepare_attempts["2"] = 2
     state.remember(_post("8"))
     state.save()
     assert [p.name for p in (tmp_path / "auto_response").iterdir()] == ["state.json"]
@@ -179,6 +180,7 @@ def test_state_round_trips_through_disk(tmp_path: Path) -> None:
     assert again.timeline_started is True
     assert again.truncated_polls == 2
     assert again.search_attempts == {"8": 1}
+    assert again.prepare_attempts == {"2": 2}
     assert again.recall("8") == _post("8")
 
 
@@ -189,6 +191,28 @@ def test_a_state_file_without_the_retry_counters_loads_with_zeros(tmp_path: Path
     state = AutoState.open(tmp_path)
     assert state.truncated_polls == 0
     assert state.search_attempts == {}
+    assert state.prepare_attempts == {}
+
+
+def test_next_pending_can_skip_comments(tmp_path: Path) -> None:
+    state = AutoState.open(tmp_path)
+    state.enqueue([_post("9"), _post("20")])
+    nxt = state.next_pending({"9"})
+    assert nxt is not None
+    assert nxt.id == "20"
+    assert state.next_pending({"9", "20"}) is None
+    first = state.next_pending(())
+    assert first is not None
+    assert first.id == "9"
+
+
+def test_bump_attempt_counts_and_a_final_status_forgets_it(tmp_path: Path) -> None:
+    state = AutoState.open(tmp_path)
+    state.enqueue([_post("9")])
+    assert state.bump_attempt("9") == 1
+    assert state.bump_attempt("9") == 2
+    state.mark("9", "failed", reason="boom")
+    assert state.prepare_attempts == {}
 
 
 def test_missing_state_is_empty(tmp_path: Path) -> None:
@@ -228,6 +252,7 @@ def test_sending_becomes_failed_unknown_on_recovery(tmp_path: Path) -> None:
         json.dumps({"truncated_polls": True}),
         json.dumps({"truncated_polls": -1}),
         json.dumps({"search_attempts": {"1": "x"}}),
+        json.dumps({"prepare_attempts": {"1": "x"}}),
     ],
 )
 def test_corrupt_state_raises_config_error_naming_the_file(tmp_path: Path, content: str) -> None:

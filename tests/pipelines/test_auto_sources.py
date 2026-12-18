@@ -95,6 +95,24 @@ async def test_mentions_first_run_sets_cursor_and_returns_nothing(
     assert state.reply_counts == {}
 
 
+async def test_mentions_bootstrap_without_meta_newest_id_uses_the_max_post_id(
+    make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore
+) -> None:
+    server = Server([{"data": [_raw(20), _raw(30), _raw(25)]}])  # a response with data and no meta.newest_id
+    fetched = await MentionsSource().fetch(make_mg(server), state, cursor, me_id=ME)
+    assert fetched == Fetched(posts=(), newest_id="30")
+
+
+async def test_mentions_poll_without_meta_newest_id_uses_the_max_post_id(
+    make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore, tmp_path: Path
+) -> None:
+    CursorStore(tmp_path / "cursor.json").advance("1")
+    server = Server([{"data": [_raw(20), _raw(30)], "meta": {"next_token": "t"}}, {"data": [_raw(25)]}])
+    fetched = await MentionsSource().fetch(make_mg(server), state, cursor, me_id=ME)
+    assert len(fetched.posts) == 3
+    assert fetched.newest_id == "30"
+
+
 async def test_mentions_preview_without_cursor_returns_the_newest_five(
     make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore
 ) -> None:

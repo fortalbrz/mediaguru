@@ -14,7 +14,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
@@ -190,6 +190,7 @@ class AutoState:
         timeline_started: ``True`` once the timeline source has taken its first snapshot.
         truncated_polls: Consecutive mentions polls that stopped at the page cap with more pages pending.
         search_attempts: Consecutive polls in which the conversation search of a timeline post came back incomplete.
+        prepare_attempts: Failed attempts so far, per queued comment, to prepare a reply (transient errors only).
     """
 
     def __init__(self, path: Path, *, persist: bool = True) -> None:
@@ -206,6 +207,7 @@ class AutoState:
         self.timeline_started = False
         self.truncated_polls = 0
         self.search_attempts: dict[str, int] = {}
+        self.prepare_attempts: dict[str, int] = {}
         self._queue: dict[str, XPost] = {}
         self._done: dict[str, dict[str, Any]] = {}
         self._threads: dict[str, int] = {}
@@ -261,6 +263,7 @@ class AutoState:
             raise TypeError("truncated_polls must be a non-negative integer")  # noqa: EM101, TRY003
         self.truncated_polls = polls
         self.search_attempts = self._int_map(data.get("search_attempts"), "search_attempts")
+        self.prepare_attempts = self._int_map(data.get("prepare_attempts"), "prepare_attempts")
         tweets = data.get("tweets") or {}
         if not isinstance(tweets, dict):
             raise TypeError("tweets must be an object")  # noqa: EM101, TRY003
@@ -292,6 +295,7 @@ class AutoState:
                 "timeline_started": self.timeline_started,
                 "truncated_polls": self.truncated_polls,
                 "search_attempts": self.search_attempts,
+                "prepare_attempts": self.prepare_attempts,
                 "tweets": {k: p.to_dict() for k, p in self._tweets.items()},
             },
         )
@@ -322,9 +326,29 @@ class AutoState:
             added += 1
         return added
 
-    def next_pending(self) -> XPost | None:
-        """The queued post with the lowest id (the oldest), or ``None`` when the queue is empty."""
-        return self._queue[min(self._queue, key=_as_int)] if self._queue else None
+    def next_pending(self, skip: Collection[str] = ()) -> XPost | None:
+        """The queued post with the lowest id (the oldest) that is not in ``skip``.
+
+        Args:
+            skip: Ids to pass over (comments deferred in this cycle).
+
+        Returns:
+            The post, or ``None`` when nothing else is queued.
+        """
+        ids = [cid for cid in self._queue if cid not in skip]
+        return self._queue[min(ids, key=_as_int)] if ids else None
+
+    def bump_attempt(self, comment_id: str) -> int:
+        """Count one more failed attempt to prepare the reply to a comment.
+
+        Args:
+            comment_id: The comment's post id.
+
+        Returns:
+            How many attempts have failed so far, this one included.
+        """
+        self.prepare_attempts[comment_id] = self.prepare_attempts.get(comment_id, 0) + 1
+        return self.prepare_attempts[comment_id]
 
     def status(self, comment_id: str) -> str | None:
         """Final or in-flight status of a comment (``sending``, ``replied``, ``skipped``, ``failed``), else ``None``."""
@@ -346,6 +370,7 @@ class AutoState:
         if status not in STATUSES:
             raise ValueError(f"unknown status {status!r}")  # noqa: EM102, TRY003
         self._queue.pop(comment_id, None)
+        self.prepare_attempts.pop(comment_id, None)
         self._done[comment_id] = {
             "status": status,
             "reason": reason,

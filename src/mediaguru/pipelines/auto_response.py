@@ -11,6 +11,8 @@ Crash safety, in the order things happen:
 2. Before the POST the comment is saved as ``sending``. A ``sending`` comment found at the start of a cycle has an
    unknown outcome: it becomes ``failed`` and is never sent again.
 3. Any failure of one comment (LLM, X, a bug) is recorded for that comment only; the others are still answered.
+   A transient error BEFORE the POST (a retryable X error, an LLM outage) leaves the comment queued for a later
+   cycle, up to :data:`MAX_PREPARE_ATTEMPTS` tries; a failure of the POST itself is never retried.
 
 Bounded retries: the sources never move past a comment they did not read (a truncated mentions poll keeps the cursor,
 a timeline post whose search looks incomplete keeps its old reply count), so a fault that repeats would hold the
@@ -27,10 +29,10 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
-from mediaguru.errors import MediaGuruError, PlatformError
+from mediaguru.errors import ConfigError, MediaGuruError, PlatformError
 from mediaguru.models import Post
 from mediaguru.pipelines.auto_reply import ReplyRejected, build_thread, compose_reply
 from mediaguru.pipelines.auto_sources import Fetched, MentionsSource, TimelineSource, eligible
@@ -52,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 MAX_TRUNCATED_POLLS = 3  # consecutive truncated mentions polls before the cursor moves past the unread range
 MAX_SEARCH_ATTEMPTS = 3  # incomplete searches of one timeline post before its new reply count is accepted
+MAX_PREPARE_ATTEMPTS = 3  # tries (one per cycle) to prepare a reply before a transient error fails the comment
 SEED_CURSOR = "1"  # cursor of an account that has no mention yet: the first one that arrives is newer
 
 
@@ -105,6 +108,15 @@ class _Skip(Exception):  # noqa: N818
         self.reason = reason
 
 
+class _LlmFailed(Exception):  # noqa: N818
+    """The LLM request failed (transient, nothing was posted); carries the original message."""
+
+
+def _transient(exc: Exception) -> bool:
+    """Whether a failure before the POST is worth another try in a later cycle."""
+    return isinstance(exc, _LlmFailed) or (isinstance(exc, MediaGuruError) and getattr(exc, "retryable", False))
+
+
 def _x(platform: Platform) -> XPlatform:
     """The X platform object ``MediaGuru.acall("x", ...)`` hands to an operation."""
     return cast("XPlatform", platform)
@@ -150,6 +162,7 @@ class _Cycle:
     chat_factory: Callable[[Settings], ChatLike] | None
     me_id: str
     username: str
+    deferred: set[str] = field(default_factory=set)
 
     def save(self) -> None:
         """Persist the state (not in a dry run)."""
@@ -216,13 +229,20 @@ class _Cycle:
             state.reply_counts[post_id] = count
         state.search_attempts = attempts
 
-    async def answer(self, comment: XPost) -> Outcome:
-        """Process one queued comment; every path takes it out of the queue (or raises for a systemic fault)."""
+    async def answer(self, comment: XPost) -> Outcome | None:
+        """Process one queued comment.
+
+        Returns:
+            The outcome, or ``None`` when a transient error deferred the comment to a later cycle. Every other path
+            takes the comment out of the queue (or raises for a systemic fault).
+        """
         try:
             text = await self._prepare(comment)
         except (_Skip, ReplyRejected) as exc:
             return self._skip(comment, exc.reason)
         except Exception as exc:  # noqa: BLE001  (non-stop batch: one comment never stops the others)
+            if _transient(exc):
+                return self._defer(comment, exc)
             return self._fail(comment, exc)
         if self.options.dry:
             self.state.mark(comment.id, "skipped", reason="dry run")  # in memory: not shown again by this process
@@ -239,14 +259,18 @@ class _Cycle:
             raise _Skip("depth limit")
         if self.options.min_followers > 0 and not await self._has_followers(comment.author_id):
             raise _Skip("followers")
-        return await compose_reply(self.mg.settings, thread, me_id=self.me_id, chat_factory=self.chat_factory)
+        try:
+            return await compose_reply(self.mg.settings, thread, me_id=self.me_id, chat_factory=self.chat_factory)
+        except ConfigError as exc:  # the LLM could not answer: nothing was posted, so a later cycle may try again
+            raise _LlmFailed(str(exc)) from exc
 
     async def _has_followers(self, author_id: str) -> bool:
         """Whether the author has ``min_followers`` followers (the profile is read once, then cached)."""
         user = self.users.get(author_id)
         if user is None:
             user = await self._profile(author_id)
-            self.users.put(user)
+            if not self.options.dry:
+                self.users.put(user)
         return user.followers is not None and user.followers >= self.options.min_followers
 
     async def _profile(self, author_id: str) -> XUser:
@@ -273,6 +297,16 @@ class _Cycle:
         self.save()
         logger.info("replied to %s with %s", comment.id, result.id)
         return Outcome(comment, "replied", reply=text, reply_id=result.id)
+
+    def _defer(self, comment: XPost, error: Exception) -> Outcome | None:
+        """Keep ``comment`` queued for a later cycle after a transient error; the third failure marks it failed."""
+        attempts = self.state.bump_attempt(comment.id)
+        if attempts >= MAX_PREPARE_ATTEMPTS:
+            return self._fail(comment, str(error))
+        self.deferred.add(comment.id)
+        self.save()
+        logger.warning("comment %s deferred (attempt %d of %d): %s", comment.id, attempts, MAX_PREPARE_ATTEMPTS, error)
+        return None
 
     def _skip(self, comment: XPost, reason: str) -> Outcome:
         """Record ``comment`` as skipped."""
@@ -341,11 +375,13 @@ async def run_cycle(  # noqa: PLR0913
     cycle = _Cycle(mg, state, cursor, users, options, chat_factory, me_id, username)
     await cycle.discover()
     outcomes: list[Outcome] = []
-    while (comment := state.next_pending()) is not None:
+    while (comment := state.next_pending(cycle.deferred)) is not None:
         outcome = await cycle.answer(comment)
+        if outcome is None:  # deferred: no gap, the next comment goes on
+            continue
         outcomes.append(outcome)
         _notify(on_outcome, outcome)
-        if outcome.status != "skipped" and not options.dry and state.next_pending() is not None:
+        if outcome.status != "skipped" and not options.dry and state.next_pending(cycle.deferred) is not None:
             await sleep(options.gap + rng.uniform(0, options.jitter))
     logger.info(
         "auto_response cycle: %d replied, %d skipped, %d failed, %d dry",

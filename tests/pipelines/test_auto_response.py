@@ -61,6 +61,8 @@ class World:
         self.followers: dict[str, int] = {}
         self.post_statuses: list[int] = []
         self.me_failures = 0
+        self.lookup_failures = 0
+        self.lookup_status = 503
         self.requests: list[httpx.Request] = []
         self.sent: list[dict[str, Any]] = []
 
@@ -95,6 +97,9 @@ class World:
                 return httpx.Response(status, json={"title": "Forbidden", "detail": "not allowed"})
             return httpx.Response(status, json={"data": {"id": str(9000 + len(self.sent))}})
         if path == "/2/tweets":
+            if self.lookup_failures:
+                self.lookup_failures -= 1
+                return httpx.Response(self.lookup_status, json={"title": "unavailable"})
             ids = query["ids"][0].split(",")
             return httpx.Response(200, json={"data": [self.tweets[i] for i in ids if i in self.tweets]})
         return httpx.Response(404, json={})
@@ -358,18 +363,17 @@ async def test_skipped_comments_are_not_followed_by_a_wait(started: Env) -> None
 
 
 @pytest.mark.parametrize(
-    "script",
+    ("script", "reason"),
     [
-        ["see https://example.com/x", "still https://example.com/y"],
-        ["ping @someone", "still @someone"],
+        (["see https://example.com/x", "still https://example.com/y"], "link"),
+        (["ping @someone", "still @someone"], "mention"),
     ],
 )
-async def test_link_in_reply_is_never_posted(started: Env, script: list[str]) -> None:
+async def test_link_in_reply_is_never_posted(started: Env, script: list[str], reason: str) -> None:
     started.chats.script = list(script)
     started.world.mentions = [_raw(101)]
     [outcome] = await started.cycle()
-    assert outcome.status == "skipped"
-    assert outcome.reason in {"link", "mention"}
+    assert (outcome.status, outcome.reason) == ("skipped", reason)
     assert started.world.sent == []
     assert started.chats.calls == 2
     done = started.reload()
@@ -423,6 +427,7 @@ async def test_crash_after_sending_is_not_resent(started: Env) -> None:
     assert started.chats.calls == 0
     done = started.reload()
     assert done.status("101") == "failed"
+    assert "unknown" in done._done["101"]["reason"]  # noqa: SLF001
     assert done.next_pending() is None
 
 
@@ -440,13 +445,12 @@ async def test_403_on_reply_is_recorded_and_next_comment_is_answered(started: En
     assert len(started.sleeps.waits) == 1
 
 
-@pytest.mark.parametrize("error", [ConfigError("LLM request failed: down"), RuntimeError("bug")])
-async def test_llm_error_fails_only_that_comment(started: Env, error: Exception) -> None:
-    started.chats.script = [error]
+async def test_a_bug_while_composing_fails_only_that_comment(started: Env) -> None:
+    started.chats.script = [RuntimeError("bug")]
     started.world.mentions = [_raw(101), _raw(102)]
     first, second = await started.cycle()
     assert (first.status, second.status) == ("failed", "replied")
-    assert first.reason
+    assert first.reason == "unexpected RuntimeError"
     assert len(started.world.sent) == 1
     assert started.reload().status("101") == "failed"
 
@@ -499,7 +503,95 @@ async def test_an_unusable_whoami_stops_the_cycle_before_any_work(
     assert started.world.paths(rf"/2/users/{ME}/mentions") == []
 
 
-# -- the cursor -------------------------------------------------------------------------------------------------
+async def test_bootstrap_page_without_meta_newest_id_sets_the_cursor_and_answers_nothing(env: Env) -> None:
+    env.world.mention_pages = [{"data": [_raw(20), _raw(30)]}]  # data, but no meta.newest_id
+    assert await env.cycle() == []
+    assert env.cursor.get() == "30"  # not seeded with "1": that would answer the whole history next
+    assert env.world.sent == []
+
+
+async def test_a_poll_without_meta_newest_id_moves_the_cursor_to_the_max_post_id(started: Env) -> None:
+    started.world.mention_pages = [{"data": [_raw(101), _raw(103), _raw(102)]}]
+    assert [o.comment.id for o in await started.cycle()] == ["101", "102", "103"]
+    assert started.cursor.get() == "103"
+
+
+# -- transient errors before the POST ---------------------------------------------------------------------------
+
+
+async def test_a_transient_lookup_error_keeps_the_comment_queued_and_the_next_one_is_answered(started: Env) -> None:
+    started.world.lookup_failures = 1
+    started.world.mentions = [_raw(101), _raw(102)]
+    outcomes = await started.cycle()
+    assert [(o.comment.id, o.status) for o in outcomes] == [("102", "replied")]
+    assert started.sleeps.waits == []  # a deferred comment costs no gap
+    assert started.state.status("101") is None
+    assert started.state.prepare_attempts == {"101": 1}
+    assert started.reload().prepare_attempts == {"101": 1}
+    retried = await started.cycle()  # a later cycle, the server has recovered
+    assert [(o.comment.id, o.status) for o in retried] == [("101", "replied")]
+    assert started.state.prepare_attempts == {}
+    assert len(started.world.sent) == 2
+
+
+async def test_three_transient_failures_mark_the_comment_failed(started: Env) -> None:
+    started.world.lookup_failures = 99
+    started.world.mentions = [_raw(101)]
+    assert await started.cycle() == []
+    assert await started.cycle() == []
+    assert started.reload().prepare_attempts == {"101": 2}
+    [outcome] = await started.cycle()
+    assert outcome.status == "failed"
+    assert outcome.reason
+    assert "503" in outcome.reason or "failed" in outcome.reason
+    done = started.reload()
+    assert done.status("101") == "failed"
+    assert done.prepare_attempts == {}
+    assert done.next_pending() is None
+    assert started.world.sent == []
+
+
+async def test_an_llm_failure_is_retried_like_a_transient_error(started: Env) -> None:
+    started.chats.script = [ConfigError("LLM request failed: down")]
+    started.world.mentions = [_raw(101)]
+    assert await started.cycle() == []
+    assert started.state.prepare_attempts == {"101": 1}
+    assert started.world.sent == []
+    [outcome] = await started.cycle()
+    assert outcome.status == "replied"
+    assert started.state.prepare_attempts == {}
+
+
+async def test_three_llm_failures_mark_the_comment_failed_with_the_error(started: Env) -> None:
+    started.chats.script = [ConfigError("LLM request failed: down")] * 3
+    started.world.mentions = [_raw(101)]
+    assert await started.cycle() == []
+    assert await started.cycle() == []
+    [outcome] = await started.cycle()
+    assert (outcome.status, outcome.reason) == ("failed", "LLM request failed: down")
+
+
+async def test_a_non_retryable_lookup_error_fails_at_once(started: Env) -> None:
+    started.world.lookup_failures = 1
+    started.world.lookup_status = 400
+    started.world.mentions = [_raw(101)]
+    [outcome] = await started.cycle()
+    assert outcome.status == "failed"
+    assert started.state.prepare_attempts == {}
+
+
+async def test_a_failed_post_is_never_retried(started: Env) -> None:
+    started.world.post_statuses = [503]  # transient for X, but the reply may be public: never sent again
+    started.world.mentions = [_raw(101)]
+    started.world.ignore_since = True
+    [outcome] = await started.cycle()
+    assert outcome.status == "failed"
+    assert await started.cycle() == []
+    assert len(started.world.sent) == 1
+    assert started.state.prepare_attempts == {}
+
+
+# -- the cursor -----------------------------------------------------------------------------------------------
 
 
 async def test_empty_poll_does_not_rewrite_the_cursor(started: Env) -> None:
@@ -547,6 +639,7 @@ async def test_three_truncated_polls_advance_the_cursor_with_a_warning(
     with caplog.at_level(logging.WARNING, logger="mediaguru.pipelines.auto_response"):
         outcomes = await started.cycle(started.options(source))
     assert [o.status for o in outcomes] == ["replied"]
+    assert len(started.world.sent) == 3  # one reply per poll: 101, 102, 103
     assert started.cursor.get() == "103"
     assert started.state.truncated_polls == 0
     assert started.reload().truncated_polls == 0
@@ -647,6 +740,15 @@ async def test_dry_run_never_saves_even_with_persistent_objects(env: Env) -> Non
     assert not (env.data_dir / "auto_response").exists()
     assert env.cursor_path.read_text(encoding="utf-8") == before
     assert env.world.sent == []
+
+
+async def test_dry_run_with_persistent_objects_does_not_write_the_user_cache(env: Env) -> None:
+    env.cursor.advance("50")
+    env.world.followers = {"7": 99}
+    env.world.mentions = [_raw(101)]
+    outcomes = await env.cycle(env.options(dry=True, min_followers=10))
+    assert [o.status for o in outcomes] == ["dry"]
+    assert not (env.data_dir / "x_users.json").exists()
 
 
 # -- the loop ---------------------------------------------------------------------------------------------------

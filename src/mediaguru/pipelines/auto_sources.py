@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from mediaguru.pipelines.auto_state import AutoState, CursorStore
     from mediaguru.platforms.base import Platform
     from mediaguru.platforms.x import XPlatform
-    from mediaguru.platforms.x_read import XPost
+    from mediaguru.platforms.x_read import XPage, XPost
     from mediaguru.tokens import Token
 
 logger = logging.getLogger(__name__)
@@ -55,6 +55,13 @@ class Fetched:
     reply_counts: Mapping[str, int] = field(default_factory=dict)
     truncated: bool = False
     incomplete: tuple[str, ...] = ()
+
+
+def _newest(page: XPage) -> str | None:
+    """The newest id of a page: X's ``newest_id``, else the largest post id; ``None`` only for an empty page."""
+    if page.newest_id is not None:
+        return page.newest_id
+    return max((p.id for p in page.posts), key=int, default=None)
 
 
 class CommentSource(Protocol):
@@ -108,7 +115,8 @@ class MentionsSource:
             me_id: Id of our account.
 
         Returns:
-            Without a cursor: the newest id and no posts (the newest five with ``preview``). With a cursor: the
+            Without a cursor: the newest id (``None`` only for an empty page) and no posts (the newest five with
+            ``preview``). With a cursor: the
             mentions found and the newest id (``None`` when there were none, or when ``max_pages`` was reached with
             more pages pending, so the cursor never passes a mention that was not read).
         """
@@ -118,7 +126,7 @@ class MentionsSource:
             px = _x(p)
             if since is None:
                 page = await px.mentions(http, token, me_id, max_results=BOOTSTRAP_SIZE)
-                return Fetched(posts=page.posts if self._preview else (), newest_id=page.newest_id)
+                return Fetched(posts=page.posts if self._preview else (), newest_id=_newest(page))
             posts: list[XPost] = []
             newest: str | None = None
             token_next: str | None = None
@@ -128,8 +136,9 @@ class MentionsSource:
                     http, token, me_id, since_id=since, max_results=PAGE_SIZE, pagination_token=token_next
                 )
                 posts.extend(page.posts)
-                if page.newest_id is not None and (newest is None or int(page.newest_id) > int(newest)):
-                    newest = page.newest_id
+                page_newest = _newest(page)
+                if page_newest is not None and (newest is None or int(page_newest) > int(newest)):
+                    newest = page_newest
                 token_next = page.next_token
                 if token_next is None:
                     truncated = False

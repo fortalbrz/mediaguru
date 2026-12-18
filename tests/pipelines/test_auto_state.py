@@ -11,11 +11,15 @@ import pytest
 from mediaguru.errors import ConfigError
 from mediaguru.pipelines import auto_state
 from mediaguru.pipelines.auto_state import (
+    MIN_POST_ID,
+    X_EPOCH_MS,
     AutoState,
     CursorStore,
     InstanceLock,
     UserCache,
     hold_instance_lock,
+    lock_path_for,
+    snowflake_at,
     write_json_atomic,
 )
 from mediaguru.platforms.x_read import XPost, XUser
@@ -336,6 +340,14 @@ def test_a_done_entry_without_a_status_counts_as_failed(tmp_path: Path) -> None:
 
 def test_the_lock_path_is_beside_the_state(tmp_path: Path) -> None:
     assert AutoState.open(tmp_path, persist=False).lock_path == tmp_path / "auto_response" / ".lock"
+    assert lock_path_for(tmp_path) == AutoState.open(tmp_path).lock_path
+
+
+def test_a_snowflake_for_a_time_decodes_back_to_it() -> None:
+    seed = snowflake_at(1_800_000_000.0)
+    assert (int(seed) >> 22) + X_EPOCH_MS == 1_800_000_000_000
+    assert int(seed) >= MIN_POST_ID
+    assert int(snowflake_at(1_288_834_974.657)) == 0  # the epoch itself decodes to id 0, which is no post
 
 
 def test_a_second_lock_on_the_same_file_fails_until_the_first_is_released(tmp_path: Path) -> None:

@@ -17,10 +17,10 @@ import os
 import re
 import sys
 import time
-import unicodedata
 from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -1991,13 +1991,10 @@ class AutoSource(StrEnum):
     TIMELINE = "timeline"
 
 
-def _printable(text: str) -> str:
-    """``text`` without control characters (C0 but newline, DEL, C1: terminals run them); tabs become spaces."""
-    return "".join(" " if c == "\t" else c for c in text if c in "\n\t" or unicodedata.category(c) != "Cc")
-
-
 def _show_outcome(outcome: Any) -> None:
     """Print one line for a comment ``auto_response`` handled (X and LLM text: plain text, no markup, no controls)."""
+    from mediaguru.pipelines.auto_reply import printable as _printable  # noqa: PLC0415
+
     status = outcome.status
     line = Text(
         f"{status} {_printable(outcome.comment.id)}",
@@ -2008,6 +2005,45 @@ def _show_outcome(outcome: Any) -> None:
     elif outcome.reply:
         line.append(f": {_printable(outcome.reply)}", style="default")
     out.print(line, soft_wrap=True)
+
+
+def _apply_since_id(cursor: Any, cursor_file: Path, since_id: str | None, *, dry: bool) -> None:
+    """``--since-id``: move the mentions cursor to it (a dry run only says it is ignored); a rewind is announced."""
+    from mediaguru.pipelines.auto_state import write_json_atomic  # noqa: PLC0415
+
+    if since_id is None:
+        return
+    if dry:
+        err.print(
+            Text("note: --since-id is ignored with --dry (a dry run writes nothing)", style="yellow"), soft_wrap=True
+        )
+        return
+    stored = cursor.get()
+    if stored is not None and int(since_id) < int(stored):
+        err.print(
+            Text(
+                f"note: rewinding the cursor from {stored} to {since_id}:"
+                f" comments never recorded after {since_id} will be answered",
+                style="yellow",
+            ),
+            soft_wrap=True,
+        )
+    write_json_atomic(cursor_file, {"since_id": since_id})
+
+
+def _run_auto_response(
+    mg: MediaGuru, stores: tuple[Any, Any, Any], options: Any, *, once: bool, interval: float
+) -> None:
+    """Run one ``auto_response`` cycle (``--once``, exit code 1 when a reply failed) or the loop."""
+    from mediaguru.pipelines.auto_response import run_cycle, run_forever  # noqa: PLC0415
+
+    state, cursor, users = stores
+    if once:
+        done = asyncio.run(run_cycle(mg, state, cursor, users, options, on_outcome=_show_outcome))
+        _exit_for(not any(o.status == "failed" for o in done))
+        return
+    out.print(f"checking every {interval / 60:g} minutes (Ctrl+C stops)")
+    asyncio.run(run_forever(mg, state, cursor, users, options, on_outcome=_show_outcome))
 
 
 @app.command("auto_response")
@@ -2022,58 +2058,55 @@ def auto_response(
     once: Annotated[bool, typer.Option("--once", help="Run one cycle and exit (1 if a reply failed).")] = False,
     max_depth: Annotated[int | None, typer.Option("--max-depth", min=1, help="Most replies per conversation.")] = None,
     since_id: Annotated[
-        str | None, typer.Option("--since-id", help="Start after this post id (ignored with --dry).")
+        str | None,
+        typer.Option("--since-id", help="Start after this post id (mentions source only; ignored with --dry)."),
     ] = None,
 ) -> None:
     """Answer the comments on the account's X posts, one reply at a time, unattended (the replies are public)."""
-    from mediaguru.pipelines.auto_response import Options, run_cycle, run_forever  # noqa: PLC0415
+    from mediaguru.pipelines.auto_response import Options, preflight  # noqa: PLC0415
     from mediaguru.pipelines.auto_sources import make_source  # noqa: PLC0415
-    from mediaguru.pipelines.auto_state import AutoState, CursorStore, UserCache, write_json_atomic  # noqa: PLC0415
+    from mediaguru.pipelines.auto_state import (  # noqa: PLC0415
+        MIN_POST_ID,
+        AutoState,
+        CursorStore,
+        UserCache,
+        hold_instance_lock,
+        lock_path_for,
+    )
 
     if since_id is not None and not re.fullmatch(r"[0-9]+", since_id):
         raise ValidationError("--since-id must be a post id (digits only)")  # noqa: EM101, TRY003
+    if since_id is not None and int(since_id) < MIN_POST_ID:
+        raise ValidationError(f"--since-id must be a post id: X ids are at least {MIN_POST_ID}")  # noqa: EM102, TRY003
     settings = _settings(ctx)
     cfg = settings.auto_response
+    source_name = source.value if source else cfg.source
+    if since_id is not None and source_name != "mentions":
+        raise ValidationError("--since-id only applies to --source mentions (it moves the mentions cursor)")  # noqa: EM101, TRY003
     mg = _mg(ctx, settings)
     persist = not dry
-    state = AutoState.open(settings.data_dir, persist=persist)
-    cursor_file = settings.data_dir / "x_mentions_cursor.json"
-    cursor = CursorStore(cursor_file, persist=persist)
-    users = UserCache(settings.data_dir / "x_users.json", persist=persist)
-    options = Options(
-        source=make_source(source.value if source else cfg.source, cfg.posts, preview=dry),
-        max_depth=max_depth or cfg.max_depth,
-        gap=cfg.gap,
-        jitter=cfg.jitter,
-        interval=cfg.interval,
-        min_followers=cfg.min_followers,
-        dry=dry,
-    )
-    if since_id is not None and dry:
-        err.print(
-            Text("note: --since-id is ignored with --dry (a dry run writes nothing)", style="yellow"), soft_wrap=True
+    # one process per data folder; a dry run writes nothing, so it needs no lock
+    with hold_instance_lock(lock_path_for(settings.data_dir)) if persist else nullcontext():
+        state = AutoState.open(settings.data_dir, persist=persist)
+        cursor_file = settings.data_dir / "x_mentions_cursor.json"
+        cursor = CursorStore(cursor_file, persist=persist)
+        users = UserCache(settings.data_dir / "x_users.json", persist=persist)
+        options = Options(
+            source=make_source(source_name, cfg.posts, preview=dry),
+            max_depth=max_depth or cfg.max_depth,
+            gap=cfg.gap,
+            jitter=cfg.jitter,
+            interval=cfg.interval,
+            min_followers=cfg.min_followers,
+            dry=dry,
         )
-    elif since_id is not None:
-        stored = cursor.get()
-        if stored is not None and int(since_id) < int(stored):
-            err.print(
-                Text(
-                    f"note: rewinding the cursor from {stored} to {since_id}:"
-                    f" comments never recorded after {since_id} will be answered",
-                    style="yellow",
-                ),
-                soft_wrap=True,
-            )
-        write_json_atomic(cursor_file, {"since_id": since_id})
-    try:
-        if once:
-            done = asyncio.run(run_cycle(mg, state, cursor, users, options, on_outcome=_show_outcome))
-            _exit_for(not any(o.status == "failed" for o in done))
-            return
-        out.print(f"checking every {cfg.interval / 60:g} minutes (Ctrl+C stops)")
-        asyncio.run(run_forever(mg, state, cursor, users, options, on_outcome=_show_outcome))
-    except KeyboardInterrupt:
-        out.print("stopped")
+        try:
+            # a missing LLM or token would otherwise fail every comment: stop here instead
+            asyncio.run(preflight(mg, state, options))
+            _apply_since_id(cursor, cursor_file, since_id, dry=dry)
+            _run_auto_response(mg, (state, cursor, users), options, once=once, interval=cfg.interval)
+        except KeyboardInterrupt:
+            out.print("stopped")
 
 
 REVIEW_STYLES = {"ok": "green", "fixed": "cyan", "would fix": "cyan", "unchanged": "yellow", "error": "red"}

@@ -123,6 +123,11 @@ class InstanceLock:
         self.release()
 
 
+def lock_path_for(data_dir: Path) -> Path:
+    """The single-instance lock file of ``data_dir`` (the same as :attr:`AutoState.lock_path`)."""
+    return data_dir / "auto_response" / ".lock"
+
+
 _HELD: set[Path] = set()  # lock files this process holds through :func:`hold_instance_lock`
 
 
@@ -422,7 +427,7 @@ class AutoState:
     @property
     def lock_path(self) -> Path:
         """The single-instance lock file, beside ``state.json`` (see :class:`InstanceLock`)."""
-        return self._path.with_name(".lock")
+        return lock_path_for(self._path.parent.parent)
 
     def save(self) -> None:
         """Write the state atomically; does nothing when ``persist`` is off."""

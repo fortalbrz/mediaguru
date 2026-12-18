@@ -84,6 +84,50 @@ def test_sparse_post_gets_safe_defaults() -> None:
     assert post == XPost("3", "", "", "3", None, None, None, (), None)
 
 
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"entities": "oops"},
+        {"entities": ["x"]},
+        {"entities": {"mentions": "oops"}},
+        {"entities": {"mentions": [None, "me", 3, {"username": 5}, {"username": None}]}},
+        {"referenced_tweets": "oops"},
+        {"referenced_tweets": [None, "x", 3, {"type": "replied_to"}, {"type": "replied_to", "id": None}]},
+        {"public_metrics": "oops"},
+        {"public_metrics": [1]},
+        {"public_metrics": {"reply_count": "many"}},
+    ],
+)
+def test_a_malformed_part_of_one_post_is_treated_as_missing(broken: dict[str, Any]) -> None:
+    posts = parse_posts({"data": [{"id": "3", "text": "hi", "author_id": "7"} | broken, REPLY]})
+    assert [p.id for p in posts] == ["3", "10"]  # the next post still parses
+    assert posts[0] == XPost("3", "hi", "7", "3", None, None, None, (), None)
+    assert posts[1].parent_id == "9"
+
+
+def test_malformed_items_next_to_good_ones_are_skipped_one_by_one() -> None:
+    raw = {
+        "id": "3",
+        "entities": {"mentions": ["x", {"username": "Bob"}]},
+        "referenced_tweets": ["x", {"type": "quoted", "id": "1"}, {"type": "replied_to", "id": 9}],
+    }
+    (post,) = parse_posts({"data": [raw]})
+    assert post.mentions == ("bob",)
+    assert post.parent_id == "9"
+
+
+@pytest.mark.parametrize("meta", ["oops", ["x"], 5])
+def test_a_malformed_meta_is_an_empty_one(meta: Any) -> None:
+    page = parse_page({"data": [REPLY], "meta": meta})
+    assert [p.id for p in page.posts] == ["10"]
+    assert page.newest_id is None
+    assert page.next_token is None
+
+
+def test_a_malformed_user_metrics_object_gives_unknown_followers() -> None:
+    assert parse_user({"data": {"id": "7", "username": "bob", "public_metrics": "oops"}}).followers is None
+
+
 def test_post_round_trips_through_json() -> None:
     (post,) = parse_posts({"data": [REPLY]})
     assert XPost.from_dict(json.loads(json.dumps(post.to_dict()))) == post

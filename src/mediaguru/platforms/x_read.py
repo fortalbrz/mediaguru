@@ -112,19 +112,31 @@ def _int_or_none(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _dict(value: object) -> dict[str, Any]:
+    """``value`` when it is an object, else ``{}`` (X sent something else: treat it as missing)."""
+    return value if isinstance(value, dict) else {}
+
+
+def _dicts(value: object) -> list[dict[str, Any]]:
+    """The object items of ``value`` when it is a list; anything else, and the other items, are dropped."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
 def _post(raw: dict[str, Any]) -> XPost | None:
-    """Map one tweet object, or ``None`` when it has no id."""
+    """Map one tweet object, or ``None`` when it has no id; a malformed part is treated as missing."""
     post_id = str(raw.get("id") or "")
     if not post_id:
         return None
     parent = next(
-        (str(r["id"]) for r in raw.get("referenced_tweets") or () if r.get("type") == "replied_to" and r.get("id")),
+        (str(r["id"]) for r in _dicts(raw.get("referenced_tweets")) if r.get("type") == "replied_to" and r.get("id")),
         None,
     )
     mentions = tuple(
-        str(m["username"]).lower() for m in (raw.get("entities") or {}).get("mentions") or () if m.get("username")
+        m["username"].lower()
+        for m in _dicts(_dict(raw.get("entities")).get("mentions"))
+        if isinstance(m.get("username"), str) and m["username"]
     )
-    metrics = raw.get("public_metrics") or {}
+    metrics = _dict(raw.get("public_metrics"))
     return XPost(
         id=post_id,
         text=str(raw.get("text") or ""),
@@ -162,7 +174,7 @@ def parse_page(payload: dict[str, Any]) -> XPage:
     Returns:
         The page; with no ``data`` the page is empty and ``newest_id`` is ``None``.
     """
-    meta = payload.get("meta") or {}
+    meta = _dict(payload.get("meta"))
     posts = parse_posts(payload)
     newest = meta.get("newest_id")
     token = meta.get("next_token")
@@ -187,5 +199,5 @@ def parse_user(payload: dict[str, Any]) -> XUser:
     return XUser(
         id=str(data["id"]),
         username=str(data.get("username") or ""),
-        followers=_int_or_none((data.get("public_metrics") or {}).get("followers_count")),
+        followers=_int_or_none(_dict(data.get("public_metrics")).get("followers_count")),
     )

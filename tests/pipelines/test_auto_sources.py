@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -128,14 +129,38 @@ async def test_mentions_follow_next_token_and_report_newest_id(
 
 
 async def test_mentions_stop_at_max_pages(
-    make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore, tmp_path: Path
+    make_mg: Callable[..., MediaGuru],
+    state: AutoState,
+    cursor: CursorStore,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     CursorStore(tmp_path / "cursor.json").advance("1")
     page = {"data": [_raw(50)], "meta": {"newest_id": "50", "next_token": "more"}}
     server = Server([page])
-    fetched = await MentionsSource(max_pages=2).fetch(make_mg(server), state, cursor, me_id=ME)
+    with caplog.at_level(logging.WARNING, logger="mediaguru.pipelines.auto_sources"):
+        fetched = await MentionsSource(max_pages=2).fetch(make_mg(server), state, cursor, me_id=ME)
     assert len(server.seen) == 2
     assert len(fetched.posts) == 2
+    assert fetched.newest_id is None  # older mentions were never read: the cursor must not move
+    assert "cursor was not advanced" in caplog.text
+
+
+async def test_mentions_exhausted_listing_at_the_page_cap_still_returns_the_max_id(
+    make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore, tmp_path: Path
+) -> None:
+    CursorStore(tmp_path / "cursor.json").advance("1")
+    first = {"data": [_raw(60)], "meta": {"newest_id": "60", "next_token": "more"}}
+    last = {"data": [_raw(50)], "meta": {"newest_id": "50"}}
+    server = Server([first, last])
+    fetched = await MentionsSource(max_pages=2).fetch(make_mg(server), state, cursor, me_id=ME)
+    assert len(server.seen) == 2
+    assert [p.id for p in fetched.posts] == ["60", "50"]
+    assert fetched.newest_id == "60"
+
+
+def test_mentions_default_page_cap_is_twenty() -> None:
+    assert MentionsSource()._max_pages == 20  # noqa: SLF001
 
 
 async def test_mentions_empty_poll_returns_no_newest_id(
@@ -172,14 +197,14 @@ async def test_timeline_searches_only_posts_whose_reply_count_grew(
     state.timeline_started = True
     state.reply_counts = {"3": 1, "2": 4, "1": 0}
     timeline = {"data": [_raw(3, "a", 1), _raw(2, "b", 6), _raw(1, "c", 0)], "meta": {"newest_id": "3"}}
-    comment = {**_raw(99, "@me nice"), "conversation_id": "2"}
-    search = {"data": [comment], "meta": {"newest_id": "99"}}
+    comments = [{**_raw(i, "@me nice"), "conversation_id": "2"} for i in (99, 98)]
+    search = {"data": comments, "meta": {"newest_id": "99"}}
     server = Server([timeline, search])
     fetched = await TimelineSource(3).fetch(make_mg(server), state, cursor, me_id=ME)
     assert len(server.seen) == 2
     assert server.seen[1].url.path == "/2/tweets/search/recent"
     assert server.query(1)["query"] == ["conversation_id:2"]
-    assert [p.id for p in fetched.posts] == ["99"]
+    assert [p.id for p in fetched.posts] == ["99", "98"]
     assert fetched.reply_counts == {"3": 1, "2": 6, "1": 0}
     assert state.reply_counts == {"3": 1, "2": 4, "1": 0}
 
@@ -192,6 +217,45 @@ async def test_timeline_new_post_counts_from_zero(
     fetched = await TimelineSource().fetch(make_mg(server), state, cursor, me_id=ME)
     assert query_conversation(server) == ["conversation_id:5"]
     assert [p.id for p in fetched.posts] == ["6"]
+
+
+async def _timeline_with_search(
+    make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore, replies: int
+) -> Fetched:
+    """Post 2 grew from 4 to 6; the search returns ``replies`` posts."""
+    state.timeline_started = True
+    state.reply_counts = {"2": 4}
+    comments = [{**_raw(100 + i, "@me nice"), "conversation_id": "2"} for i in range(replies)]
+    server = Server([{"data": [_raw(2, "b", 6)]}, {"data": comments}])
+    return await TimelineSource().fetch(make_mg(server), state, cursor, me_id=ME)
+
+
+async def test_timeline_keeps_the_old_count_when_the_search_returns_fewer_replies_than_the_growth(
+    make_mg: Callable[..., MediaGuru],
+    state: AutoState,
+    cursor: CursorStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="mediaguru.pipelines.auto_sources"):
+        fetched = await _timeline_with_search(make_mg, state, cursor, 1)
+    assert len(fetched.posts) == 1
+    assert fetched.reply_counts == {"2": 4}
+    assert "reply count of 2 not advanced" in caplog.text
+
+
+async def test_timeline_keeps_the_old_count_when_the_search_page_is_full(
+    make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore
+) -> None:
+    fetched = await _timeline_with_search(make_mg, state, cursor, 100)
+    assert len(fetched.posts) == 100
+    assert fetched.reply_counts == {"2": 4}
+
+
+async def test_timeline_records_the_new_count_after_a_normal_search(
+    make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore
+) -> None:
+    fetched = await _timeline_with_search(make_mg, state, cursor, 99)
+    assert fetched.reply_counts == {"2": 6}
 
 
 def query_conversation(server: Server) -> list[str]:

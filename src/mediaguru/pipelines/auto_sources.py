@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 BOOTSTRAP_SIZE = 5  # posts looked at on a first start (the minimum page size of the mentions endpoint)
 PAGE_SIZE = 100  # mentions per page once a cursor exists
+SEARCH_PAGE = 100  # posts one conversation search returns at most (a full page may hide more replies)
 SOURCES = ("mentions", "timeline")
 _HANDLE = re.compile(r"@\w+")
 
@@ -81,11 +82,11 @@ class MentionsSource:
     bootstrap), unless ``preview`` is set.
     """
 
-    def __init__(self, *, max_pages: int = 5, preview: bool = False) -> None:
+    def __init__(self, *, max_pages: int = 20, preview: bool = False) -> None:
         """Create the source.
 
         Args:
-            max_pages: Most pages of 100 mentions read in one poll.
+            max_pages: Most pages of 100 mentions read in one poll (20 pages = 2000 pending mentions).
             preview: Dry run on a first start: return the newest mentions instead of only the cursor (a dry run
                 never persists a cursor, so it would otherwise always show nothing).
         """
@@ -103,7 +104,8 @@ class MentionsSource:
 
         Returns:
             Without a cursor: the newest id and no posts (the newest five with ``preview``). With a cursor: the
-            mentions found and the newest id (``None`` when there were none).
+            mentions found and the newest id (``None`` when there were none, or when ``max_pages`` was reached with
+            more pages pending, so the cursor never passes a mention that was not read).
         """
         since = cursor.get()
 
@@ -115,6 +117,7 @@ class MentionsSource:
             posts: list[XPost] = []
             newest: str | None = None
             token_next: str | None = None
+            truncated = True
             for _ in range(self._max_pages):
                 page = await px.mentions(
                     http, token, me_id, since_id=since, max_results=PAGE_SIZE, pagination_token=token_next
@@ -124,7 +127,14 @@ class MentionsSource:
                     newest = page.newest_id
                 token_next = page.next_token
                 if token_next is None:
+                    truncated = False
                     break
+            if truncated:
+                # Newest first: the mentions not read are older than the ones returned, so the cursor must not move.
+                logger.warning(
+                    "mentions: stopped at %d page(s) with more pending; the cursor was not advanced", self._max_pages
+                )
+                newest = None
             return Fetched(posts=tuple(posts), newest_id=newest)
 
         fetched = await mg.acall("x", op)
@@ -160,7 +170,8 @@ class TimelineSource:
 
         Returns:
             The comments found in the conversations whose counter grew (our own posts included; :func:`eligible`
-            drops them) and the current counters of every post read.
+            drops them) and the current counters of every post read. A searched post keeps its previous counter
+            when the search returned fewer posts than the growth or a full page (replies may be missing).
         """
         started = state.timeline_started
         known = state.reply_counts
@@ -181,6 +192,16 @@ class TimelineSource:
             for post in grown:
                 replies = await px.search_conversation(http, token, post.conversation_id)
                 found.update((r.id, r) for r in replies.posts)
+                before = known.get(post.id, 0)
+                if not (counts[post.id] - before <= len(replies.posts) < SEARCH_PAGE):
+                    # Search is one page of the last 7 days: replies may be missing, so keep the old counter and retry.
+                    logger.warning(
+                        "timeline: reply count of %s not advanced (%d reply count growth, %d found)",
+                        post.id,
+                        counts[post.id] - before,
+                        len(replies.posts),
+                    )
+                    counts[post.id] = before
             return Fetched(posts=tuple(found.values()), reply_counts=counts)
 
         fetched = await mg.acall("x", op)

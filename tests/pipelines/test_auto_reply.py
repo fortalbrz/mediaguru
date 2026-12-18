@@ -16,7 +16,7 @@ from mediaguru.config import Settings
 from mediaguru.errors import ValidationError
 from mediaguru.humanizer_prompt import HUMANIZER_PROMPT
 from mediaguru.pipelines import auto_reply
-from mediaguru.pipelines.auto_reply import ReplyRejected, build_system, build_thread, compose_reply
+from mediaguru.pipelines.auto_reply import ReplyRejected, build_system, build_thread, compose_reply, printable
 from mediaguru.pipelines.auto_state import AutoState
 from mediaguru.platforms.x_read import XPost
 
@@ -270,6 +270,119 @@ async def test_link_is_retried_once_then_rejected(bad: str) -> None:
     assert info.value.reason == "link"
     assert len(chat.prompts) == 2
     assert "without any link or domain" in chat.prompts[1]
+
+
+X_LINKS_OUR_DETECTOR_MISSES = [
+    "join t.me/pumpgroup",
+    "buy at scam.shop",
+    "see example.us",
+    "go to www.casino.bet now",
+    "hxxps://evil.me/a",
+    "HXXP evil",
+    "ftp://host/file",
+    "mail://x",
+    "see Example.COM",
+    "a\uff0eb\uff0ecom",  # full-width dots: NFKC makes them real ones
+    "thanks.Great",
+    "visit example\u3002com",
+]
+
+
+@pytest.mark.parametrize("bad", X_LINKS_OUR_DETECTOR_MISSES)
+async def test_domain_shaped_tokens_are_links_even_with_a_tld_x_links_does_not_know(bad: str) -> None:
+    chat = FakeChat([bad, bad])
+    with pytest.raises(ReplyRejected) as info:
+        await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert info.value.reason == "link"
+    assert len(chat.prompts) == 2
+    assert "without any link or domain" in chat.prompts[1]
+
+
+@pytest.mark.parametrize(
+    "fine",
+    [
+        "Thanks. Great point.",
+        "Fair point... though I would add one thing.",
+        "Costs matter, e.g. fees, i.e. slippage.",
+        "It is 3.14 or 10.5k, v2.0 at most.",
+        "Done.\nNext point.",
+        "wait...what? yes!",
+        "Sharpe of 1.5bn is odd",
+    ],
+)
+async def test_plain_sentences_are_not_links(fine: str) -> None:
+    chat = FakeChat([fine])
+    assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == fine
+    assert len(chat.prompts) == 1
+
+
+async def test_a_false_positive_such_as_node_js_costs_one_retry_and_can_recover() -> None:
+    chat = FakeChat(["I use Node.js for it", "I use a JavaScript runtime for it"])
+    reply = await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert reply == "I use a JavaScript runtime for it"
+    assert len(chat.prompts) == 2
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "Draft rewrite: Fair point.",
+        "Final rewrite:\nFair point.",
+        "Fair point.\n\nChanges made:\n- shorter",
+        "What makes the below so obviously AI generated?\n- tone",
+        "  draft: ok",
+        "Okay.\nFINAL version: ok",
+        "That is **really** fair",
+    ],
+)
+async def test_the_humanizer_output_format_is_retried_once_then_rejected(bad: str) -> None:
+    chat = FakeChat([bad, bad])
+    with pytest.raises(ReplyRejected) as info:
+        await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert info.value.reason == "format"
+    assert len(chat.prompts) == 2
+    assert "label" in chat.prompts[1]
+    assert "link" not in chat.prompts[1]
+    assert "@mention" not in chat.prompts[1]
+
+
+async def test_a_format_leak_removed_on_retry_is_accepted() -> None:
+    chat = FakeChat(["Draft rewrite: Fair point.", "Fair point."])
+    assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == "Fair point."
+
+
+async def test_finally_and_drafting_inside_a_sentence_are_not_format_leaks() -> None:
+    chat = FakeChat(["Finally, a fair point. Drafting it was hard."])
+    assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == (
+        "Finally, a fair point. Drafting it was hard."
+    )
+
+
+async def test_format_link_and_mention_share_one_retry() -> None:
+    chat = FakeChat(["Draft: hi @bob see example.com", "hi there"])
+    assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == "hi there"
+    ask = chat.prompts[1]
+    assert "without any link or domain" in ask
+    assert "no @mentions at all" in ask
+    assert "label" in ask
+
+
+async def test_a_fitted_text_with_the_format_leak_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_fit(*_a: Any, **_k: Any) -> str:  # ruff: ignore[unused-async]
+        return "Final rewrite: short"
+
+    monkeypatch.setattr(auto_reply, "fit_text", fake_fit)
+    chat = FakeChat(["x" * 400])
+    with pytest.raises(ReplyRejected) as info:
+        await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat))
+    assert info.value.reason == "format"
+
+
+def test_printable_strips_controls_bidi_and_zero_width_characters() -> None:
+    hostile = "a\x1b[31mb\x9bc\x7fd\x00e\u202ef\u2066g\u2069h\u200bi\u200fj\ufeffk"
+    assert printable(hostile) == "a[31mbcdefghijk"
+    assert printable("one\ntwo\tthree") == "one\ntwo three"
+    assert printable("caf\u00e9 \U0001f600") == "caf\u00e9 \U0001f600"
 
 
 async def test_link_removed_on_retry_is_accepted() -> None:

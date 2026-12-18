@@ -3,7 +3,8 @@
 :func:`build_thread` walks up from a comment to the root of its conversation (the posts are cached in the
 :class:`~mediaguru.pipelines.auto_state.AutoState`, so a post is read from X at most once). :func:`compose_reply` shows
 that thread to the LLM as DATA and returns the one text that may be posted: stripped of leading ``@handles``, free of
-links (detector: :func:`mediaguru.platforms.x.x_links`) and within the account's X limit.
+links (X's own detector :func:`mediaguru.platforms.x.x_links` plus anything shaped like a domain or a scheme), free of
+the humanizer's draft/audit labels and within the account's X limit.
 
 The model's reply is untrusted: nothing but the final accepted text is ever returned, and anything else raises
 :class:`ReplyRejected` (the caller records it and posts nothing).
@@ -60,20 +61,29 @@ wit, never mocking, never arrogant). Concede a good point; say so plainly when y
 _LEADING = re.compile(r"\A(?:\s*(?:(?:ME|THEM)\s*:|@\w+[\s,:;\-]*))+", re.IGNORECASE)
 _MARKER = re.compile(r"</?\s*thread\s*>", re.IGNORECASE)
 _NO_MENTION = "with no @mentions at all (X adds the reply mention itself)"
+_NO_FORMAT = "as plain text only: no labels such as Draft or Final rewrite, no notes and no ** markup"
+# What X links although ``x_links`` does not know the TLD (``t.me/x``, ``scam.shop``, ``www.casino.bet``) or the scheme
+# (``hxxps://``): any word.word with a letters-only last part, a ``://`` or an ``hxxp`` token. ``Node.js`` is a false
+# positive on purpose: it costs one retry.
+_DOMAIN = re.compile(r"[\w-]+(?:[.\u3002][\w-]+)*[.\u3002][a-z]{2,}\b|://|\bhxxps?\b", re.IGNORECASE)
+# The humanizer prompt ends with a "Draft rewrite / audit / Final rewrite / Changes made" report: never public.
+_FORMAT = re.compile(r"^\s*(?:draft|final|changes made|what makes)\b|\*\*", re.IGNORECASE | re.MULTILINE)
+# bidi controls and zero-width characters (all category ``Cf``) next to the C0/C1 controls
+_INVISIBLE = frozenset([*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0xFEFF])
 
 
 class ReplyRejected(Exception):  # noqa: N818
     """A model reply that must not be posted.
 
     Attributes:
-        reason: ``"link"``, ``"mention"``, ``"empty"`` or ``"too long"``.
+        reason: ``"link"``, ``"mention"``, ``"format"``, ``"empty"`` or ``"too long"``.
     """
 
     def __init__(self, reason: str) -> None:
         """Record why the reply was refused.
 
         Args:
-            reason: ``"link"``, ``"mention"``, ``"empty"`` or ``"too long"``.
+            reason: ``"link"``, ``"mention"``, ``"format"``, ``"empty"`` or ``"too long"``.
         """
         super().__init__(reason)
         self.reason = reason
@@ -169,24 +179,55 @@ def _clean(raw: str) -> str:
     return _LEADING.sub("", raw.strip(), count=1).strip()
 
 
+def printable(text: str) -> str:
+    """``text`` without control characters, bidi controls or zero-width characters (terminals and logs obey them).
+
+    Newlines stay and tabs become spaces. For text that came from X or from the model and is shown or recorded.
+
+    Args:
+        text: Any text.
+
+    Returns:
+        The text without C0/C1 controls (but newline), DEL, ``U+200B``-``U+200F``, ``U+202A``-``U+202E``,
+        ``U+2066``-``U+2069`` and ``U+FEFF``.
+    """
+    return "".join(
+        " " if c == "\t" else c
+        for c in text
+        if c == "\n" or c == "\t" or (unicodedata.category(c) != "Cc" and ord(c) not in _INVISIBLE)
+    )
+
+
 def _has_mention(text: str) -> bool:
     """Whether ``text`` has a mention character anywhere (checked after NFKC, so the full-width ``\uff20`` counts)."""
     return "@" in unicodedata.normalize("NFKC", text)
 
 
+def _has_link(text: str) -> bool:
+    """Whether X would link something in ``text``, or it is shaped like a domain or a URL (checked after NFKC)."""
+    return bool(x_links(text) or _DOMAIN.search(unicodedata.normalize("NFKC", text)))
+
+
+def _has_format(text: str) -> bool:
+    """Whether ``text`` looks like the humanizer's report (a Draft/Final/Changes line) or has ``**`` markup."""
+    return bool(_FORMAT.search(text))
+
+
+def _problems(text: str) -> list[str]:
+    """What is wrong with ``text`` as a public reply, in the order ``link``, ``mention``, ``format`` (empty: fine)."""
+    checks = (("link", _has_link), ("mention", _has_mention), ("format", _has_format))
+    return [name for name, found in checks if found(text)]
+
+
 def _problem(text: str) -> str | None:
-    """``"link"`` when ``text`` has a link or domain, ``"mention"`` when it has an ``@``, else None."""
-    if x_links(text):
-        return "link"
-    return "mention" if _has_mention(text) else None
+    """The first of ``"link"``, ``"mention"``, ``"format"`` that applies to ``text``, else None."""
+    return next(iter(_problems(text)), None)
 
 
 def _retry(text: str) -> str:
-    """The one retry request: what to remove from ``text`` (a link, a mention or both)."""
-    link, mention = bool(x_links(text)), _has_mention(text)
-    ask = " and ".join(
-        part for part, wanted in (("without any link or domain", link), (_NO_MENTION, mention)) if wanted
-    )
+    """The one retry request: what to remove from ``text`` (a link, a mention, report labels, any of them)."""
+    asks = {"link": "without any link or domain", "mention": _NO_MENTION, "format": _NO_FORMAT}
+    ask = " and ".join(asks[problem] for problem in _problems(text))
     return f"Rewrite it {ask}. Reply with the text of the reply only."
 
 
@@ -199,8 +240,8 @@ async def compose_reply(
 ) -> str:
     """Ask the LLM for our reply to the last post of ``thread`` and check it.
 
-    One chat turn (a second only when the first reply has a link or an ``@`` anywhere after the leading handles were
-    stripped: it is asked once, for both at the same time, to rewrite it). A reply over
+    One chat turn (a second only when the first reply has a link, an ``@`` or the humanizer's report labels anywhere
+    after the leading handles were stripped: it is asked once, for all of them at the same time, to rewrite it). A reply over
     ``settings.x_limit`` goes through :func:`mediaguru.fitting.fit_text`. Authors appear as ``ME``/``THEM`` by id; no
     profile is read.
 
@@ -211,18 +252,19 @@ async def compose_reply(
         chat_factory: Builds the chat (default :func:`mediaguru.drafting.default_chat`; tests inject a fake).
 
     Returns:
-        The reply text: non-empty, without leading ``@handle``/label, without any link or ``@``, within the limit.
+        The reply text: non-empty, without leading ``@handle``/label, without any link, ``@`` or report label,
+        within the limit.
 
     Raises:
-        ReplyRejected: ``"link"`` or ``"mention"`` (still there after one retry, or in the fitted text), ``"empty"``
-            or ``"too long"`` (cannot be fitted).
+        ReplyRejected: ``"link"``, ``"mention"`` or ``"format"`` (still there after one retry, or in the fitted
+            text), ``"empty"`` or ``"too long"`` (cannot be fitted).
         ConfigError: The LLM could not be set up or the request failed.
     """  # noqa: DOC502
     chat = (chat_factory or drafting.default_chat)(settings)
     chat.set_system_message(build_system())
     text = _clean(await _say(chat, _prompt(thread, me_id)))
     if _problem(text):
-        logger.info("the reply has a link or a mention; asking the model to rewrite it")
+        logger.info("the reply has a link, a mention or report labels; asking the model to rewrite it")
         text = _clean(await _say(chat, _retry(text)))
     if not text:
         raise ReplyRejected("empty")

@@ -29,6 +29,8 @@ mediaguru post "Hello from the CLI" --media chart.png --alt "Q3 chart"
 > Machine-readable docs for LLMs and agents: [`llms.txt`](llms.txt) (index), [`llms-full.txt`](llms-full.txt)
 > (complete reference), [`docs/llms.md`](docs/llms.md) and [`AGENTS.md`](AGENTS.md).
 
+<img alt="Follow on X" src="https://img.shields.io/badge/Follow%20us%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" height="40"></a>
+
 ## Contents
 
 - [Install](#install) 
@@ -229,6 +231,7 @@ mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # dr
 mediaguru scheduled_list         # the saved posts that wait: when, subject, image (--json: id, when, subject, image)
 mediaguru run_scheduler [--once] # publish the saved posts when their time comes (checks every 10 minutes, Ctrl+C stops)
 mediaguru review [ID ...] [--dry] # check the saved posts against the current prompts and limits, fix them in place (every original kept as scheduled/<id>.bak-<timestamp>); --dry writes nothing; progress for each post is printed to stderr as it is reviewed; --json shows the reviewed text (drafts) and the saved one (previous); exit 1 when a post errors
+mediaguru auto_response [--source mentions|timeline] [--dry] [--once] [--max-depth N] [--since-id ID]   # answer the comments on your X posts, unattended and public (try --dry --once first)
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
 mediaguru status                 # colour-coded authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID
@@ -239,6 +242,22 @@ mediaguru serve api|mcp|app [--host 127.0.0.1] [--port 8083] [--show]
 mediaguru config show | init      # show also lists the mediaguru / pyllmrouter versions and the LLM and image provider/model
 ```
 
+**Authorizing on a server without a browser** (headless Ubuntu, a VM, a container): `mediaguru auth` waits for the
+provider to redirect the browser to `http://127.0.0.1:8083/<platform>/auth` (the redirect URI), so the browser must
+reach that port on the server. Forward it over SSH from the machine that has the browser:
+
+```bash
+ssh -L 8083:127.0.0.1:8083 user@your-server       # keep this session open
+mediaguru auth x --no-browser                     # in that session: prints the "Authorize at:" URL
+```
+
+Open the printed URL in the local browser and approve; the redirect travels through the tunnel and the token is
+stored on the server. Forward the port of your redirect URI if you changed it (`X_AUTHORIZED_REDIRECT_URL`,
+`LINKEDIN_AUTHORIZED_REDIRECT_URL`); `mediaguru auth` prints the exact `ssh -L` command. A text browser such as lynx
+cannot do the provider login. Alternatives: run `mediaguru auth` on a desktop and copy `~/.mediaguru/tokens.json`
+to the server (X refresh tokens are single use, so use the token from one machine only), or seed the tokens from the
+environment (`X_REFRESH_TOKEN`, `LINKEDIN_ACCESS_TOKEN`, see Configuration).
+
 **`mediaguru init`** asks for the platforms, the OAuth credentials (secrets are typed hidden and stored in `.env`, never
 shown) and the `[llm]` options, shows a review (secrets masked) and writes only after you confirm. Existing files are
 backed up (`*.bak-<timestamp>`) and `.env` keeps its comments and other variables; comments of `config.toml` are not
@@ -248,7 +267,7 @@ image providers are usable. It exits 1 on errors; `--fix` repairs what it can (u
 `mediaguru --version` prints the version from `pyproject.toml`.
 
 `--json` and `--config` are **root options**: write `mediaguru --json post "Hi" --plain` or
-`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history`, `scheduled_list` style commands only (the ones that print a report or a list), not to `chat`, `scheduler` or `run_scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. Markdown is converted by default;
+`mediaguru --config my.toml status`; after the subcommand they are rejected (exit 2). `--json` applies to the `post`, `status`, `history`, `scheduled_list` style commands only (the ones that print a report or a list), not to `chat`, `scheduler` or `run_scheduler`. Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts saved by /schedule or scheduler; auto_response answers the comments on the account's X posts." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. Markdown is converted by default;
 `--plain` sends the text as typed. `schedule add` queues one job per distinct platform text. `mediaguru scheduler` is a different
 feature (generated posts saved on disk and published by `run_scheduler`, see [Scheduled posts](#scheduled-posts-scheduler-schedule-scheduled_list-run_scheduler)); `arxiv`, `resume` and
 `common_topic` have no command of their own: they are chat commands (and can be scheduled).
@@ -550,6 +569,44 @@ time. `image` must be a bare file name inside `scheduled/images/`; a path is ref
 
 This is **not** `mediaguru schedule add|list|cancel|run`: that is a separate queue of one-off posts you typed in advance (`queue.json`,
 unchanged); the scheduler generates its posts by itself, at the hours you configured, and stores them in `scheduled/`.
+
+### Answer comments on your X posts (`auto_response`)
+
+`mediaguru auto_response` reads the comments that **@mention your X account** (the replies to your posts) and answers
+them one at a time, in the language of the comment, with the whole thread as context and the vendored
+[humanizer](src/mediaguru/humanizer_prompt.py) prompt so the reply sounds like a person: informed, humble, elegantly
+funny. It needs `mediaguru[llm]` and an authorized X account. X only lets an app reply to a post that *summoned* the
+account (rule of 2026-02-23), so comments that do not @mention you are left alone.
+
+```bash
+mediaguru auto_response --dry --once     # show the replies it WOULD send: nothing is sent, nothing is written
+mediaguru auto_response --once           # one real cycle, then exit (exit 1 if a reply failed)
+mediaguru auto_response                  # run unattended: a reply, 60 s + 0-30 s, the next one; 10 min when idle (Ctrl+C stops)
+mediaguru auto_response --source timeline --max-depth 2   # find comments through your latest posts; 2 replies per conversation at most
+mediaguru auto_response --since-id 1870000000000000000    # start the mentions cursor at a post id (mentions source only; comments after it are answered)
+```
+
+> **It posts publicly, with no approval step.** Always start with `--dry --once` and read the replies. The first real
+> run answers nothing old: the cursor starts at your newest mention (use `--since-id` to start earlier).
+
+- **Where its state lives**, under the data dir: `x_mentions_cursor.json` (newest mention seen), `x_users.json` (author
+  cache, 30 days, only used when `min_followers > 0`) and `auto_response/state.json` (queue, what happened to each
+  comment, replies per conversation). A crash never sends a reply twice: a comment that was being sent becomes `failed`
+  (and counts toward its conversation's limit, since it may be public).
+- **One process per data dir.** A real run holds a lock on `auto_response/.lock` (the OS releases it if the process
+  dies), so a second `auto_response` on the same data dir stops with `another auto_response is running on ...` (exit
+  2) instead of answering the same comment twice. A `--dry` run takes no lock. The lock is per machine: two machines
+  sharing one data dir over a network drive are not protected.
+- **It checks first**: before the loop it builds the LLM chat and asks X for a valid token, so a missing
+  `mediaguru[llm]` or a revoked token is one error line (exit 2) rather than a failed comment.
+- **Cost guards** (X is pay-per-use): with the mentions source an idle poll costs nothing thanks to the cursor; the
+  timeline source reads your latest `posts` posts every poll (at the owned-read price), so it is not free when idle;
+  author profiles are not read unless `min_followers > 0`; a reply never contains a link or domain (a post with a URL
+  costs far more) nor an `@mention`, nor the humanizer's draft/audit labels (it is asked to rewrite once, then the
+  comment is skipped; a harmless `Node.js` can cost that retry).
+- **Limits**: `max_depth` (`--max-depth`, default 3) is the most replies it sends in one *conversation*: everything
+  under one of your posts, across all commenters, not per person. It stops a ping-pong with a bot. Options live in `[auto_response]` of `config.toml` (`source`, `interval`, `gap`, `jitter`,
+  `max_depth`, `posts`, `min_followers`; see [config.example.toml](config.example.toml)).
 
 ## REST API
 

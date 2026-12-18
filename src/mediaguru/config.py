@@ -15,8 +15,10 @@ Lookup order for the file: explicit ``path`` argument, ``$MEDIAGURU_CONFIG``, ``
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import sys
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -45,6 +47,8 @@ ARXIV_CATEGORIES = (
     "q-fin.TR",
 )  # every q-fin archive subject (https://arxiv.org/archive/q-fin)
 ARXIV_TOPICS = ("trading", "derivatives strategies", "artificial intelligence and machine learning")
+AUTO_RESPONSE_SOURCES = ("mentions", "timeline")  # `[auto_response] source`
+AUTO_RESPONSE_POSTS = (5, 100)  # `[auto_response] posts`: the X timeline endpoint's page size
 X_LIMITS = {
     "free": 280,
     "pro": 4000,
@@ -196,6 +200,15 @@ image = false                      # true: the LLM also writes an image prompt; 
 # topics = ["trading", "derivatives strategies", "artificial intelligence and machine learning"]  # preferred topics
 # candidates = 30                       # recent papers ranked per search (5-100)
 # summary_chars = 4000                  # target length of the paper summary (500-20000)
+
+[auto_response]                         # `mediaguru auto_response`: answers the comments that @mention the account
+# source = "mentions"                   # "mentions" (the account's mentions) or "timeline" (replies under its latest posts)
+# interval = 600                        # seconds between two cycles, i.e. the wait when no comment is left (above 0)
+# gap = 60                              # seconds between two replies of one cycle (0 or more)
+# jitter = 30                           # up to this many random seconds added to gap (0 or more)
+# max_depth = 3                         # most replies sent in one conversation; a thread at the limit is skipped (1 or more)
+# posts = 50                            # latest posts the "timeline" source reads (5-100)
+# min_followers = 0                     # answer only authors with this many followers (0: never read a profile)
 """  # noqa: E501
 
 
@@ -205,6 +218,30 @@ class Credentials:
 
     client_id: str
     client_secret: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class AutoResponseConfig:
+    """The ``[auto_response]`` table: how ``mediaguru auto_response`` finds and answers comments on the account's posts.
+
+    Attributes:
+        source: Where the comments come from: ``"mentions"`` (the account's mentions) or ``"timeline"`` (the replies
+            under its latest posts).
+        interval: Seconds between two cycles (the wait when no comment is left).
+        gap: Seconds to wait between two replies sent in one cycle.
+        jitter: Upper bound, in seconds, of the random time added to ``gap``.
+        max_depth: Most replies sent in one conversation; a conversation at the limit is skipped.
+        posts: Latest posts the ``"timeline"`` source reads (5-100).
+        min_followers: Smallest follower count an author needs to be answered (0: never read the author's profile).
+    """
+
+    source: str = "mentions"
+    interval: float = 600.0
+    gap: float = 60.0
+    jitter: float = 30.0
+    max_depth: int = 3
+    posts: int = 50
+    min_followers: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +284,7 @@ class Settings:
         arxiv_topics: Topics the pipeline prefers when choosing an article (``[arxiv] topics``).
         arxiv_candidates: Recent articles fetched and ranked per search (``[arxiv] candidates``).
         arxiv_summary_chars: Target length of the article summary (``[arxiv] summary_chars``).
+        auto_response: The ``[auto_response]`` table (see :class:`AutoResponseConfig`).
         env: Environment used for secrets and token overrides (injectable in tests).
     """
 
@@ -281,6 +319,7 @@ class Settings:
     arxiv_topics: tuple[str, ...] = ARXIV_TOPICS
     arxiv_candidates: int = 30
     arxiv_summary_chars: int = 4000
+    auto_response: AutoResponseConfig = field(default_factory=AutoResponseConfig)
     env: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False, compare=False)
 
     @property
@@ -444,6 +483,42 @@ def _flag(table: dict[str, Any], key: str) -> bool:
     return value
 
 
+def _auto_response(raw: Any) -> AutoResponseConfig:
+    """Validate the ``[auto_response]`` table (defaults for the missing keys)."""
+    if not isinstance(raw, dict):
+        raise ConfigError("[auto_response] must be a table")
+    defaults = AutoResponseConfig()
+    source = raw.get("source", defaults.source)
+    if source not in AUTO_RESPONSE_SOURCES:
+        raise ConfigError(f"[auto_response] source must be one of {AUTO_RESPONSE_SOURCES}, got {source!r}")
+
+    def integer(key: str, low: int, high: int = sys.maxsize) -> int:
+        value = raw.get(key, getattr(defaults, key))
+        if not (isinstance(value, int) and not isinstance(value, bool) and low <= value <= high):
+            span = f"from {low} to {high}" if high < sys.maxsize else f"of at least {low}"
+            raise ConfigError(f"[auto_response] {key} must be an integer {span}")
+        return value
+
+    def seconds(key: str, *, positive: bool = False) -> float:
+        value = raw.get(key, getattr(defaults, key))
+        number = float(value) if isinstance(value, int | float) and not isinstance(value, bool) else math.nan
+        if not (math.isfinite(number) and (number > 0 if positive else number >= 0)):
+            raise ConfigError(
+                f"[auto_response] {key} must be a number of seconds {'above' if positive else 'of at least'} 0"
+            )
+        return number
+
+    return AutoResponseConfig(
+        source=source,
+        interval=seconds("interval", positive=True),
+        gap=seconds("gap"),
+        jitter=seconds("jitter"),
+        max_depth=integer("max_depth", 1),
+        posts=integer("posts", *AUTO_RESPONSE_POSTS),
+        min_followers=integer("min_followers", 0),
+    )
+
+
 def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Settings:
     """Map the parsed TOML onto ``Settings``, validating types."""
     server, http = raw.get("server", {}), raw.get("http", {})
@@ -521,5 +596,6 @@ def _build(raw: dict[str, Any], env: Mapping[str, str], default_dir: Path) -> Se
         arxiv_topics=topics,
         arxiv_candidates=candidates,
         arxiv_summary_chars=summary_chars,
+        auto_response=_auto_response(raw.get("auto_response", {})),
         env=env,
     )

@@ -12,6 +12,7 @@ import dataclasses
 import logging
 import re
 import unicodedata
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -22,6 +23,21 @@ from mediaguru.http import send
 from mediaguru.models import Media, Post, PostResult
 from mediaguru.oauth import new_state, pkce_pair
 from mediaguru.platforms.base import AuthRequest, Platform
+from mediaguru.platforms.x_read import (
+    FIELDS_PARAM,
+    MAX_IDS,
+    MENTIONS_RANGE,
+    POST_FIELDS,
+    SEARCH_RANGE,
+    USER_FIELDS,
+    XPage,
+    XPost,
+    XUser,
+    clamp,
+    parse_page,
+    parse_posts,
+    parse_user,
+)
 from mediaguru.tokens import Token
 
 logger = logging.getLogger(__name__)
@@ -163,6 +179,24 @@ def _data(resp: httpx.Response) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise PlatformError("X returned an unexpected response ('data' is not an object)")
     return data
+
+
+def _body(resp: httpx.Response) -> dict[str, Any]:
+    """The JSON object of a response, or a secret-free ``PlatformError``."""
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise PlatformError("X returned a response that is not JSON") from exc
+    if not isinstance(body, dict):
+        raise PlatformError("X returned an unexpected response (not a JSON object)")
+    return body
+
+
+def _valid_id(value: str) -> str:
+    """``value`` when it is a numeric X id, else a ``PlatformError`` (before any request is built)."""
+    if not _ID_RE.match(value):
+        raise PlatformError(f"invalid X id {value!r}")
+    return value
 
 
 def _friendly(exc: PlatformError) -> PlatformError:
@@ -410,6 +444,114 @@ class XPlatform(Platform):
         resp = await self._send(http, "DELETE", f"{TWEETS_URL}/{post_id}", token)
         if _data(resp).get("deleted") is not True:
             raise PlatformError("X did not confirm the deletion")
+
+    # -- reads (parsing lives in ``x_read``; ``tweet.fields`` only, never ``expansions``: each expansion is billed)
+
+    async def mentions(
+        self, http: httpx.AsyncClient, token: Token, user_id: str, *,
+        since_id: str | None = None, max_results: int = 100, pagination_token: str | None = None,
+    ) -> XPage:  # fmt: skip
+        """One page of the posts that mention ``user_id``, newest first.
+
+        Args:
+            http: Shared async client.
+            token: Valid token.
+            user_id: Numeric id of the mentioned account.
+            since_id: Only posts newer than this id.
+            max_results: Page size, clamped to 5-100.
+            pagination_token: ``next_token`` of the previous page.
+
+        Returns:
+            The page.
+        """
+        params: dict[str, Any] = {FIELDS_PARAM: POST_FIELDS, "max_results": clamp(max_results, MENTIONS_RANGE)}
+        if since_id:
+            params["since_id"] = _valid_id(since_id)
+        if pagination_token:
+            params["pagination_token"] = pagination_token
+        return await self._page(http, token, f"/users/{_valid_id(user_id)}/mentions", params)
+
+    async def user_posts(self, http: httpx.AsyncClient, token: Token, user_id: str, *, max_results: int = 50) -> XPage:
+        """The latest original posts of ``user_id`` (no retweets, no replies).
+
+        Args:
+            http: Shared async client.
+            token: Valid token.
+            user_id: Numeric account id.
+            max_results: Page size, clamped to 5-100.
+
+        Returns:
+            The page.
+        """
+        params = {
+            FIELDS_PARAM: POST_FIELDS,
+            "max_results": clamp(max_results, MENTIONS_RANGE),
+            "exclude": "retweets,replies",
+        }
+        return await self._page(http, token, f"/users/{_valid_id(user_id)}/tweets", params)
+
+    async def search_conversation(
+        self, http: httpx.AsyncClient, token: Token, conversation_id: str, *, max_results: int = 100
+    ) -> XPage:
+        """Posts of one conversation from the last 7 days (search recent).
+
+        Args:
+            http: Shared async client.
+            token: Valid token.
+            conversation_id: Id of the root post.
+            max_results: Page size, clamped to 10-100.
+
+        Returns:
+            The page.
+        """
+        params = {
+            "query": f"conversation_id:{_valid_id(conversation_id)}",
+            FIELDS_PARAM: POST_FIELDS,
+            "max_results": clamp(max_results, SEARCH_RANGE),
+        }
+        return await self._page(http, token, "/tweets/search/recent", params)
+
+    async def get_posts(self, http: httpx.AsyncClient, token: Token, ids: Sequence[str]) -> tuple[XPost, ...]:
+        """Look posts up by id (deleted or hidden ones are simply missing from the result).
+
+        Args:
+            http: Shared async client.
+            token: Valid token.
+            ids: Numeric post ids; no request is made for an empty sequence.
+
+        Returns:
+            The posts X returned.
+
+        Raises:
+            ValueError: More than 100 ids.
+        """
+        if len(ids) > MAX_IDS:
+            raise ValueError(f"at most {MAX_IDS} ids per lookup (got {len(ids)})")  # noqa: TRY003
+        if not ids:
+            return ()
+        params = {"ids": ",".join(_valid_id(i) for i in ids), FIELDS_PARAM: POST_FIELDS}
+        resp = await self._send(http, "GET", f"{API}/2/tweets", token, params=params)
+        return parse_posts(_body(resp))
+
+    async def user_by_id(self, http: httpx.AsyncClient, token: Token, user_id: str) -> XUser:
+        """Read one profile (id, username, follower count).
+
+        Args:
+            http: Shared async client.
+            token: Valid token.
+            user_id: Numeric account id.
+
+        Returns:
+            The user.
+        """
+        params = {"user.fields": USER_FIELDS}
+        resp = await self._send(http, "GET", f"{API}/2/users/{_valid_id(user_id)}", token, params=params)
+        return parse_user(_body(resp))
+
+    async def _page(self, http: httpx.AsyncClient, token: Token, path: str, params: dict[str, Any]) -> XPage:
+        """GET ``path`` and parse a page of posts."""
+        resp = await self._send(http, "GET", f"{API}/2{path}", token, params=params)
+        return parse_page(_body(resp))
 
     # -- internals ---------------------------------------------------------------------------------------------
 

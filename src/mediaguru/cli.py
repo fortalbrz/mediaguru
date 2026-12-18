@@ -20,9 +20,12 @@ import time
 from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 import typer
 from rich import box
@@ -83,7 +86,7 @@ app = typer.Typer(
     help=(
         "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts"
         " and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts"
-        " saved by /schedule or scheduler."
+        " saved by /schedule or scheduler; auto_response answers the comments on the account's X posts."
     ),
 )
 schedule_app = typer.Typer(
@@ -1458,6 +1461,20 @@ def _run_init(ctx: typer.Context, env_file: Path, *, dry_run: bool) -> None:  # 
 # ---------------------------------------------------------------------- auth
 
 
+def _tunnel_hint(redirect: str) -> str | None:
+    """The ``ssh -L`` command that lets a browser elsewhere reach the local callback, or ``None`` if not local."""
+    from mediaguru.oauth import LOOPBACK  # noqa: PLC0415
+
+    uri = urlsplit(redirect)
+    try:
+        port = uri.port or 80
+    except ValueError:
+        return None
+    if uri.scheme != "http" or (uri.hostname or "").lower() not in LOOPBACK:
+        return None
+    return f"ssh -L {port}:127.0.0.1:{port} USER@THIS_SERVER"
+
+
 def _on_url_kwargs(settings: Settings, platform: str) -> dict[str, Any]:
     """Callback printing the redirect URI and authorize URL (when ``run_local_auth`` supports it)."""
     redirect = settings.redirect_uri(platform)
@@ -1465,6 +1482,11 @@ def _on_url_kwargs(settings: Settings, platform: str) -> dict[str, Any]:
     def on_url(url: str) -> None:
         err.print(f"Register this redirect URI in the developer console: {redirect}", soft_wrap=True)
         err.print(f"Authorize at: {url}", soft_wrap=True)
+        if tunnel := _tunnel_hint(redirect):
+            err.print(
+                f"No browser on this machine? Open the URL on another one, connected with: {escape(tunnel)}",
+                soft_wrap=True,
+            )
 
     from mediaguru.oauth import run_local_auth  # noqa: PLC0415
 
@@ -1980,6 +2002,131 @@ def run_scheduler(
         asyncio.run(run_forever(mg, store, interval=CHECK_SECONDS, on_round=show))
     except KeyboardInterrupt:
         out.print("stopped")
+
+
+class AutoSource(StrEnum):
+    """Where ``auto_response`` finds comments (the choices of ``--source``)."""
+
+    MENTIONS = "mentions"
+    TIMELINE = "timeline"
+
+
+def _show_outcome(outcome: Any) -> None:
+    """Print one line for a comment ``auto_response`` handled (X and LLM text: plain text, no markup, no controls)."""
+    from mediaguru.pipelines.auto_reply import printable as _printable  # noqa: PLC0415
+
+    status = outcome.status
+    line = Text(
+        f"{status} {_printable(outcome.comment.id)}",
+        style={"replied": "green", "skipped": "yellow", "failed": "red"}.get(status, "cyan"),
+    )
+    if status in {"skipped", "failed"}:
+        line.append(f": {_printable(outcome.reason or 'no reason')}")
+    elif outcome.reply:
+        line.append(f": {_printable(outcome.reply)}", style="default")
+    out.print(line, soft_wrap=True)
+
+
+def _apply_since_id(cursor: Any, cursor_file: Path, since_id: str | None, *, dry: bool) -> None:
+    """``--since-id``: move the mentions cursor to it (a dry run only says it is ignored); a rewind is announced."""
+    from mediaguru.pipelines.auto_state import write_json_atomic  # noqa: PLC0415
+
+    if since_id is None:
+        return
+    if dry:
+        err.print(
+            Text("note: --since-id is ignored with --dry (a dry run writes nothing)", style="yellow"), soft_wrap=True
+        )
+        return
+    stored = cursor.get()
+    if stored is not None and int(since_id) < int(stored):
+        err.print(
+            Text(
+                f"note: rewinding the cursor from {stored} to {since_id}:"
+                f" comments never recorded after {since_id} will be answered",
+                style="yellow",
+            ),
+            soft_wrap=True,
+        )
+    write_json_atomic(cursor_file, {"since_id": since_id})
+
+
+def _run_auto_response(
+    mg: MediaGuru, stores: tuple[Any, Any, Any], options: Any, *, once: bool, interval: float
+) -> None:
+    """Run one ``auto_response`` cycle (``--once``, exit code 1 when a reply failed) or the loop."""
+    from mediaguru.pipelines.auto_response import run_cycle, run_forever  # noqa: PLC0415
+
+    state, cursor, users = stores
+    if once:
+        done = asyncio.run(run_cycle(mg, state, cursor, users, options, on_outcome=_show_outcome))
+        _exit_for(not any(o.status == "failed" for o in done))
+        return
+    out.print(f"checking every {interval / 60:g} minutes (Ctrl+C stops)")
+    asyncio.run(run_forever(mg, state, cursor, users, options, on_outcome=_show_outcome))
+
+
+@app.command("auto_response")
+@_guard
+def auto_response(
+    ctx: typer.Context,
+    *,
+    source: Annotated[
+        AutoSource | None, typer.Option("--source", help="Where comments come from (default: settings).")
+    ] = None,
+    dry: Annotated[bool, typer.Option("--dry", help="Show the replies only: send and write nothing.")] = False,
+    once: Annotated[bool, typer.Option("--once", help="Run one cycle and exit (1 if a reply failed).")] = False,
+    max_depth: Annotated[int | None, typer.Option("--max-depth", min=1, help="Most replies per conversation.")] = None,
+    since_id: Annotated[
+        str | None,
+        typer.Option("--since-id", help="Start after this post id (mentions source only; ignored with --dry)."),
+    ] = None,
+) -> None:
+    """Answer the comments on the account's X posts, one reply at a time, unattended (the replies are public)."""
+    from mediaguru.pipelines.auto_response import Options, preflight  # noqa: PLC0415
+    from mediaguru.pipelines.auto_sources import make_source  # noqa: PLC0415
+    from mediaguru.pipelines.auto_state import (  # noqa: PLC0415
+        MIN_POST_ID,
+        AutoState,
+        CursorStore,
+        UserCache,
+        hold_instance_lock,
+        lock_path_for,
+    )
+
+    if since_id is not None and not re.fullmatch(r"[0-9]+", since_id):
+        raise ValidationError("--since-id must be a post id (digits only)")  # noqa: EM101, TRY003
+    if since_id is not None and int(since_id) < MIN_POST_ID:
+        raise ValidationError(f"--since-id must be a post id: X ids are at least {MIN_POST_ID}")  # noqa: EM102, TRY003
+    settings = _settings(ctx)
+    cfg = settings.auto_response
+    source_name = source.value if source else cfg.source
+    if since_id is not None and source_name != "mentions":
+        raise ValidationError("--since-id only applies to --source mentions (it moves the mentions cursor)")  # noqa: EM101, TRY003
+    mg = _mg(ctx, settings)
+    persist = not dry
+    # one process per data folder; a dry run writes nothing, so it needs no lock
+    with hold_instance_lock(lock_path_for(settings.data_dir)) if persist else nullcontext():
+        state = AutoState.open(settings.data_dir, persist=persist)
+        cursor_file = settings.data_dir / "x_mentions_cursor.json"
+        cursor = CursorStore(cursor_file, persist=persist)
+        users = UserCache(settings.data_dir / "x_users.json", persist=persist)
+        options = Options(
+            source=make_source(source_name, cfg.posts, preview=dry),
+            max_depth=max_depth or cfg.max_depth,
+            gap=cfg.gap,
+            jitter=cfg.jitter,
+            interval=cfg.interval,
+            min_followers=cfg.min_followers,
+            dry=dry,
+        )
+        try:
+            # a missing LLM or token would otherwise fail every comment: stop here instead
+            asyncio.run(preflight(mg, state, options))
+            _apply_since_id(cursor, cursor_file, since_id, dry=dry)
+            _run_auto_response(mg, (state, cursor, users), options, once=once, interval=cfg.interval)
+        except KeyboardInterrupt:
+            out.print("stopped")
 
 
 REVIEW_STYLES = {"ok": "green", "fixed": "cyan", "would fix": "cyan", "unchanged": "yellow", "error": "red"}

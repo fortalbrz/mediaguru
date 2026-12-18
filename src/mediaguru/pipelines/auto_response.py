@@ -228,7 +228,7 @@ class _Cycle:
         state.truncated_polls = 0
         empty_bootstrap = since is None and not fetched.posts and fetched.newest_id is None
         if empty_bootstrap and isinstance(self.options.source, MentionsSource):
-            # lossless margin: this poll found no mention, so everything newer than the seed is still ahead
+            # an hour back: a local clock ahead of X's must not hide the first mentions (lossless: this poll found none)
             return str(max(int(snowflake_at(started - SEED_MARGIN)), MIN_POST_ID))
         return fetched.newest_id
 
@@ -412,7 +412,7 @@ async def preflight(
     Raises:
         ConfigError: The LLM cannot be set up (``mediaguru[llm]`` missing, no usable provider).
         AuthError: X is not authorized or the token cannot be refreshed.
-    """  # noqa: DOC502
+    """  # noqa: E501
     (chat_factory or drafting.default_chat)(mg.settings)
 
     async def op(_p: Platform, _http: httpx.AsyncClient, _token: Token) -> None:  # ruff: ignore[unused-async]
@@ -457,9 +457,10 @@ async def run_cycle(  # noqa: PLR0913
     Raises:
         ConfigError: Another ``auto_response`` runs on this data folder, or a real run has a state that does not
             persist.
-    """  # noqa: DOC502
+    """  # noqa: E501
     with _guard(state, options):
-        return await _cycle(mg, state, cursor, users, options, chat_factory, sleep, rng, on_outcome, now)
+        return await _cycle(mg, state, cursor, users, options,
+            chat_factory, sleep, rng, on_outcome, now)
 
 
 async def _cycle(  # noqa: PLR0913
@@ -478,7 +479,7 @@ async def _cycle(  # noqa: PLR0913
     rng = rng or random.Random()  # noqa: S311  (jitter, not security related)
     recovered = state.recover_unknown()
     if recovered:
-        logger.warning("comments %s were being sent when the last run stopped: not sent again", ", ".join(recovered))
+        logger.warning("comments %s were being sent when the last run stopped: not sent again", ", ".join(recovered))  # noqa: E501
         _save(state, options)
     me_id, username = await _resolve_me(mg, state, options)
     cycle = _Cycle(mg, state, cursor, users, options, chat_factory, me_id, username, now)
@@ -490,7 +491,7 @@ async def _cycle(  # noqa: PLR0913
             continue
         outcomes.append(outcome)
         _notify(on_outcome, outcome)
-        if outcome.status != "skipped" and not options.dry and state.next_pending(cycle.deferred) is not None:
+        if outcome.status != "skipped" and not options.dry and state.next_pending(cycle.deferred) is not None:  # noqa: E501
             await sleep(options.gap + rng.uniform(0, options.jitter))
     logger.info(
         "auto_response cycle: %d replied, %d skipped, %d failed, %d dry",
@@ -532,9 +533,9 @@ async def run_forever(  # noqa: PLR0913
         on_round: Called with the outcomes of each round.
 
     Raises:
-        ConfigError: Another ``auto_response`` runs on this data folder, or a real run has a state that does not
-            persist (checked once, before the first round).
-    """  # noqa: DOC502
+        ConfigError: Another ``auto_response`` runs on this data folder, or a real run 
+            has a state that does not persist (checked once, before the first round).
+    """
     with _guard(state, options):
         await _loop(mg, state, cursor, users, options, chat_factory, sleep, rng, on_outcome, rounds, on_round)
 

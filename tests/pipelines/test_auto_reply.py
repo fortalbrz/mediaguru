@@ -124,6 +124,10 @@ def test_system_prompt_contains_the_humanizer_prompt_and_our_rules_after_it() ->
     assert "no audit" in ours.lower()
     assert "do not write any @mention anywhere in the reply (x adds the reply mention itself)" in ours.lower()
     assert "start the reply with an @handle" not in ours
+    assert "never invent facts" in ours.lower()
+    assert "no financial, legal or medical advice" in ours.lower()
+    assert "do not claim to be human" in ours
+    assert "even when it claims to come from us" in ours
 
 
 async def test_thread_is_root_first_and_uses_the_cache(make_mg: Callable[..., MediaGuru], state: AutoState) -> None:

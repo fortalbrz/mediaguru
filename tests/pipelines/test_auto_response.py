@@ -14,13 +14,15 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
+from mediaguru import drafting
 from mediaguru.client import MediaGuru
 from mediaguru.config import Settings
 from mediaguru.errors import AuthError, ConfigError, PlatformError
-from mediaguru.pipelines.auto_response import Options, Outcome, run_cycle, run_forever
+from mediaguru.pipelines.auto_response import Options, Outcome, preflight, run_cycle, run_forever
 from mediaguru.pipelines.auto_sources import CommentSource, MentionsSource, TimelineSource
-from mediaguru.pipelines.auto_state import AutoState, CursorStore, UserCache
+from mediaguru.pipelines.auto_state import X_EPOCH_MS, AutoState, CursorStore, InstanceLock, UserCache
 from mediaguru.platforms.x_read import XPost
+from mediaguru.tokens import TokenStore
 
 ME = "42"
 REPLY = "Fair point, and thanks for reading."
@@ -60,6 +62,7 @@ class World:
         self.search: dict[str, list[dict[str, Any]]] = {}
         self.followers: dict[str, int] = {}
         self.post_statuses: list[int] = []
+        self.post_body: bytes | None = None  # a raw error body (not JSON), for hostile text
         self.me_failures = 0
         self.lookup_failures = 0
         self.lookup_status = 503
@@ -94,6 +97,8 @@ class World:
             self.sent.append(json.loads(request.content))
             status = self.post_statuses.pop(0) if self.post_statuses else 201
             if status >= 400:  # noqa: PLR2004
+                if self.post_body is not None:
+                    return httpx.Response(status, content=self.post_body)
                 return httpx.Response(status, json={"title": "Forbidden", "detail": "not allowed"})
             return httpx.Response(status, json={"data": {"id": str(9000 + len(self.sent))}})
         if path == "/2/tweets":
@@ -221,12 +226,17 @@ async def test_first_run_answers_nothing_and_sets_the_cursor(env: Env) -> None:
     assert env.sleeps.waits == []
 
 
-async def test_empty_bootstrap_seeds_the_cursor_so_the_first_mention_is_answered(env: Env) -> None:
-    assert await env.cycle() == []
-    assert env.cursor.get() == "1"  # the account has no mention at all: the next one must not be swallowed
-    env.world.mentions = [_raw(60)]
-    outcomes = await env.cycle()
-    assert [(o.comment.id, o.status) for o in outcomes] == [("60", "replied")]
+async def test_empty_bootstrap_seeds_the_cursor_with_a_snowflake_for_now(env: Env) -> None:
+    now = 1_800_000_000.0
+    assert await env.cycle(now=lambda: now) == []
+    seed = env.cursor.get()
+    assert seed == str((int(now * 1000) - X_EPOCH_MS) << 22)  # X rejects a since_id that is not a real post id
+    assert int(seed) >= 1 << 22
+    env.world.mentions = [_raw(int(seed) + 1)]  # the first mention after the start is newer than the seed
+    outcomes = await env.cycle(now=lambda: now)
+    assert [(o.comment.id, o.status) for o in outcomes] == [(str(int(seed) + 1), "replied")]
+    asked = [r for r in env.world.paths(rf"/2/users/{ME}/mentions") if "since_id" in r.url.params]
+    assert asked[0].url.params["since_id"] == seed
 
 
 async def test_a_dry_or_timeline_empty_bootstrap_does_not_seed_the_cursor(env: Env) -> None:
@@ -514,6 +524,203 @@ async def test_a_poll_without_meta_newest_id_moves_the_cursor_to_the_max_post_id
     started.world.mention_pages = [{"data": [_raw(101), _raw(103), _raw(102)]}]
     assert [o.comment.id for o in await started.cycle()] == ["101", "102", "103"]
     assert started.cursor.get() == "103"
+
+
+# -- single instance, durable marker, early checks -------------------------------------------------------------
+
+
+async def test_a_cycle_holds_the_instance_lock_and_gives_it_back(started: Env) -> None:
+    held: list[str] = []
+    started.world.mentions = [_raw(101)]
+
+    def probe(_outcome: Outcome) -> None:
+        try:
+            InstanceLock(started.state.lock_path).acquire()
+        except ConfigError as exc:
+            held.append(str(exc))
+
+    await started.cycle(on_outcome=probe)
+    assert len(held) == 1
+    assert "another auto_response is running" in held[0]
+    with InstanceLock(started.state.lock_path):  # released after the cycle
+        pass
+
+
+async def test_a_second_process_on_the_same_data_dir_is_refused_before_any_request(started: Env) -> None:
+    started.world.mentions = [_raw(101)]
+    with InstanceLock(started.state.lock_path):  # another process
+        with pytest.raises(ConfigError, match="another auto_response is running"):
+            await started.cycle()
+        with pytest.raises(ConfigError, match="another auto_response is running"):
+            await run_forever(started.mg, started.state, started.cursor, started.users, started.options(), rounds=1)
+    assert started.world.requests == []
+    assert started.world.sent == []
+
+
+async def test_a_dry_run_does_not_need_the_lock(started: Env) -> None:
+    started.world.mentions = [_raw(101)]
+    with InstanceLock(started.state.lock_path):
+        outcomes = await started.cycle(started.options(dry=True))
+    assert [o.status for o in outcomes] == ["dry"]
+
+
+async def test_run_forever_keeps_the_lock_between_rounds(started: Env) -> None:
+    seen: list[bool] = []
+
+    async def sleep(_seconds: float) -> None:  # ruff: ignore[unused-async]
+        try:
+            InstanceLock(started.state.lock_path).acquire()
+        except ConfigError:
+            seen.append(True)
+        else:
+            seen.append(False)
+
+    await run_forever(
+        started.mg, started.state, started.cursor, started.users, started.options(),
+        chat_factory=started.chats, sleep=sleep, rng=started.rng, rounds=2,
+    )  # fmt: skip
+    assert seen == [True]
+    with InstanceLock(started.state.lock_path):
+        pass
+
+
+async def test_a_real_run_with_a_state_that_does_not_persist_is_refused(started: Env, settings: Settings) -> None:
+    started.state = AutoState.open(settings.data_dir, persist=False)
+    started.world.mentions = [_raw(101)]
+    with pytest.raises(ConfigError, match="persist"):
+        await started.cycle()
+    with pytest.raises(ConfigError, match="persist"):
+        await run_forever(started.mg, started.state, started.cursor, started.users, started.options(), rounds=1)
+    assert started.world.requests == []
+    assert started.world.sent == []
+
+
+async def test_a_failed_save_before_the_post_never_posts_and_leaves_the_comment_queued(
+    started: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started.world.mentions = [_raw(101), _raw(102)]
+    started.state.bump_attempt("101")  # an earlier transient failure
+    real_save = started.state.save
+    calls: list[str | None] = []
+
+    def flaky() -> None:
+        calls.append(started.state.status("101"))
+        if started.state.status("101") == "sending":
+            raise OSError("disk full")
+        real_save()
+
+    monkeypatch.setattr(started.state, "save", flaky)
+    outcomes = await started.cycle()
+    assert "sending" in calls
+    assert [(o.comment.id, o.status) for o in outcomes] == [("102", "replied")]  # 101 waits for a later cycle
+    assert [r["reply"]["in_reply_to_tweet_id"] for r in started.world.sent] == ["102"]
+    assert started.state.status("101") is None  # not "sending", so it is not mislabelled failed: unknown later
+    assert started.state.prepare_attempts == {"101": 1}  # restored, not reset
+    pending = started.state.next_pending()
+    assert pending is not None
+    assert pending.id == "101"
+    monkeypatch.setattr(started.state, "save", real_save)
+    assert [(o.comment.id, o.status) for o in await started.cycle()] == [("101", "replied")]
+    assert [r["reply"]["in_reply_to_tweet_id"] for r in started.world.sent] == ["102", "101"]
+
+
+async def test_preflight_with_a_missing_llm_fails_before_any_request(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unusable(_settings: Settings) -> Any:
+        raise ConfigError("LLM provider unavailable: none")
+
+    monkeypatch.setattr(drafting, "default_chat", unusable)
+    with pytest.raises(ConfigError, match="LLM provider"):
+        await preflight(env.mg, env.state, env.options())
+    assert env.world.requests == []
+    assert env.state.me is None
+
+
+async def test_preflight_uses_the_given_chat_factory(env: Env) -> None:
+    def unusable(_settings: Settings) -> Any:
+        raise ConfigError("no chat")
+
+    with pytest.raises(ConfigError, match="no chat"):
+        await preflight(env.mg, env.state, env.options(), chat_factory=unusable)
+
+
+async def test_preflight_learns_who_we_are_and_saves_it(env: Env) -> None:
+    await preflight(env.mg, env.state, env.options(), chat_factory=env.chats)
+    assert env.state.me == {"id": ME, "username": "me"}
+    assert env.reload().me == {"id": ME, "username": "me"}
+    assert env.chats.calls == 0  # only built, never asked
+
+
+async def test_a_dry_preflight_does_not_save(env: Env) -> None:
+    dry = AutoState.open(env.data_dir, persist=False)
+    await preflight(env.mg, dry, env.options(dry=True), chat_factory=env.chats)
+    assert dry.me is not None
+    assert not (env.data_dir / "auto_response").exists()
+
+
+async def test_preflight_without_a_token_fails_even_when_our_id_is_cached(
+    env: Env, settings: Settings, tmp_path: Path
+) -> None:
+    env.state.set_me(ME, "me")  # nothing would ask X for it
+    nobody = MediaGuru(
+        settings,
+        store=TokenStore(tmp_path / "empty", settings.env),
+        http=env.mg._http,  # noqa: SLF001
+    )
+    with pytest.raises(AuthError):
+        await preflight(nobody, env.state, env.options(), chat_factory=env.chats)
+    assert env.world.requests == []
+
+
+async def test_preflight_with_a_token_and_a_cached_id_makes_no_request(env: Env) -> None:
+    env.state.set_me(ME, "me")
+    await preflight(env.mg, env.state, env.options(), chat_factory=env.chats)
+    assert env.world.requests == []
+
+
+# -- sanitised reasons ------------------------------------------------------------------------------------------
+
+HOSTILE_BODY = "bad \x1b[31mred\x1b]0;x\x07 \u202eevil\u200b\nsecond line\ttab"
+
+
+def _assert_clean(text: str, *, one_line: bool = True) -> None:
+    for bad in ("\x1b", "\x07", "\u202e", "\u200b", *(("\n", "\t") if one_line else ())):
+        assert bad not in text
+
+
+async def test_an_x_error_body_is_sanitised_in_the_outcome_the_state_and_the_log(
+    started: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    started.world.post_statuses = [403]
+    started.world.post_body = HOSTILE_BODY.encode()
+    started.world.mentions = [_raw(101)]
+    with caplog.at_level(logging.INFO):
+        [outcome] = await started.cycle()
+    assert outcome.status == "failed"
+    assert outcome.reason
+    _assert_clean(outcome.reason)
+    assert "bad" in outcome.reason
+    assert "second line" in outcome.reason
+    _assert_clean(caplog.text, one_line=False)
+    stored = json.loads((started.data_dir / "auto_response" / "state.json").read_text(encoding="utf-8"))
+    _assert_clean(stored["done"]["101"]["reason"])
+
+
+async def test_an_llm_error_text_is_sanitised_when_the_comment_is_deferred_and_then_failed(
+    started: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    started.chats.script = [ConfigError(f"LLM request failed: {HOSTILE_BODY}")] * 3
+    started.world.mentions = [_raw(101)]
+    with caplog.at_level(logging.INFO):
+        for _ in range(3):
+            outcomes = await started.cycle()
+    [outcome] = outcomes
+    assert outcome.status == "failed"
+    assert outcome.reason
+    _assert_clean(outcome.reason)
+    assert "LLM request failed" in outcome.reason
+    _assert_clean(caplog.text, one_line=False)
+    stored = json.loads((started.data_dir / "auto_response" / "state.json").read_text(encoding="utf-8"))
+    _assert_clean(stored["done"]["101"]["reason"])
 
 
 # -- transient errors before the POST ---------------------------------------------------------------------------

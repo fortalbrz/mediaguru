@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 USER_TTL = 30 * 86400  # seconds an author profile is reused
 STATUSES = frozenset({"sending", "replied", "skipped", "failed"})
 UNKNOWN_REASON = "unknown outcome after a crash"
+X_EPOCH_MS = 1288834974657  # 2010-11-04: the origin of X's snowflake ids (milliseconds since the Unix epoch)
+MIN_POST_ID = 1 << 22  # the smallest id that decodes to a time after that origin
 
 
 def write_json_atomic(path: Path, payload: dict[str, object]) -> None:
@@ -147,6 +149,20 @@ def hold_instance_lock(path: Path) -> Generator[None]:
             yield
         finally:
             _HELD.discard(key)
+
+
+def snowflake_at(seconds: float) -> str:
+    """The first post id X could hand out at ``seconds`` (Unix time): the timestamp part of a snowflake id.
+
+    A mentions ``since_id`` must look like a real post id, so an account with no mention starts from this value.
+
+    Args:
+        seconds: Unix time.
+
+    Returns:
+        The id, as a string of digits.
+    """
+    return str((int(seconds * 1000) - X_EPOCH_MS) << 22)
 
 
 def _read_object(path: Path) -> dict[str, Any] | None:
@@ -399,6 +415,11 @@ class AutoState:
         return {str(k): v for k, v in value.items()}
 
     @property
+    def persistent(self) -> bool:
+        """Whether :meth:`save` writes (``False`` for a dry run)."""
+        return self._persist
+
+    @property
     def lock_path(self) -> Path:
         """The single-instance lock file, beside ``state.json`` (see :class:`InstanceLock`)."""
         return self._path.with_name(".lock")
@@ -448,6 +469,20 @@ class AutoState:
             self._queue[post.id] = post
             added += 1
         return added
+
+    def requeue(self, comment: XPost, *, attempts: int = 0) -> None:
+        """Undo ``mark(..., "sending")`` of a comment whose marker could not be saved: it is queued again.
+
+        Args:
+            comment: The comment that was marked ``sending`` (nothing was posted).
+            attempts: Its failed attempts before the marker, restored as they were.
+        """
+        if self.status(comment.id) != "sending":
+            return
+        del self._done[comment.id]
+        self._queue[comment.id] = comment
+        if attempts:
+            self.prepare_attempts[comment.id] = attempts
 
     def next_pending(self, skip: Collection[str] = ()) -> XPost | None:
         """The queued post with the lowest id (the oldest) that is not in ``skip``.

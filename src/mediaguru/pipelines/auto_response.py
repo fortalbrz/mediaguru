@@ -19,6 +19,12 @@ a timeline post whose search looks incomplete keeps its old reply count), so a f
 state forever. After :data:`MAX_TRUNCATED_POLLS` truncated polls the cursor moves anyway and the skipped range is
 logged; after :data:`MAX_SEARCH_ATTEMPTS` incomplete searches of a post its new reply count is accepted.
 
+One process per data folder: a real run takes the OS lock :attr:`~mediaguru.pipelines.auto_state.AutoState.lock_path`
+for the whole of :func:`run_cycle` / :func:`run_forever` (the CLI takes it earlier, for the whole command, and the
+calls then find it held). An SDK caller that opens the state itself should hold
+:func:`~mediaguru.pipelines.auto_state.hold_instance_lock` around ``AutoState.open`` too, or the state it read may be
+stale by the time the lock is taken. A second process gets :class:`~mediaguru.errors.ConfigError`.
+
 A dry run (``Options.dry``) sends nothing, saves nothing, merges no reply count and never waits; the comments it
 shows are remembered in memory only, so one process does not show the same one twice.
 """
@@ -28,14 +34,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
+from mediaguru import drafting
 from mediaguru.errors import ConfigError, MediaGuruError, PlatformError
 from mediaguru.models import Post
-from mediaguru.pipelines.auto_reply import ReplyRejected, build_thread, compose_reply
+from mediaguru.pipelines.auto_reply import ReplyRejected, build_thread, compose_reply, printable
 from mediaguru.pipelines.auto_sources import Fetched, MentionsSource, TimelineSource, eligible
+from mediaguru.pipelines.auto_state import hold_instance_lock, snowflake_at
 
 if TYPE_CHECKING:
     import httpx
@@ -55,7 +65,6 @@ logger = logging.getLogger(__name__)
 MAX_TRUNCATED_POLLS = 3  # consecutive truncated mentions polls before the cursor moves past the unread range
 MAX_SEARCH_ATTEMPTS = 3  # incomplete searches of one timeline post before its new reply count is accepted
 MAX_PREPARE_ATTEMPTS = 3  # tries (one per cycle) to prepare a reply before a transient error fails the comment
-SEED_CURSOR = "1"  # cursor of an account that has no mention yet: the first one that arrives is newer
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +126,11 @@ def _transient(exc: Exception) -> bool:
     return isinstance(exc, _LlmFailed) or (isinstance(exc, MediaGuruError) and getattr(exc, "retryable", False))
 
 
+def _clean(text: str) -> str:
+    """One line of ``text`` without control characters: what may be logged and stored of a text from X or the LLM."""
+    return " ".join(printable(text).split())
+
+
 def _x(platform: Platform) -> XPlatform:
     """The X platform object ``MediaGuru.acall("x", ...)`` hands to an operation."""
     return cast("XPlatform", platform)
@@ -162,6 +176,7 @@ class _Cycle:
     chat_factory: Callable[[Settings], ChatLike] | None
     me_id: str
     username: str
+    now: Callable[[], float] = time.time
     deferred: set[str] = field(default_factory=set)
 
     def save(self) -> None:
@@ -172,6 +187,7 @@ class _Cycle:
         """Poll the source; queue what may be answered, persist it, and only then move the cursor."""
         state, options = self.state, self.options
         since = self.cursor.get()
+        started = self.now()  # before the poll: a mention made after it is newer than a cursor seeded from this time
         fetched = await options.source.fetch(self.mg, state, self.cursor, me_id=self.me_id)
         keep: list[XPost] = []
         for post in fetched.posts:
@@ -181,15 +197,19 @@ class _Cycle:
             else:
                 logger.info("not answering comment %s: %s", post.id, reason)
         state.enqueue(keep)
-        target = self._cursor_target(fetched, since)
+        target = self._cursor_target(fetched, since, started)
         if not options.dry:
             self._merge_counts(fetched)
         self.save()
         if target is not None and not options.dry:
             self.cursor.advance(target)
 
-    def _cursor_target(self, fetched: Fetched, since: str | None) -> str | None:
-        """Where the mentions cursor must move after this poll, or ``None`` to leave it (counts truncated polls)."""
+    def _cursor_target(self, fetched: Fetched, since: str | None, started: float) -> str | None:
+        """Where the mentions cursor must move after this poll, or ``None`` to leave it (counts truncated polls).
+
+        An account without any mention starts from a synthetic snowflake id for ``started`` (X refuses a
+        ``since_id`` that is not a post id), so the first mention that arrives is newer.
+        """
         state = self.state
         if fetched.truncated:
             state.truncated_polls += 1
@@ -207,7 +227,7 @@ class _Cycle:
         state.truncated_polls = 0
         empty_bootstrap = since is None and not fetched.posts and fetched.newest_id is None
         if empty_bootstrap and isinstance(self.options.source, MentionsSource):
-            return SEED_CURSOR
+            return snowflake_at(started)
         return fetched.newest_id
 
     def _merge_counts(self, fetched: Fetched) -> None:
@@ -281,10 +301,22 @@ class _Cycle:
 
         return await self.mg.acall("x", op)
 
-    async def _send(self, comment: XPost, text: str) -> Outcome:
-        """Post the reply. The ``sending`` marker is on disk first: a crash after the POST never sends it twice."""
-        self.state.mark(comment.id, "sending")
-        self.save()
+    async def _send(self, comment: XPost, text: str) -> Outcome | None:
+        """Post the reply. The ``sending`` marker is on disk first: a crash after the POST never sends it twice.
+
+        Returns:
+            The outcome, or ``None`` when the marker could not be saved: nothing was posted and the comment stays
+            queued for a later cycle.
+        """
+        attempts = self.state.prepare_attempts.get(comment.id, 0)
+        self.state.mark(comment.id, "sending", conversation_id=comment.conversation_id)
+        try:
+            self.save()
+        except Exception as exc:  # noqa: BLE001  (without a durable marker nothing may be posted)
+            self.state.requeue(comment, attempts=attempts)
+            self.deferred.add(comment.id)
+            logger.warning("comment %s deferred: the state could not be saved before posting: %s", comment.id, exc)
+            return None
         try:
             report = await self.mg.apost(Post(text, reply_to=comment.id), to=["x"])
         except Exception as exc:  # noqa: BLE001  (a reply that raised may or may not be public: never retried)
@@ -305,7 +337,9 @@ class _Cycle:
             return self._fail(comment, str(error))
         self.deferred.add(comment.id)
         self.save()
-        logger.warning("comment %s deferred (attempt %d of %d): %s", comment.id, attempts, MAX_PREPARE_ATTEMPTS, error)
+        logger.warning(
+            "comment %s deferred (attempt %d of %d): %s", comment.id, attempts, MAX_PREPARE_ATTEMPTS, _clean(str(error))
+        )
         return None
 
     def _skip(self, comment: XPost, reason: str) -> Outcome:
@@ -316,9 +350,12 @@ class _Cycle:
         return Outcome(comment, "skipped", reason=reason)
 
     def _fail(self, comment: XPost, error: Exception | str, *, reply: str | None = None) -> Outcome:
-        """Record ``comment`` as failed (``error`` is an exception or a message already free of secrets)."""
+        """Record ``comment`` as failed (``error`` is an exception or a message already free of secrets).
+
+        The reason is one line without control characters, wherever it is logged, stored or shown.
+        """
         if isinstance(error, MediaGuruError | str):
-            reason = str(error)
+            reason = _clean(str(error))  # X error bodies and LLM errors are untrusted text
             logger.warning("comment %s failed: %s", comment.id, reason)
         else:
             reason = f"unexpected {type(error).__name__}"
@@ -338,6 +375,51 @@ def _notify(on_outcome: Callable[[Outcome], None] | None, outcome: Outcome) -> N
         logger.exception("on_outcome callback failed")
 
 
+def _guard(state: AutoState, options: Options) -> AbstractContextManager[None]:
+    """What a run must hold: nothing for a dry run, else the instance lock (and a state that persists).
+
+    Raises:
+        ConfigError: A real run with a state that does not persist: a reply would go out with no durable marker.
+    """
+    if options.dry:
+        return nullcontext()
+    if not state.persistent:
+        raise ConfigError("a real run needs a state that persists (open it with persist=True); use dry for a preview")  # noqa: EM101, TRY003
+    return hold_instance_lock(state.lock_path)
+
+
+async def preflight(
+    mg: MediaGuru,
+    state: AutoState,
+    options: Options,
+    *,
+    chat_factory: Callable[[Settings], ChatLike] | None = None,
+) -> None:
+    """Check once, before the loop, what would otherwise fail every comment: the LLM and the X authorization.
+
+    Builds a chat (and drops it: a chat keeps its history, so every reply gets a new one), asks the client for a
+    valid X token (no request unless it must be refreshed) and learns our account (one request, only when the state
+    does not know it yet; saved unless ``options.dry``).
+
+    Args:
+        mg: The client.
+        state: Queue and outcomes; its ``me`` is filled in.
+        options: Only ``dry`` is read.
+        chat_factory: Builds the chat (default :func:`mediaguru.drafting.default_chat`).
+
+    Raises:
+        ConfigError: The LLM cannot be set up (``mediaguru[llm]`` missing, no usable provider).
+        AuthError: X is not authorized or the token cannot be refreshed.
+    """  # noqa: DOC502
+    (chat_factory or drafting.default_chat)(mg.settings)
+
+    async def op(_p: Platform, _http: httpx.AsyncClient, _token: Token) -> None:  # ruff: ignore[unused-async]
+        return None
+
+    await mg.acall("x", op)
+    await _resolve_me(mg, state, options)
+
+
 async def run_cycle(  # noqa: PLR0913
     mg: MediaGuru,
     state: AutoState,
@@ -349,8 +431,11 @@ async def run_cycle(  # noqa: PLR0913
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     rng: random.Random | None = None,
     on_outcome: Callable[[Outcome], None] | None = None,
+    now: Callable[[], float] = time.time,
 ) -> list[Outcome]:
     """Discover new comments and answer the queue, oldest first.
+
+    A real run holds the instance lock for the cycle (unless the caller already holds it).
 
     Args:
         mg: The client.
@@ -362,17 +447,39 @@ async def run_cycle(  # noqa: PLR0913
         sleep: Awaitable sleep between two replies; replaced in tests.
         rng: Random source of the jitter.
         on_outcome: Called with each outcome as soon as it exists.
+        now: Clock in seconds (seeds the cursor of an account without mentions); replaced in tests.
 
     Returns:
         One outcome per comment processed, in the order they were processed.
-    """
+
+    Raises:
+        ConfigError: Another ``auto_response`` runs on this data folder, or a real run has a state that does not
+            persist.
+    """  # noqa: DOC502
+    with _guard(state, options):
+        return await _cycle(mg, state, cursor, users, options, chat_factory, sleep, rng, on_outcome, now)
+
+
+async def _cycle(  # noqa: PLR0913
+    mg: MediaGuru,
+    state: AutoState,
+    cursor: CursorStore,
+    users: UserCache,
+    options: Options,
+    chat_factory: Callable[[Settings], ChatLike] | None,
+    sleep: Callable[[float], Awaitable[None]],
+    rng: random.Random | None,
+    on_outcome: Callable[[Outcome], None] | None,
+    now: Callable[[], float],
+) -> list[Outcome]:
+    """The body of :func:`run_cycle`, with the lock already held."""
     rng = rng or random.Random()  # noqa: S311  (jitter, not security related)
     recovered = state.recover_unknown()
     if recovered:
         logger.warning("comments %s were being sent when the last run stopped: not sent again", ", ".join(recovered))
         _save(state, options)
     me_id, username = await _resolve_me(mg, state, options)
-    cycle = _Cycle(mg, state, cursor, users, options, chat_factory, me_id, username)
+    cycle = _Cycle(mg, state, cursor, users, options, chat_factory, me_id, username, now)
     await cycle.discover()
     outcomes: list[Outcome] = []
     while (comment := state.next_pending(cycle.deferred)) is not None:
@@ -406,7 +513,8 @@ async def run_forever(  # noqa: PLR0913
 ) -> None:
     """Run :func:`run_cycle` every ``options.interval`` seconds until cancelled (or ``rounds`` passes, for tests).
 
-    A round that raises (X down, no token) is logged and the next round runs.
+    A round that raises (X down, no token) is logged and the next round runs. A real run holds the instance lock
+    for the whole loop, the pauses between rounds included.
 
     Args:
         mg: The client.
@@ -420,7 +528,29 @@ async def run_forever(  # noqa: PLR0913
         on_outcome: Called with each outcome as soon as it exists.
         rounds: Stop after this many rounds; ``None`` means never.
         on_round: Called with the outcomes of each round.
-    """
+
+    Raises:
+        ConfigError: Another ``auto_response`` runs on this data folder, or a real run has a state that does not
+            persist (checked once, before the first round).
+    """  # noqa: DOC502
+    with _guard(state, options):
+        await _loop(mg, state, cursor, users, options, chat_factory, sleep, rng, on_outcome, rounds, on_round)
+
+
+async def _loop(  # noqa: PLR0913
+    mg: MediaGuru,
+    state: AutoState,
+    cursor: CursorStore,
+    users: UserCache,
+    options: Options,
+    chat_factory: Callable[[Settings], ChatLike] | None,
+    sleep: Callable[[float], Awaitable[None]],
+    rng: random.Random | None,
+    on_outcome: Callable[[Outcome], None] | None,
+    rounds: int | None,
+    on_round: Callable[[list[Outcome]], None] | None,
+) -> None:
+    """The body of :func:`run_forever`, with the lock already held."""
     done = 0
     while rounds is None or done < rounds:
         try:

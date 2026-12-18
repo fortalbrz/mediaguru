@@ -45,7 +45,7 @@ from mediaguru.errors import ConfigError, MediaGuruError, PlatformError
 from mediaguru.models import Post
 from mediaguru.pipelines.auto_reply import ReplyRejected, build_thread, compose_reply, printable
 from mediaguru.pipelines.auto_sources import Fetched, MentionsSource, TimelineSource, eligible
-from mediaguru.pipelines.auto_state import hold_instance_lock, snowflake_at
+from mediaguru.pipelines.auto_state import MIN_POST_ID, hold_instance_lock, snowflake_at
 
 if TYPE_CHECKING:
     import httpx
@@ -64,6 +64,7 @@ logger = logging.getLogger(__name__)
 
 MAX_TRUNCATED_POLLS = 3  # consecutive truncated mentions polls before the cursor moves past the unread range
 MAX_SEARCH_ATTEMPTS = 3  # incomplete searches of one timeline post before its new reply count is accepted
+SEED_MARGIN = 3600.0  # seconds the first cursor seed lies before the clock: a local clock ahead of X's hides nothing
 MAX_PREPARE_ATTEMPTS = 3  # tries (one per cycle) to prepare a reply before a transient error fails the comment
 
 
@@ -227,7 +228,8 @@ class _Cycle:
         state.truncated_polls = 0
         empty_bootstrap = since is None and not fetched.posts and fetched.newest_id is None
         if empty_bootstrap and isinstance(self.options.source, MentionsSource):
-            return snowflake_at(started)
+            # lossless margin: this poll found no mention, so everything newer than the seed is still ahead
+            return str(max(int(snowflake_at(started - SEED_MARGIN)), MIN_POST_ID))
         return fetched.newest_id
 
     def _merge_counts(self, fetched: Fetched) -> None:

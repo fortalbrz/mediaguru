@@ -177,7 +177,7 @@ Sources: https://docs.x.com/x-api/getting-started/pricing.md, https://docs.x.com
   - Whether the query parameter is `tweet.fields` (used, the v2 name) or `post.fields` (the name some docs pages use).
   - Whether `public_metrics.reply_count` is the field name. The parser reads it defensively (`None` when absent); the timeline source treats `None` as 0.
   - Whether the `text` of a mention keeps the leading `@username`. The code does not depend on it: it removes `@handles` before judging a comment empty and strips them from the start of the model's reply.
-  - The exact shape of an empty result. The code accepts a body without `data` and without `meta.newest_id` (an empty page), and the first poll of an account with no mention seeds the cursor with a synthetic snowflake id for the current time (`(unix_ms - 1288834974657) << 22`), because `since_id=1` is probably rejected (inferred: the docs describe `since_id` as a post id; confirm with the live test). `--since-id` therefore accepts only ids of at least 4194304 (`1 << 22`).
+  - The exact shape of an empty result. The code accepts a body without `data` and without `meta.newest_id` (an empty page), and the first poll of an account with no mention seeds the cursor with a synthetic snowflake id for one hour before now (`(unix_ms - 3600000 - 1288834974657) << 22`; the margin covers a local clock ahead of X's), because `since_id=1` is probably rejected (inferred: the docs describe `since_id` as a post id; confirm with the live test). `--since-id` therefore accepts only ids of at least 4194304 (`1 << 22`).
 
 ---
 

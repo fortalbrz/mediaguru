@@ -67,7 +67,13 @@ _NO_FORMAT = "as plain text only: no labels such as Draft or Final rewrite, no n
 # positive on purpose: it costs one retry.
 _DOMAIN = re.compile(r"[\w-]+(?:[.\u3002][\w-]+)*[.\u3002][a-z]{2,}\b|://|\bhxxps?\b", re.IGNORECASE)
 # The humanizer prompt ends with a "Draft rewrite / audit / Final rewrite / Changes made" report: never public.
-_FORMAT = re.compile(r"^\s*(?:draft|final|changes made|what makes)\b|\*\*", re.IGNORECASE | re.MULTILINE)
+# A line may carry a list number or a heading mark (``1. Draft rewrite``, ``### Final rewrite``, ``- Draft:``).
+_FORMAT = re.compile(
+    r"^[\s#>*\-]*(?:\d+[.)]\s*)?"
+    r"(?:(?:draft|final)\s+(?:rewrite|version)\b|(?:draft|final)\s*:|changes made\b|what makes\b"
+    r"|(?:a\s+)?(?:brief\s+)?summary of changes\b)|\*\*",
+    re.IGNORECASE | re.MULTILINE,
+)
 # bidi controls and zero-width characters (all category ``Cf``) next to the C0/C1 controls
 _INVISIBLE = frozenset([*range(0x200B, 0x2010), *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0xFEFF])
 

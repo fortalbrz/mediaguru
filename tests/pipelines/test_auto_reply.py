@@ -333,6 +333,14 @@ async def test_a_false_positive_such_as_node_js_costs_one_retry_and_can_recover(
         "  draft: ok",
         "Okay.\nFINAL version: ok",
         "That is **really** fair",
+        "1. Draft rewrite\nFair point.",
+        "Fair point.\n\n3. Final rewrite: ok",
+        "### Final rewrite\nFair point.",
+        "2) What makes this sound AI?\n- tone",
+        "Fair point.\n\n4. A brief summary of changes made",
+        "Fair point.\n\nSummary of changes:\n- shorter",
+        "- Draft: ok",
+        "> Final rewrite\nok",
     ],
 )
 async def test_the_humanizer_output_format_is_retried_once_then_rejected(bad: str) -> None:
@@ -356,6 +364,14 @@ async def test_finally_and_drafting_inside_a_sentence_are_not_format_leaks() -> 
     assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == (
         "Finally, a fair point. Drafting it was hard."
     )
+
+
+@pytest.mark.parametrize(
+    "fine", ["Draft your post first, then trim it.", "Final thoughts: fair point.", "2 points here."]
+)
+async def test_ordinary_lines_that_start_like_a_label_are_not_format_leaks(fine: str) -> None:
+    chat = FakeChat([fine])
+    assert await compose_reply(Settings(env={}), _thread(), me_id=ME, chat_factory=_factory(chat)) == fine
 
 
 async def test_format_link_and_mention_share_one_retry() -> None:

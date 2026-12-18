@@ -20,7 +20,7 @@ from mediaguru.config import Settings
 from mediaguru.errors import AuthError, ConfigError, PlatformError
 from mediaguru.pipelines.auto_response import Options, Outcome, preflight, run_cycle, run_forever
 from mediaguru.pipelines.auto_sources import CommentSource, MentionsSource, TimelineSource
-from mediaguru.pipelines.auto_state import X_EPOCH_MS, AutoState, CursorStore, InstanceLock, UserCache
+from mediaguru.pipelines.auto_state import MIN_POST_ID, X_EPOCH_MS, AutoState, CursorStore, InstanceLock, UserCache
 from mediaguru.platforms.x_read import XPost
 from mediaguru.tokens import TokenStore
 
@@ -226,17 +226,24 @@ async def test_first_run_answers_nothing_and_sets_the_cursor(env: Env) -> None:
     assert env.sleeps.waits == []
 
 
-async def test_empty_bootstrap_seeds_the_cursor_with_a_snowflake_for_now(env: Env) -> None:
+async def test_empty_bootstrap_seeds_the_cursor_with_a_snowflake_an_hour_before_now(env: Env) -> None:
     now = 1_800_000_000.0
     assert await env.cycle(now=lambda: now) == []
     seed = env.cursor.get()
-    assert seed == str((int(now * 1000) - X_EPOCH_MS) << 22)  # X rejects a since_id that is not a real post id
+    # X rejects a since_id that is not a real post id; the hour of margin covers a local clock ahead of X's, and
+    # loses nothing: the poll that seeds found no mention at all
+    assert seed == str((int((now - 3600) * 1000) - X_EPOCH_MS) << 22)
     assert int(seed) >= 1 << 22
     env.world.mentions = [_raw(int(seed) + 1)]  # the first mention after the start is newer than the seed
     outcomes = await env.cycle(now=lambda: now)
     assert [(o.comment.id, o.status) for o in outcomes] == [(str(int(seed) + 1), "replied")]
     asked = [r for r in env.world.paths(rf"/2/users/{ME}/mentions") if "since_id" in r.url.params]
     assert asked[0].url.params["since_id"] == seed
+
+
+async def test_a_clock_before_the_x_epoch_still_seeds_a_real_post_id(env: Env) -> None:
+    assert await env.cycle(now=lambda: 0.0) == []
+    assert env.cursor.get() == str(MIN_POST_ID)
 
 
 async def test_a_dry_or_timeline_empty_bootstrap_does_not_seed_the_cursor(env: Env) -> None:
@@ -491,6 +498,26 @@ async def test_the_sending_marker_is_on_disk_before_the_post(started: Env, monke
     started.world.mentions = [_raw(101)]
     await started.cycle()
     assert seen == ["sending"]
+
+
+async def test_the_sending_marker_carries_the_conversation_so_a_recovered_reply_counts_toward_the_depth(
+    started: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    on_disk: list[AutoState] = []
+    real = started.mg.apost
+
+    async def crash_after_the_marker(*args: Any, **kwargs: Any) -> Any:
+        on_disk.append(AutoState.open(started.data_dir, persist=False))  # what a crash right now would leave
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(started.mg, "apost", crash_after_the_marker)
+    started.world.mentions = [_raw(101)]
+    await started.cycle()
+    left = on_disk[0]
+    assert left.replies_in("1") == 0
+    assert left.recover_unknown() == ["101"]
+    assert left.status("101") == "failed"
+    assert left.replies_in("1") == 1  # the reply may be public: it counts toward --max-depth
 
 
 async def test_a_failing_on_outcome_callback_does_not_stop_the_cycle(started: Env) -> None:

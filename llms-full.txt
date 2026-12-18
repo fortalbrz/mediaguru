@@ -130,6 +130,13 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
                                            (0 when every post went out or nothing was due, 1 when one failed or only partly went out). One "OK|FAILED  SUBJECT  (platforms)  [error]  [warning]" line per post,
                                            then "    platform: error" per failed platform; every round (and --once) also warns about stale <id>.running files. Needs
                                            the platforms authorized, not the LLM. Commands are registered with underscores: `scheduled_list`, `run_scheduler`
+  auto_response [--source mentions|timeline] [--dry] [--once] [--max-depth N] [--since-id ID]   answer the comments on the account's X posts, UNATTENDED and PUBLICLY, one reply at a time
+                                           (gap 60 s + 0-30 s random between two replies), in the account's voice (humanizer prompt: a project constant, no option). --source and --max-depth default to
+                                           [auto_response] (max-depth >= 1 = most replies per conversation; a conversation at the limit is skipped). --dry: shows each reply ("dry ID: text"), sends and writes nothing,
+                                           does not wait; --since-id ID (digits) writes the cursor before the first cycle (ignored with --dry, with a note on stderr). Without --once it prints "checking every N minutes
+                                           (Ctrl+C stops)" and repeats every `interval` seconds until Ctrl+C ("stopped", exit 0); --once runs one cycle (exit 1 if a reply failed). One line per comment: "replied ID: text",
+                                           "skipped ID: reason", "failed ID: reason". Cost guards: only comments that @mention the account are answered, a mentions poll with no new comment costs one read, and an author's
+                                           profile is read only when min_followers > 0 (cached 30 days). ConfigError/AuthError (also a corrupt state file) = one error line, exit 2. Full description: Task 8 of the plan
   review [ID ...] [--dry]                  re-check the saved posts (ScheduledStore.pending, or just the given ids; an unknown id is exit 2) against the current prompts and limits with
                                            pipelines.review.review_all and fix them in place (every original kept as scheduled/<id>.bak-<YYYYmmddTHHMMSS>[-N], never overwritten;
                                            only a text change is written; a fix that changes a link, turns a single X post into a thread or does not fit is refused: unchanged;
@@ -145,7 +152,7 @@ mediaguru [--json] [--config FILE] [-v] [--version|-V] COMMAND ...      root opt
                                            review), [llm] options; backups *.bak-<timestamp>; asks before saving
   doctor [--fix] [--env-file .env]         diagnose config, data dir, credentials (names only), authorization, redirect URIs,
                                            server host/API key, .env git-ignore, pyllmrouter providers; exit 1 on errors
-`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts saved by /schedule or scheduler." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
+`--json` machine-readable output (post/status/history/scheduled_list style commands only, NOT chat, scheduler or run_scheduler). Root help: "Publish to X and LinkedIn: post, thread, schedule (the queue.json of typed posts), serve, chat (LLM drafts and pipelines), scheduler; scheduled_list, run_scheduler and review list, publish and re-check the posts saved by /schedule or scheduler; auto_response answers the comments on the account's X posts." The `schedule` group help says it is the separate queue (`queue.json`) and points to `scheduled_list` / `run_scheduler` for the saved posts. `--dry-run` validates without sending. Markdown converts by default (`--plain` sends as typed).
 </cli>
 
 <rest_api>

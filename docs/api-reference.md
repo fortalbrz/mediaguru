@@ -153,6 +153,32 @@ Source: https://docs.x.com/x-api/getting-started/pricing.md
 - Do not send unknown fields to POST /2/tweets (rejected).
 - The media upload endpoints (`/2/media/upload` and the init/append/finalize flow) are NOT covered here. Verify them in the separate media sheet.
 
+## 9. X read endpoints (`mediaguru auto_response`; checked against the docs 2026-12-17: the prices and the reply rule below come from the sources named here, facts marked "inferred" or "carried over" are not quotes)
+Sources: https://docs.x.com/x-api/getting-started/pricing.md, https://docs.x.com/x-api/fundamentals/rate-limits and the X changelog entry "Addressing LLM-generated spam" (2026-02-23). Code: `platforms/x_read.py` (parsers, field and parameter constants) and the read methods of `platforms/x.py`.
+- Endpoints used (all `GET`, `Authorization: Bearer <user access token>`):
+  - `/2/users/:id/mentions` (`since_id`, `pagination_token`, `max_results`): the posts that mention the account, newest first.
+  - `/2/users/:id/tweets` with `exclude=retweets,replies`: the account's latest original posts.
+  - `/2/tweets/search/recent` with `query=conversation_id:<id>`: one conversation, **last 7 days only**.
+  - `/2/tweets?ids=a,b,...`: posts by id, at most 100 ids per request.
+  - `/2/users/:id` with `user.fields=public_metrics`: a profile (followers).
+- Scopes: the ones already requested (`tweet.read tweet.write users.read`) cover all of the above and the reply. No new scope.
+- `max_results`: mentions and timeline 5-100; search recent 10-100. The code clamps into these ranges.
+- Rate limits: mentions 300 per 15 min per user; timeline 900 per 15 min per user; search recent 300 per 15 min.
+- Prices (pay-per-use, https://docs.x.com/x-api/getting-started/pricing.md):
+  - Owned reads (mentions, timeline: the `{id}` is the authenticated user who owns the app): $0.001 per resource returned.
+  - Any other post read (`/2/tweets?ids=`, search recent): $0.005 per resource.
+  - User read: $0.010 per resource. Hence `expansions=author_id` is **never** sent (it bills each author object); the code asks for `tweet.fields=author_id` only and reads a profile only when `[auto_response] min_followers > 0`, then caches it 30 days.
+  - Reads are deduplicated only inside one UTC day (24 h window, a "soft guarantee"), so a repeated read on another day is billed again.
+  - An empty poll returns no resource and costs $0.000 (inferred from "per resource returned", not stated on the pricing page; this is the mentions source only: the timeline source reads `posts` posts every poll): that is why the mentions `since_id` cursor is persisted after every successful round.
+  - Reply: a "summoned" reply (see below) costs $0.010 (carried over from the original pricing sheet, not re-fetched); any other post create is $0.015; a post that contains a URL is $0.200. The auto-response pipeline therefore never sends a link (it checks every draft with `x_links`, one rewrite, then skips the comment).
+- Reply rule since 2026-02-23 (changelog "Addressing LLM-generated spam"): on self-serve tiers a programmatic reply is allowed only when the post being answered **summoned** the account, i.e. it @mentions the account or quotes one of its posts. A comment replying to our post carries our @mention, so it qualifies; a reply nested under someone else's comment may not. The candidate filter therefore keeps only posts whose `entities.mentions` contain our username, and a 403 on the reply is recorded for that comment, never fatal.
+- Fields: requests send `tweet.fields=author_id,conversation_id,created_at,entities,lang,public_metrics,referenced_tweets` (never `expansions`). The parent of a reply is the `referenced_tweets` entry of type `replied_to`.
+- UNVERIFIED (isolated behind `FIELDS_PARAM`, `_post` and `parse_page` in `platforms/x_read.py`; `tests/live/test_x_read_live.py` prints what the real API returns, run it on purpose and record the answer here):
+  - Whether the query parameter is `tweet.fields` (used, the v2 name) or `post.fields` (the name some docs pages use).
+  - Whether `public_metrics.reply_count` is the field name. The parser reads it defensively (`None` when absent); the timeline source treats `None` as 0.
+  - Whether the `text` of a mention keeps the leading `@username`. The code does not depend on it: it removes `@handles` before judging a comment empty and strips them from the start of the model's reply.
+  - The exact shape of an empty result. The code accepts a body without `data` and without `meta.newest_id` (an empty page), and the first poll of an account with no mention seeds the cursor with a synthetic snowflake id for the current time (`(unix_ms - 1288834974657) << 22`), because `since_id=1` is probably rejected (inferred: the docs describe `since_id` as a post id; confirm with the live test). `--since-id` therefore accepts only ids of at least 4194304 (`1 << 22`).
+
 ---
 
 **X API v2 media upload: endpoint sheet (re-verified 2026-12-09)**

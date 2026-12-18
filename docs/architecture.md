@@ -39,6 +39,7 @@ exposed four ways: the Python SDK, a CLI, an optional REST API and an optional M
 | `history.py` | Append-only JSONL publish log. |
 | `platforms/base.py` | `Platform` ABC + `AuthRequest`. |
 | `platforms/x.py` | `XPlatform`: OAuth2 PKCE, tweets, chunked media/video, threads, delete, whoami. |
+| `platforms/x_read.py` | `XPost`, `XUser`, `XPage` and the pure parsers of the X read endpoints (mentions, timeline, search, lookup by id); the UNVERIFIED field names live here (`api-reference.md` section 9). |
 | `platforms/linkedin.py` | `LinkedInPlatform`: OAuth2 code flow, `/rest/posts`, images, multi-image, video multipart, delete. |
 | `client.py` | `MediaGuru`: validate → token refresh → concurrent publish → history; OAuth begin/complete. |
 | `oauth.py` | PKCE/state helpers and the one-shot loopback callback server used by `mediaguru auth`. |
@@ -51,6 +52,7 @@ exposed four ways: the Python SDK, a CLI, an optional REST API and an optional M
 | `pipelines/publishing.py` | `publish_drafts` (dry-run pre-flight, per-draft isolation), `ensure_link` (the link exactly once, before the hashtags) and `strip_links`, shared by the pipelines. |
 | `pipelines/scheduler.py` | `SchedulerPost`: the `/scheduler` pipeline and `mediaguru scheduler`: drafts and saves, publishes nothing (see "Scheduler pipeline" below). Not `scheduler.py`. |
 | `pipelines/scheduled_runner.py` | `run_due()` / `run_forever()`: publish the saved posts that are due (`mediaguru run_scheduler`; see "Scheduler pipeline" below). |
+| `pipelines/auto_response.py`, `auto_sources.py`, `auto_reply.py`, `auto_state.py`, `humanizer_prompt.py` | `mediaguru auto_response`: `run_cycle()` / `run_forever()` answer the comments that @mention the account (sources: mentions after a cursor, or the timeline's reply counts; thread context; reply from the vendored `HUMANIZER_PROMPT`; no link, no `@mention`; `--dry` writes and sends nothing). State under `<data_dir>`: `x_mentions_cursor.json`, `x_users.json`, `auto_response/state.json`, written atomically; a comment saved as `sending` is never re-sent after a crash. One process per data dir: `InstanceLock` / `hold_instance_lock` (`auto_state.py`) take an OS lock on `auto_response/.lock` for a real run (the CLI for the whole command, `run_cycle` / `run_forever` for SDK callers); `preflight()` checks the LLM and the X token once before the loop. |
 | `scheduled_posts.py` | `ScheduledStore` / `SavedPost`: the posts saved under `<data_dir>/scheduled/` (one JSON file each, `images/`, `.running`, `done/`). Unrelated to `scheduler.py`. |
 | `images.py` | `agenerate_image(settings, prompt)`: `pyllmrouter` image generation (lazy import) saved under `media_dir` or `<data_dir>/images`; `alt_for()`. Used by `post --generate-image`, chat `/image`, REST/MCP publish. |
 | `diagnose.py` | `mediaguru doctor`: `diagnose()` returns `Finding`s (optional `Fix`), `probe_llm()` / `llm_info()` ask pyllmrouter what is usable / selected. |

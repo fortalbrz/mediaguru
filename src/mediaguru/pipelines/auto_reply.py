@@ -194,7 +194,7 @@ def printable(text: str) -> str:
     return "".join(
         " " if c == "\t" else c
         for c in text
-        if c == "\n" or c == "\t" or (unicodedata.category(c) != "Cc" and ord(c) not in _INVISIBLE)
+        if c in {"\n", "\t"} or (unicodedata.category(c) != "Cc" and ord(c) not in _INVISIBLE)
     )
 
 
@@ -241,9 +241,9 @@ async def compose_reply(
     """Ask the LLM for our reply to the last post of ``thread`` and check it.
 
     One chat turn (a second only when the first reply has a link, an ``@`` or the humanizer's report labels anywhere
-    after the leading handles were stripped: it is asked once, for all of them at the same time, to rewrite it). A reply over
-    ``settings.x_limit`` goes through :func:`mediaguru.fitting.fit_text`. Authors appear as ``ME``/``THEM`` by id; no
-    profile is read.
+    after the leading handles were stripped: it is asked once, for all of them at the same time, to rewrite it). A
+    reply over ``settings.x_limit`` goes through :func:`mediaguru.fitting.fit_text`. Authors appear as ``ME``/``THEM``
+    by id; no profile is read.
 
     Args:
         settings: Loaded settings (X limit, LLM provider and model).

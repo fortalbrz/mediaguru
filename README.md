@@ -229,6 +229,7 @@ mediaguru scheduler DAYS [--dry-run] [--yes] [--thread] [--input|-i FILE]   # dr
 mediaguru scheduled_list         # the saved posts that wait: when, subject, image (--json: id, when, subject, image)
 mediaguru run_scheduler [--once] # publish the saved posts when their time comes (checks every 10 minutes, Ctrl+C stops)
 mediaguru review [ID ...] [--dry] # check the saved posts against the current prompts and limits, fix them in place (every original kept as scheduled/<id>.bak-<timestamp>); --dry writes nothing; progress for each post is printed to stderr as it is reviewed; --json shows the reviewed text (drafts) and the saved one (previous); exit 1 when a post errors
+mediaguru auto_response [--source mentions|timeline] [--dry] [--once] [--max-depth N] [--since-id ID]   # answer the comments on your X posts, unattended and public (try --dry --once first)
 mediaguru preview TEXT           # validation, platform-formatted text and lengths (X: weighted), no network
 mediaguru status                 # colour-coded authorization and account per platform + mediaguru / pyllmrouter versions, LLM provider and model, image provider and model
 mediaguru delete <x|linkedin> POST_ID
@@ -550,6 +551,34 @@ time. `image` must be a bare file name inside `scheduled/images/`; a path is ref
 
 This is **not** `mediaguru schedule add|list|cancel|run`: that is a separate queue of one-off posts you typed in advance (`queue.json`,
 unchanged); the scheduler generates its posts by itself, at the hours you configured, and stores them in `scheduled/`.
+
+### Answer comments on your X posts (`auto_response`)
+
+`mediaguru auto_response` reads the comments that **@mention your X account** (the replies to your posts) and answers
+them one at a time, in the language of the comment, with the whole thread as context and the vendored
+[humanizer](src/mediaguru/humanizer_prompt.py) prompt so the reply sounds like a person: informed, humble, elegantly
+funny. It needs `mediaguru[llm]` and an authorized X account. X only lets an app reply to a post that *summoned* the
+account (rule of 2026-02-23), so comments that do not @mention you are left alone.
+
+```bash
+mediaguru auto_response --dry --once     # show the replies it WOULD send: nothing is sent, nothing is written
+mediaguru auto_response --once           # one real cycle, then exit (exit 1 if a reply failed)
+mediaguru auto_response                  # run unattended: a reply, 60 s + 0-30 s, the next one; 10 min when idle (Ctrl+C stops)
+mediaguru auto_response --source timeline --max-depth 2   # find comments through your latest posts; 2 replies per conversation at most
+mediaguru auto_response --since-id 1870000000000000000    # start the mentions cursor at a post id (comments after it are answered)
+```
+
+> **It posts publicly, with no approval step.** Always start with `--dry --once` and read the replies. The first real
+> run answers nothing old: the cursor starts at your newest mention (use `--since-id` to start earlier).
+
+- **Where its state lives**, under the data dir: `x_mentions_cursor.json` (newest mention seen), `x_users.json` (author
+  cache, 30 days, only used when `min_followers > 0`) and `auto_response/state.json` (queue, what happened to each
+  comment, replies per conversation). A crash never sends a reply twice: a comment that was being sent becomes `failed`.
+- **Cost guards** (X is pay-per-use): an idle poll costs nothing thanks to the cursor; author profiles are not read
+  unless `min_followers > 0`; a reply never contains a link or domain (a post with a URL costs far more) nor an `@mention`.
+- **Limits**: `max_depth` (`--max-depth`, default 3) is the most replies it sends in one conversation, which stops a
+  ping-pong with a bot. Options live in `[auto_response]` of `config.toml` (`source`, `interval`, `gap`, `jitter`,
+  `max_depth`, `posts`, `min_followers`; see [config.example.toml](config.example.toml)).
 
 ## REST API
 

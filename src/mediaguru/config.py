@@ -203,10 +203,10 @@ image = false                      # true: the LLM also writes an image prompt; 
 
 [auto_response]                         # `mediaguru auto_response`: answers the comments that @mention the account
 # source = "mentions"                   # "mentions" (the account's mentions) or "timeline" (replies under its latest posts)
-# interval = 600                        # seconds between two cycles of --forever (above 0)
+# interval = 600                        # seconds between two cycles, i.e. the wait when no comment is left (above 0)
 # gap = 60                              # seconds between two replies of one cycle (0 or more)
 # jitter = 30                           # up to this many random seconds added to gap (0 or more)
-# max_depth = 3                         # comments of the thread above a comment that go into the prompt (1 or more)
+# max_depth = 3                         # most replies sent in one conversation; a thread at the limit is skipped (1 or more)
 # posts = 50                            # latest posts the "timeline" source reads (5-100)
 # min_followers = 0                     # answer only authors with this many followers (0: never read a profile)
 """  # noqa: E501
@@ -227,10 +227,10 @@ class AutoResponseConfig:
     Attributes:
         source: Where the comments come from: ``"mentions"`` (the account's mentions) or ``"timeline"`` (the replies
             under its latest posts).
-        interval: Seconds between two cycles of ``--forever``.
+        interval: Seconds between two cycles (the wait when no comment is left).
         gap: Seconds to wait between two replies sent in one cycle.
         jitter: Upper bound, in seconds, of the random time added to ``gap``.
-        max_depth: How many comments of the thread above a comment go into the prompt.
+        max_depth: Most replies sent in one conversation; a conversation at the limit is skipped.
         posts: Latest posts the ``"timeline"`` source reads (5-100).
         min_followers: Smallest follower count an author needs to be answered (0: never read the author's profile).
     """

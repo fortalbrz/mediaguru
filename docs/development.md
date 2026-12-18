@@ -83,6 +83,12 @@ and spends several LLM calls per test; a prerequisite that is missing, or a link
 uv run pytest -m live --no-cov -s tests/live/test_live_pipelines.py
 ```
 
+`tests/live/test_x_read_live.py` covers the read endpoints behind `mediaguru auto_response`: `whoami`, then five mentions and five timeline posts of the real account (reads only, it posts nothing, about a cent of owned reads; skips without an authorized X token). Run it on purpose and record what it prints for the UNVERIFIED items of `docs/api-reference.md` section 9.
+
+```bash
+uv run pytest -m live --no-cov -s tests/live/test_x_read_live.py
+```
+
 Video live tests are opt-in: without `MEDIAGURU_LIVE_VIDEO=<path to a small .mp4>` they skip (a valid MP4 cannot be
 built portably in code).
 

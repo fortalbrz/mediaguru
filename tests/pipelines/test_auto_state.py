@@ -163,6 +163,8 @@ def test_state_round_trips_through_disk(tmp_path: Path) -> None:
     state.bump_thread("1")
     state.reply_counts["8"] = 3
     state.timeline_started = True
+    state.truncated_polls = 2
+    state.search_attempts["8"] = 1
     state.remember(_post("8"))
     state.save()
     assert [p.name for p in (tmp_path / "auto_response").iterdir()] == ["state.json"]
@@ -175,7 +177,18 @@ def test_state_round_trips_through_disk(tmp_path: Path) -> None:
     assert again.replies_in("1") == 1
     assert again.reply_counts == {"8": 3}
     assert again.timeline_started is True
+    assert again.truncated_polls == 2
+    assert again.search_attempts == {"8": 1}
     assert again.recall("8") == _post("8")
+
+
+def test_a_state_file_without_the_retry_counters_loads_with_zeros(tmp_path: Path) -> None:
+    path = tmp_path / "auto_response" / "state.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"queue": [], "done": {}, "threads": {}}), encoding="utf-8")
+    state = AutoState.open(tmp_path)
+    assert state.truncated_polls == 0
+    assert state.search_attempts == {}
 
 
 def test_missing_state_is_empty(tmp_path: Path) -> None:
@@ -211,6 +224,10 @@ def test_sending_becomes_failed_unknown_on_recovery(tmp_path: Path) -> None:
         json.dumps({"done": {"1": "x"}}),
         json.dumps({"me": {"id": 1}}),
         json.dumps({"threads": {"1": "many"}}),
+        json.dumps({"truncated_polls": "2"}),
+        json.dumps({"truncated_polls": True}),
+        json.dumps({"truncated_polls": -1}),
+        json.dumps({"search_attempts": {"1": "x"}}),
     ],
 )
 def test_corrupt_state_raises_config_error_naming_the_file(tmp_path: Path, content: str) -> None:

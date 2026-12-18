@@ -143,6 +143,7 @@ async def test_mentions_stop_at_max_pages(
     assert len(server.seen) == 2
     assert len(fetched.posts) == 2
     assert fetched.newest_id is None  # older mentions were never read: the cursor must not move
+    assert fetched.truncated is True  # the cycle counts these polls and gives up after three
     assert "cursor was not advanced" in caplog.text
 
 
@@ -157,6 +158,7 @@ async def test_mentions_exhausted_listing_at_the_page_cap_still_returns_the_max_
     assert len(server.seen) == 2
     assert [p.id for p in fetched.posts] == ["60", "50"]
     assert fetched.newest_id == "60"
+    assert fetched.truncated is False
 
 
 def test_mentions_default_page_cap_is_twenty() -> None:
@@ -230,7 +232,7 @@ async def _timeline_with_search(
     return await TimelineSource().fetch(make_mg(server), state, cursor, me_id=ME)
 
 
-async def test_timeline_keeps_the_old_count_when_the_search_returns_fewer_replies_than_the_growth(
+async def test_timeline_reports_a_post_as_incomplete_when_the_search_returns_fewer_replies_than_the_growth(
     make_mg: Callable[..., MediaGuru],
     state: AutoState,
     cursor: CursorStore,
@@ -239,23 +241,26 @@ async def test_timeline_keeps_the_old_count_when_the_search_returns_fewer_replie
     with caplog.at_level(logging.WARNING, logger="mediaguru.pipelines.auto_sources"):
         fetched = await _timeline_with_search(make_mg, state, cursor, 1)
     assert len(fetched.posts) == 1
-    assert fetched.reply_counts == {"2": 4}
-    assert "reply count of 2 not advanced" in caplog.text
+    assert fetched.incomplete == ("2",)
+    assert fetched.reply_counts == {"2": 6}  # the true count: the cycle decides whether to keep the old one
+    assert "search for 2 found 1 post(s)" in caplog.text
 
 
-async def test_timeline_keeps_the_old_count_when_the_search_page_is_full(
+async def test_timeline_reports_a_post_as_incomplete_when_the_search_page_is_full(
     make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore
 ) -> None:
     fetched = await _timeline_with_search(make_mg, state, cursor, 100)
     assert len(fetched.posts) == 100
-    assert fetched.reply_counts == {"2": 4}
+    assert fetched.incomplete == ("2",)
+    assert fetched.reply_counts == {"2": 6}
 
 
-async def test_timeline_records_the_new_count_after_a_normal_search(
+async def test_timeline_has_no_incomplete_post_after_a_normal_search(
     make_mg: Callable[..., MediaGuru], state: AutoState, cursor: CursorStore
 ) -> None:
     fetched = await _timeline_with_search(make_mg, state, cursor, 99)
     assert fetched.reply_counts == {"2": 6}
+    assert fetched.incomplete == ()
 
 
 def query_conversation(server: Server) -> list[str]:

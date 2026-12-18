@@ -188,6 +188,8 @@ class AutoState:
         me: ``{"id": ..., "username": ...}`` of our account once resolved, else ``None``.
         reply_counts: Last seen ``reply_count`` per post id (timeline source).
         timeline_started: ``True`` once the timeline source has taken its first snapshot.
+        truncated_polls: Consecutive mentions polls that stopped at the page cap with more pages pending.
+        search_attempts: Consecutive polls in which the conversation search of a timeline post came back incomplete.
     """
 
     def __init__(self, path: Path, *, persist: bool = True) -> None:
@@ -202,6 +204,8 @@ class AutoState:
         self.me: dict[str, str] | None = None
         self.reply_counts: dict[str, int] = {}
         self.timeline_started = False
+        self.truncated_polls = 0
+        self.search_attempts: dict[str, int] = {}
         self._queue: dict[str, XPost] = {}
         self._done: dict[str, dict[str, Any]] = {}
         self._threads: dict[str, int] = {}
@@ -252,6 +256,11 @@ class AutoState:
         self._threads = self._int_map(data.get("threads"), "threads")
         self.reply_counts = self._int_map(data.get("reply_counts"), "reply_counts")
         self.timeline_started = bool(data.get("timeline_started"))
+        polls = data.get("truncated_polls", 0)
+        if not isinstance(polls, int) or isinstance(polls, bool) or polls < 0:
+            raise TypeError("truncated_polls must be a non-negative integer")  # noqa: EM101, TRY003
+        self.truncated_polls = polls
+        self.search_attempts = self._int_map(data.get("search_attempts"), "search_attempts")
         tweets = data.get("tweets") or {}
         if not isinstance(tweets, dict):
             raise TypeError("tweets must be an object")  # noqa: EM101, TRY003
@@ -281,6 +290,8 @@ class AutoState:
                 "threads": self._threads,
                 "reply_counts": self.reply_counts,
                 "timeline_started": self.timeline_started,
+                "truncated_polls": self.truncated_polls,
+                "search_attempts": self.search_attempts,
                 "tweets": {k: p.to_dict() for k, p in self._tweets.items()},
             },
         )

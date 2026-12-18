@@ -1,0 +1,683 @@
+"""Tests for the auto-response cycle and loop (offline: ``httpx.MockTransport`` through ``make_mg``, a fake chat)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import random
+import re
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+
+from mediaguru.client import MediaGuru
+from mediaguru.config import Settings
+from mediaguru.errors import AuthError, ConfigError, PlatformError
+from mediaguru.pipelines.auto_response import Options, Outcome, run_cycle, run_forever
+from mediaguru.pipelines.auto_sources import CommentSource, MentionsSource, TimelineSource
+from mediaguru.pipelines.auto_state import AutoState, CursorStore, UserCache
+from mediaguru.platforms.x_read import XPost
+
+ME = "42"
+REPLY = "Fair point, and thanks for reading."
+PROFILE = re.compile(r"^/2/users/\d+$")
+
+
+def _raw(
+    post_id: int | str,
+    text: str = "@me what about costs?",
+    *,
+    author: str = "7",
+    parent: str | None = "1",
+    conversation: str = "1",
+    mention: bool = True,
+) -> dict[str, Any]:
+    raw: dict[str, Any] = {
+        "id": str(post_id),
+        "text": text,
+        "author_id": author,
+        "conversation_id": conversation,
+        "entities": {"mentions": [{"username": "Me"}] if mention else []},
+    }
+    if parent:
+        raw["referenced_tweets"] = [{"type": "replied_to", "id": parent}]
+    return raw
+
+
+class World:
+    """A fake X: answers the endpoints the cycle uses from plain attributes and records the requests."""
+
+    def __init__(self) -> None:
+        self.mentions: list[dict[str, Any]] = []
+        self.mention_pages: list[dict[str, Any]] | None = None
+        self.ignore_since = False
+        self.tweets: dict[str, dict[str, Any]] = {"1": _raw(1, "Backtests overfit", author=ME, parent=None)}
+        self.timeline: list[dict[str, Any]] = []
+        self.search: dict[str, list[dict[str, Any]]] = {}
+        self.followers: dict[str, int] = {}
+        self.post_statuses: list[int] = []
+        self.me_failures = 0
+        self.requests: list[httpx.Request] = []
+        self.sent: list[dict[str, Any]] = []
+
+    def paths(self, pattern: re.Pattern[str] | str) -> list[httpx.Request]:
+        match = re.compile(pattern) if isinstance(pattern, str) else pattern
+        return [r for r in self.requests if match.match(r.url.path)]
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:  # noqa: PLR0911
+        self.requests.append(request)
+        path = request.url.path
+        query = parse_qs(request.url.query.decode())
+        if path == "/2/users/me":
+            if self.me_failures:
+                self.me_failures -= 1
+                return httpx.Response(500, json={"title": "down"})
+            return httpx.Response(200, json={"data": {"id": ME, "name": "Me", "username": "me"}})
+        if path == f"/2/users/{ME}/mentions":
+            return httpx.Response(200, json=self._mentions(query))
+        if path == f"/2/users/{ME}/tweets":
+            return httpx.Response(200, json={"data": self.timeline})
+        if path == "/2/tweets/search/recent":
+            conversation = query["query"][0].split(":")[1]
+            return httpx.Response(200, json={"data": self.search.get(conversation, [])})
+        if PROFILE.match(path):
+            user_id = path.rsplit("/", 1)[1]
+            metrics = {"followers_count": self.followers.get(user_id, 0)}
+            return httpx.Response(200, json={"data": {"id": user_id, "username": "u", "public_metrics": metrics}})
+        if path == "/2/tweets" and request.method == "POST":
+            self.sent.append(json.loads(request.content))
+            status = self.post_statuses.pop(0) if self.post_statuses else 201
+            if status >= 400:  # noqa: PLR2004
+                return httpx.Response(status, json={"title": "Forbidden", "detail": "not allowed"})
+            return httpx.Response(status, json={"data": {"id": str(9000 + len(self.sent))}})
+        if path == "/2/tweets":
+            ids = query["ids"][0].split(",")
+            return httpx.Response(200, json={"data": [self.tweets[i] for i in ids if i in self.tweets]})
+        return httpx.Response(404, json={})
+
+    def _mentions(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        if self.mention_pages is not None:
+            index = min(len(self.paths(rf"/2/users/{ME}/mentions")), len(self.mention_pages)) - 1
+            return self.mention_pages[index]
+        since = int(query.get("since_id", ["0"])[0])
+        found = [m for m in self.mentions if self.ignore_since or int(m["id"]) > since]
+        found.sort(key=lambda m: int(m["id"]), reverse=True)
+        if not found:
+            return {"meta": {"result_count": 0}}
+        return {"data": found, "meta": {"newest_id": found[0]["id"]}}
+
+
+class Chats:
+    """A fake chat factory: replays ``script`` (an exception in it is raised), then answers ``REPLY``."""
+
+    def __init__(self, *script: str | Exception) -> None:
+        self.script = list(script)
+        self.calls = 0
+
+    def __call__(self, settings: Settings) -> Chats:  # noqa: ARG002
+        return self
+
+    def set_system_message(self, text: str, /) -> None:
+        pass
+
+    async def achat(self, prompt: str, /) -> str:  # noqa: ARG002
+        self.calls += 1
+        item = self.script.pop(0) if self.script else REPLY
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class Sleeps:
+    """A fake ``sleep`` that records the waits."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.waits.append(seconds)
+
+
+class Env:
+    """What one test needs: the world, the client, the persisted objects and the fakes."""
+
+    def __init__(self, data_dir: Path, mg: MediaGuru, world: World) -> None:
+        self.data_dir = data_dir
+        self.mg = mg
+        self.world = world
+        self.state = AutoState.open(data_dir)
+        self.cursor_path = data_dir / "x_mentions_cursor.json"
+        self.cursor = CursorStore(self.cursor_path)
+        self.users = UserCache(data_dir / "x_users.json")
+        self.chats = Chats()
+        self.sleeps = Sleeps()
+        self.rng = random.Random(1)  # noqa: S311  (a fixed seed for the jitter, not security related)
+
+    def options(self, source: CommentSource | None = None, **overrides: Any) -> Options:
+        values: dict[str, Any] = {
+            "source": source or MentionsSource(),
+            "max_depth": 10,
+            "gap": 60.0,
+            "jitter": 30.0,
+            "interval": 600.0,
+            "min_followers": 0,
+            "dry": False,
+        }
+        values.update(overrides)
+        return Options(**values)
+
+    async def cycle(self, options: Options | None = None, **kwargs: Any) -> list[Outcome]:
+        return await run_cycle(
+            self.mg,
+            self.state,
+            self.cursor,
+            self.users,
+            options or self.options(),
+            chat_factory=self.chats,
+            sleep=self.sleeps,
+            rng=self.rng,
+            **kwargs,
+        )
+
+    def reload(self) -> AutoState:
+        return AutoState.open(self.data_dir)
+
+
+@pytest.fixture
+def env(settings: Settings, make_mg: Callable[..., MediaGuru]) -> Env:
+    world = World()
+    return Env(settings.data_dir, make_mg(world), world)
+
+
+@pytest.fixture
+def started(env: Env) -> Env:
+    """An environment whose mentions cursor already exists (so mentions are answered, not bootstrapped)."""
+    env.cursor.advance("50")
+    return env
+
+
+def _xpost(post_id: str, conversation: str = "1", author: str = "7") -> XPost:
+    return XPost(post_id, "@me hi", author, conversation, None, None, "1", ("me",), None)
+
+
+# -- the first start --------------------------------------------------------------------------------------------
+
+
+async def test_first_run_answers_nothing_and_sets_the_cursor(env: Env) -> None:
+    env.world.mentions = [_raw(30), _raw(20)]
+    assert await env.cycle() == []
+    assert env.cursor.get() == "30"
+    assert env.world.sent == []
+    assert env.chats.calls == 0
+    assert env.sleeps.waits == []
+
+
+async def test_empty_bootstrap_seeds_the_cursor_so_the_first_mention_is_answered(env: Env) -> None:
+    assert await env.cycle() == []
+    assert env.cursor.get() == "1"  # the account has no mention at all: the next one must not be swallowed
+    env.world.mentions = [_raw(60)]
+    outcomes = await env.cycle()
+    assert [(o.comment.id, o.status) for o in outcomes] == [("60", "replied")]
+
+
+async def test_a_dry_or_timeline_empty_bootstrap_does_not_seed_the_cursor(env: Env) -> None:
+    await env.cycle(env.options(dry=True))
+    assert not env.cursor_path.exists()
+    await env.cycle(env.options(TimelineSource()))
+    assert not env.cursor_path.exists()
+
+
+async def test_timeline_first_run_records_the_counts_and_answers_nothing(env: Env) -> None:
+    env.world.timeline = [
+        _raw(2, "post", author=ME, parent=None, conversation="2") | {"public_metrics": {"reply_count": 3}}
+    ]
+    assert await env.cycle(env.options(TimelineSource())) == []
+    assert env.state.reply_counts == {"2": 3}
+    assert env.state.timeline_started is True
+    assert env.reload().reply_counts == {"2": 3}
+    assert not env.cursor_path.exists()
+
+
+async def test_a_timeline_poll_answers_the_replies_of_a_post_whose_count_grew(env: Env) -> None:
+    env.state.timeline_started = True
+    env.state.reply_counts = {"2": 0}
+    env.world.tweets["2"] = _raw(2, "post", author=ME, parent=None, conversation="2")
+    env.world.timeline = [env.world.tweets["2"] | {"public_metrics": {"reply_count": 1}}]
+    env.world.search = {"2": [_raw(70, parent="2", conversation="2")]}
+    outcomes = await env.cycle(env.options(TimelineSource()))
+    assert [(o.comment.id, o.status) for o in outcomes] == [("70", "replied")]
+    assert env.state.reply_counts == {"2": 1}
+    assert env.reload().reply_counts == {"2": 1}
+
+
+# -- answering --------------------------------------------------------------------------------------------------
+
+
+async def test_answers_one_comment_per_step_and_waits_between(started: Env) -> None:
+    started.world.mentions = [_raw(103), _raw(101), _raw(102)]
+    seen: list[Outcome] = []
+    outcomes = await started.cycle(on_outcome=seen.append)
+    assert [(o.comment.id, o.status, o.reply, o.reason) for o in outcomes] == [
+        ("101", "replied", REPLY, None),
+        ("102", "replied", REPLY, None),
+        ("103", "replied", REPLY, None),
+    ]
+    assert [o.reply_id for o in outcomes] == ["9001", "9002", "9003"]
+    assert seen == outcomes
+    assert len(started.sleeps.waits) == 2
+    assert all(60 <= w <= 90 for w in started.sleeps.waits)  # noqa: PLR2004
+    assert [b["reply"]["in_reply_to_tweet_id"] for b in started.world.sent] == ["101", "102", "103"]
+    assert started.cursor.get() == "103"
+    again = started.reload()
+    assert [again.status(i) for i in ("101", "102", "103")] == ["replied"] * 3
+    assert again.replies_in("1") == 3
+
+
+async def test_no_wait_when_the_queue_is_empty_after_the_last_reply(started: Env) -> None:
+    started.world.mentions = [_raw(101)]
+    outcomes = await started.cycle()
+    assert [o.status for o in outcomes] == ["replied"]
+    assert started.sleeps.waits == []
+
+
+async def test_reply_is_posted_as_a_reply_to_the_comment(started: Env) -> None:
+    started.world.mentions = [_raw(101)]
+    await started.cycle()
+    assert started.world.sent == [{"text": REPLY, "reply": {"in_reply_to_tweet_id": "101"}}]
+
+
+async def test_answered_comment_is_not_answered_again_next_cycle(started: Env) -> None:
+    started.world.mentions = [_raw(101)]
+    started.world.ignore_since = True  # X returns the same mention again (as after a truncated poll)
+    assert [o.status for o in await started.cycle()] == ["replied"]
+    assert await started.cycle() == []
+    assert len(started.world.sent) == 1
+    assert started.chats.calls == 1
+    assert len(started.world.paths("/2/users/me")) == 1  # our account is cached in the state
+
+
+async def test_ineligible_posts_are_never_queued_and_cost_no_llm_call(started: Env) -> None:
+    started.world.mentions = [
+        _raw(101, author=ME),
+        _raw(102, mention=False),
+        _raw(103, "@me  @friend"),
+    ]
+    assert await started.cycle() == []
+    assert started.chats.calls == 0
+    assert started.world.sent == []
+    assert started.cursor.get() == "103"
+
+
+# -- skips ------------------------------------------------------------------------------------------------------
+
+
+async def test_depth_limit_skips_the_thread(started: Env) -> None:
+    for _ in range(3):
+        started.state.bump_thread("1")
+    started.world.mentions = [_raw(101)]
+    [outcome] = await started.cycle(started.options(max_depth=3))
+    assert (outcome.status, outcome.reason) == ("skipped", "depth limit")
+    assert started.chats.calls == 0
+    assert started.world.sent == []
+    assert started.reload().status("101") == "skipped"
+
+
+async def test_foreign_thread_is_skipped_without_llm_call(started: Env) -> None:
+    started.world.tweets["1"] = _raw(1, "someone else's post", author="9", parent=None)
+    started.world.mentions = [_raw(101)]
+    [outcome] = await started.cycle()
+    assert (outcome.status, outcome.reason) == ("skipped", "not our thread")
+    assert started.chats.calls == 0
+    assert started.world.sent == []
+    assert started.sleeps.waits == []
+
+
+async def test_a_thread_whose_root_cannot_be_read_is_not_ours(started: Env) -> None:
+    del started.world.tweets["1"]  # deleted: the chain stops at the comment
+    started.world.mentions = [_raw(101)]
+    [outcome] = await started.cycle()
+    assert (outcome.status, outcome.reason) == ("skipped", "not our thread")
+    assert started.chats.calls == 0
+
+
+async def test_a_comment_that_is_itself_a_root_is_not_our_thread(started: Env) -> None:
+    started.world.mentions = [_raw(101, parent=None, conversation="101")]
+    [outcome] = await started.cycle()
+    assert (outcome.status, outcome.reason) == ("skipped", "not our thread")
+
+
+async def test_skipped_comments_are_not_followed_by_a_wait(started: Env) -> None:
+    started.world.tweets["1"] = _raw(1, "x", author="9", parent=None)
+    started.world.mentions = [_raw(101), _raw(102), _raw(103)]
+    assert [o.status for o in await started.cycle()] == ["skipped"] * 3
+    assert started.sleeps.waits == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        ["see https://example.com/x", "still https://example.com/y"],
+        ["ping @someone", "still @someone"],
+    ],
+)
+async def test_link_in_reply_is_never_posted(started: Env, script: list[str]) -> None:
+    started.chats.script = list(script)
+    started.world.mentions = [_raw(101)]
+    [outcome] = await started.cycle()
+    assert outcome.status == "skipped"
+    assert outcome.reason in {"link", "mention"}
+    assert started.world.sent == []
+    assert started.chats.calls == 2
+    done = started.reload()
+    assert done.status("101") == "skipped"
+    assert done.replies_in("1") == 0
+
+
+# -- minimum followers ------------------------------------------------------------------------------------------
+
+
+async def test_min_followers_zero_never_reads_a_profile(started: Env) -> None:
+    started.world.mentions = [_raw(101)]
+    await started.cycle()
+    assert started.world.paths(PROFILE) == []
+
+
+async def test_min_followers_uses_the_cache_across_cycles(started: Env) -> None:
+    started.world.followers = {"7": 500}
+    started.world.mentions = [_raw(101)]
+    first = await started.cycle(started.options(min_followers=100))
+    assert [o.status for o in first] == ["replied"]
+    assert len(started.world.paths(PROFILE)) == 1
+    started.world.mentions = [_raw(102)]
+    cache = UserCache(started.data_dir / "x_users.json")  # a new process: the file is read
+    started.users = cache
+    second = await started.cycle(started.options(min_followers=100))
+    assert [o.status for o in second] == ["replied"]
+    assert len(started.world.paths(PROFILE)) == 1  # no second read
+
+
+async def test_author_below_min_followers_is_skipped_without_llm_call(started: Env) -> None:
+    started.world.followers = {"7": 5}
+    started.world.mentions = [_raw(101)]
+    [outcome] = await started.cycle(started.options(min_followers=100))
+    assert (outcome.status, outcome.reason) == ("skipped", "followers")
+    assert started.chats.calls == 0
+
+
+# -- failures ---------------------------------------------------------------------------------------------------
+
+
+async def test_crash_after_sending_is_not_resent(started: Env) -> None:
+    started.state.enqueue([_xpost("101")])
+    started.state.mark("101", "sending")  # the process died after this was saved and before the reply was recorded
+    started.state.save()
+    restarted = started.reload()
+    assert restarted.status("101") == "sending"
+    started.state = restarted
+    assert await started.cycle() == []
+    assert started.world.sent == []
+    assert started.chats.calls == 0
+    done = started.reload()
+    assert done.status("101") == "failed"
+    assert done.next_pending() is None
+
+
+async def test_403_on_reply_is_recorded_and_next_comment_is_answered(started: Env) -> None:
+    started.world.post_statuses = [403, 201]
+    started.world.mentions = [_raw(101), _raw(102)]
+    first, second = await started.cycle()
+    assert (first.status, first.reply_id) == ("failed", None)
+    assert first.reason
+    assert second.status == "replied"
+    done = started.reload()
+    assert done.status("101") == "failed"
+    assert done.status("102") == "replied"
+    assert done.replies_in("1") == 1  # a failed reply does not count against the thread
+    assert len(started.sleeps.waits) == 1
+
+
+@pytest.mark.parametrize("error", [ConfigError("LLM request failed: down"), RuntimeError("bug")])
+async def test_llm_error_fails_only_that_comment(started: Env, error: Exception) -> None:
+    started.chats.script = [error]
+    started.world.mentions = [_raw(101), _raw(102)]
+    first, second = await started.cycle()
+    assert (first.status, second.status) == ("failed", "replied")
+    assert first.reason
+    assert len(started.world.sent) == 1
+    assert started.reload().status("101") == "failed"
+
+
+async def test_a_reply_that_raises_while_sending_is_recorded_as_failed(
+    started: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def boom(*_a: object, **_k: object) -> None:  # ruff: ignore[unused-async]
+        raise AuthError("no token")
+
+    monkeypatch.setattr(started.mg, "apost", boom)
+    started.world.mentions = [_raw(101), _raw(102)]
+    outcomes = await started.cycle()
+    assert [o.status for o in outcomes] == ["failed", "failed"]
+    assert outcomes[0].reason == "no token"
+    assert started.reload().status("101") == "failed"
+
+
+async def test_the_sending_marker_is_on_disk_before_the_post(started: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str | None] = []
+    real = started.mg.apost
+
+    async def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(started.reload().status("101"))
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(started.mg, "apost", spy)
+    started.world.mentions = [_raw(101)]
+    await started.cycle()
+    assert seen == ["sending"]
+
+
+async def test_a_failing_on_outcome_callback_does_not_stop_the_cycle(started: Env) -> None:
+    def explode(_outcome: Outcome) -> None:
+        raise RuntimeError("callback bug")
+
+    started.world.mentions = [_raw(101), _raw(102)]
+    assert [o.status for o in await started.cycle(on_outcome=explode)] == ["replied", "replied"]
+
+
+async def test_an_unusable_whoami_stops_the_cycle_before_any_work(
+    started: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def nobody(*_a: object, **_k: object) -> dict[str, str]:  # ruff: ignore[unused-async]
+        return {"id": "", "name": "", "username": ""}
+
+    monkeypatch.setattr("mediaguru.platforms.x.XPlatform.whoami", nobody)
+    with pytest.raises(PlatformError):
+        await started.cycle()
+    assert started.world.paths(rf"/2/users/{ME}/mentions") == []
+
+
+# -- the cursor -------------------------------------------------------------------------------------------------
+
+
+async def test_empty_poll_does_not_rewrite_the_cursor(started: Env) -> None:
+    before = started.cursor_path.stat().st_mtime_ns
+    content = started.cursor_path.read_text(encoding="utf-8")
+    assert await started.cycle() == []
+    assert started.cursor_path.stat().st_mtime_ns == before
+    assert started.cursor_path.read_text(encoding="utf-8") == content
+
+
+async def test_the_cursor_moves_only_after_the_state_is_saved(started: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    started.world.mentions = [_raw(101)]
+    order: list[str] = []
+    real_advance = started.cursor.advance
+
+    def advance(newest: str) -> None:
+        order.append(f"advance, queued on disk: {started.reload().next_pending() is not None}")
+        real_advance(newest)
+
+    monkeypatch.setattr(started.cursor, "advance", advance)
+    await started.cycle()
+    assert order == ["advance, queued on disk: True"]
+
+
+# -- bounded retries --------------------------------------------------------------------------------------------
+
+
+def _page(*ids: int, more: bool = True) -> dict[str, Any]:
+    meta: dict[str, Any] = {"newest_id": str(max(ids))}
+    if more:
+        meta["next_token"] = "more"
+    return {"data": [_raw(i) for i in ids], "meta": meta}
+
+
+async def test_three_truncated_polls_advance_the_cursor_with_a_warning(
+    started: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    started.world.mention_pages = [_page(101), _page(102), _page(103)]
+    source = MentionsSource(max_pages=1)
+    await started.cycle(started.options(source))
+    assert (started.cursor.get(), started.state.truncated_polls) == ("50", 1)
+    await started.cycle(started.options(source))
+    assert (started.cursor.get(), started.state.truncated_polls) == ("50", 2)
+    assert started.reload().truncated_polls == 2  # persisted
+    with caplog.at_level(logging.WARNING, logger="mediaguru.pipelines.auto_response"):
+        outcomes = await started.cycle(started.options(source))
+    assert [o.status for o in outcomes] == ["replied"]
+    assert started.cursor.get() == "103"
+    assert started.state.truncated_polls == 0
+    assert started.reload().truncated_polls == 0
+    [warning] = [r.getMessage() for r in caplog.records if r.name == "mediaguru.pipelines.auto_response"]
+    assert "50..103" in warning
+
+
+async def test_a_clean_poll_resets_the_truncation_counter(started: Env) -> None:
+    started.world.mention_pages = [_page(101), _page(102), _page(103, more=False), _page(104)]
+    source = MentionsSource(max_pages=1)
+    for _ in range(2):
+        await started.cycle(started.options(source))
+    assert started.state.truncated_polls == 2
+    await started.cycle(started.options(source))  # a clean poll: the cursor moves normally
+    assert (started.cursor.get(), started.state.truncated_polls) == ("103", 0)
+    await started.cycle(started.options(source))  # truncated again: counts from one, does not advance
+    assert (started.cursor.get(), started.state.truncated_polls) == ("103", 1)
+
+
+def _timeline_world(env: Env) -> None:
+    env.state.timeline_started = True
+    env.state.reply_counts = {"2": 4}
+    env.world.tweets["2"] = _raw(2, "post", author=ME, parent=None, conversation="2")
+    env.world.timeline = [env.world.tweets["2"] | {"public_metrics": {"reply_count": 6}}]
+    env.world.search = {"2": [_raw(70, parent="2", conversation="2")]}  # one reply found for a growth of two
+
+
+async def test_incomplete_timeline_post_is_accepted_after_three_attempts(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    _timeline_world(env)
+    options = env.options(TimelineSource())
+    for attempt in (1, 2):
+        await env.cycle(options)
+        assert env.state.reply_counts == {"2": 4}  # the old count is kept, so the search is repeated
+        assert env.state.search_attempts == {"2": attempt}
+        assert env.reload().search_attempts == {"2": attempt}
+    with caplog.at_level(logging.WARNING, logger="mediaguru.pipelines.auto_response"):
+        await env.cycle(options)
+    assert env.state.reply_counts == {"2": 6}
+    assert env.state.search_attempts == {}
+    assert env.reload().reply_counts == {"2": 6}
+    assert "accepting reply count 6 of 2 after 3 incomplete searches" in caplog.text
+    assert len(env.world.sent) == 1  # the reply found every time was answered once
+
+
+async def test_a_complete_search_resets_the_attempts(env: Env) -> None:
+    _timeline_world(env)
+    options = env.options(TimelineSource())
+    await env.cycle(options)
+    assert env.state.search_attempts == {"2": 1}
+    env.world.search = {"2": [_raw(70, parent="2", conversation="2"), _raw(71, parent="2", conversation="2")]}
+    await env.cycle(options)
+    assert env.state.reply_counts == {"2": 6}
+    assert env.state.search_attempts == {}
+
+
+async def test_dry_cycle_does_not_merge_the_reply_counts(env: Env, settings: Settings) -> None:
+    dry_state = AutoState.open(settings.data_dir, persist=False)
+    env.state = dry_state
+    env.world.tweets["2"] = _raw(2, "post", author=ME, parent=None, conversation="2")
+    env.world.timeline = [env.world.tweets["2"] | {"public_metrics": {"reply_count": 1}}]
+    env.world.search = {"2": [_raw(70, parent="2", conversation="2")]}
+    options = env.options(TimelineSource(preview=True), dry=True)
+    outcomes = await env.cycle(options)
+    assert [o.status for o in outcomes] == ["dry"]
+    assert dry_state.reply_counts == {}
+    assert dry_state.timeline_started is False
+
+
+# -- dry run ----------------------------------------------------------------------------------------------------
+
+
+async def test_dry_run_sends_nothing_writes_no_files_and_does_not_sleep(env: Env, settings: Settings) -> None:
+    env.world.mentions = [_raw(101), _raw(102)]
+    env.state = AutoState.open(settings.data_dir, persist=False)
+    env.cursor = CursorStore(env.cursor_path, persist=False)
+    env.users = UserCache(settings.data_dir / "x_users.json", persist=False)
+    options = env.options(MentionsSource(preview=True), dry=True, min_followers=10)
+    env.world.followers = {"7": 99}
+    outcomes = await env.cycle(options)
+    assert [(o.status, o.reply, o.reply_id) for o in outcomes] == [("dry", REPLY, None)] * 2
+    assert env.world.sent == []
+    assert env.sleeps.waits == []
+    assert not (settings.data_dir / "auto_response").exists()
+    assert not env.cursor_path.exists()
+    assert not (settings.data_dir / "x_users.json").exists()
+    assert await env.cycle(options) == []  # the same preview again: those comments were seen by this process
+    assert len(env.world.sent) == 0
+
+
+async def test_dry_run_never_saves_even_with_persistent_objects(env: Env) -> None:
+    env.world.mentions = [_raw(101)]
+    env.cursor.advance("50")
+    before = env.cursor_path.read_text(encoding="utf-8")
+    outcomes = await env.cycle(env.options(dry=True))
+    assert [o.status for o in outcomes] == ["dry"]
+    assert not (env.data_dir / "auto_response").exists()
+    assert env.cursor_path.read_text(encoding="utf-8") == before
+    assert env.world.sent == []
+
+
+# -- the loop ---------------------------------------------------------------------------------------------------
+
+
+async def test_run_forever_sleeps_interval_between_rounds_and_survives_a_failing_round(started: Env) -> None:
+    started.world.me_failures = 1  # round 1 cannot even learn who we are
+    started.world.mentions = [_raw(101)]
+    rounds: list[list[Outcome]] = []
+    await run_forever(
+        started.mg,
+        started.state,
+        started.cursor,
+        started.users,
+        started.options(interval=600.0),
+        chat_factory=started.chats,
+        sleep=started.sleeps,
+        rng=started.rng,
+        rounds=3,
+        on_round=rounds.append,
+    )
+    assert started.sleeps.waits == [600.0, 600.0]
+    assert [[o.status for o in r] for r in rounds] == [[], ["replied"], []]
+
+
+async def test_run_forever_survives_a_failing_on_round_callback(started: Env) -> None:
+    def explode(_outcomes: list[Outcome]) -> None:
+        raise RuntimeError("callback bug")
+
+    await run_forever(
+        started.mg, started.state, started.cursor, started.users, started.options(),
+        chat_factory=started.chats, sleep=started.sleeps, rng=started.rng, rounds=2, on_round=explode,
+    )  # fmt: skip
+    assert started.sleeps.waits == [600.0]

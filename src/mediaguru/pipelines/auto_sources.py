@@ -45,11 +45,16 @@ class Fetched:
         posts: Candidate comments (not yet filtered by :func:`eligible`).
         newest_id: Id of the newest mention seen, for the cursor (mentions source); ``None`` when there was none.
         reply_counts: Current ``reply_count`` of our posts, to merge into the state (timeline source).
+        truncated: A mentions poll stopped at ``max_pages`` with more pages pending (``newest_id`` is then ``None``).
+        incomplete: Ids of timeline posts whose conversation search returned fewer replies than the counter grew,
+            or a full page (replies may be missing); the cycle holds back their ``reply_counts`` entry a few polls.
     """
 
     posts: tuple[XPost, ...] = ()
     newest_id: str | None = None
     reply_counts: Mapping[str, int] = field(default_factory=dict)
+    truncated: bool = False
+    incomplete: tuple[str, ...] = ()
 
 
 class CommentSource(Protocol):
@@ -135,7 +140,7 @@ class MentionsSource:
                     "mentions: stopped at %d page(s) with more pending; the cursor was not advanced", self._max_pages
                 )
                 newest = None
-            return Fetched(posts=tuple(posts), newest_id=newest)
+            return Fetched(posts=tuple(posts), newest_id=newest, truncated=truncated)
 
         fetched = await mg.acall("x", op)
         logger.info("mentions: %d candidate(s), newest id %s", len(fetched.posts), fetched.newest_id)
@@ -170,8 +175,9 @@ class TimelineSource:
 
         Returns:
             The comments found in the conversations whose counter grew (our own posts included; :func:`eligible`
-            drops them) and the current counters of every post read. A searched post keeps its previous counter
-            when the search returned fewer posts than the growth or a full page (replies may be missing).
+            drops them) and the current counters of every post read. A searched post is also listed in
+            ``incomplete`` when the search returned fewer posts than the growth or a full page (replies may be
+            missing): the cycle then keeps its previous counter for a few polls, so the search is repeated.
         """
         started = state.timeline_started
         known = state.reply_counts
@@ -189,20 +195,21 @@ class TimelineSource:
             else:
                 grown = [post for post in newest_first if counts[post.id] > known.get(post.id, 0)]
             found: dict[str, XPost] = {}
+            incomplete: list[str] = []
             for post in grown:
                 replies = await px.search_conversation(http, token, post.conversation_id)
                 found.update((r.id, r) for r in replies.posts)
-                before = known.get(post.id, 0)
-                if not (counts[post.id] - before <= len(replies.posts) < SEARCH_PAGE):
-                    # Search is one page of the last 7 days: replies may be missing, so keep the old counter and retry.
+                growth = counts[post.id] - known.get(post.id, 0)
+                if not (growth <= len(replies.posts) < SEARCH_PAGE):
+                    # Search is one page of the last 7 days: replies may be missing; the cycle decides what to do.
                     logger.warning(
-                        "timeline: reply count of %s not advanced (%d reply count growth, %d found)",
+                        "timeline: the search for %s found %d post(s) for a reply count growth of %d",
                         post.id,
-                        counts[post.id] - before,
                         len(replies.posts),
+                        growth,
                     )
-                    counts[post.id] = before
-            return Fetched(posts=tuple(found.values()), reply_counts=counts)
+                    incomplete.append(post.id)
+            return Fetched(posts=tuple(found.values()), reply_counts=counts, incomplete=tuple(incomplete))
 
         fetched = await mg.acall("x", op)
         logger.info("timeline: %d candidate(s), %d post(s) counted", len(fetched.posts), len(fetched.reply_counts))

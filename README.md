@@ -462,7 +462,7 @@ applies as to every draft.
 ### Scheduled posts (`/scheduler`, `/schedule`, `scheduled_list`, `run_scheduler`)
 
 Scheduling **only saves**. Nothing waits for an hour: the posts are drafted now and stored on disk with the time they are due,
-and a separate command, `mediaguru run_scheduler`, publishes each one when its time comes.
+and a separate command, `mediaguru run_scheduler`, publishes each one when its time comes (one per round; see below for overdue posts).
 
 Put the daily posting plan in `config.toml` as the `scheduler` key: one **JSON string** (not a TOML array) listing, for
 each entry, the local `hour` (`"HH:MM"`) and the `post` command to run, which is any of these chat commands, with its argument: `/write SUBJECT`, `/arxiv [LINK]`, `/resume LINK`, `/common_topic` or
@@ -536,11 +536,23 @@ It also warns (on stderr) about every `<id>.running` file older than an hour, se
 column; get the id with `mediaguru --json scheduled_list` (`--json` goes **before** the command). A saved post stays queued across
 restarts and reboots until it is published or deleted.
 
-**`mediaguru run_scheduler [--once]`** checks the disk every 10 minutes and publishes every saved post whose time is **earlier than now**,
-oldest first. A post that is overdue (the runner was not running, the machine slept) is still published, never dropped. It prints one
+**`mediaguru run_scheduler [--once]`** checks the disk every 10 minutes and publishes the **oldest** saved post whose time has come, one post per round.
+An overdue post (the runner was not running, the machine slept) is never dropped, but a backlog does not go out all at once: see *Overdue posts* below. It prints one
 `OK` / `FAILED` line per post (with the post's error or warning), then one indented `platform: error` line per platform that failed. `--once` runs one round and exits (`1` when a post failed or only partly went out): this fits cron / Windows
 Task Scheduler. Without it the command runs until Ctrl+C. It publishes without asking: the confirmation was given when the post was saved.
 It needs the platforms authorized, not the LLM.
+
+**Overdue posts.** When more than one post is due, only the oldest is published; the others are postponed, in order, to the next hours of the
+`scheduler` setting (each move is logged as a warning with the old and the new time):
+
+- A post already waiting for one of those hours moves to the following one, and so on until an hour is free. For example, with hours 07:00, 13:00
+  and 19:00, and posts A, B and C overdue at 09:00: A goes out now, B moves to 13:00 and C to 19:00; a post that was waiting for 13:00 moves to
+  07:00 the next day.
+- A post saved for any other time (a `/schedule 12:30`, for example) keeps its time while it is not overdue.
+- When nothing of the oldest post could be published it stays due and is retried every round, and the next due post is tried in its place, so
+  one broken post never blocks the queue. When no post goes out, none is postponed.
+- A post that crashed in the middle of sending may already be public, so it counts as the post of that round.
+- Without a `scheduler` setting there are no hours to move to: the posts stay due and one goes out per round (every 10 minutes).
 
 On disk, under `<data_dir>/scheduled/`:
 

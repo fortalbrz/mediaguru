@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from mediaguru.config import Settings
+from mediaguru.config import ScheduleEntry, Settings
 from mediaguru.drafting import Draft
 from mediaguru.models import PostResult
 from mediaguru.pipelines.publishing import PostImage
@@ -29,6 +30,22 @@ class SettingsOnlyMG:
 
 
 MG = SettingsOnlyMG()
+
+
+class ScheduledMG:
+    """A client whose ``scheduler`` setting posts at 07:00, 13:00 and 19:00."""
+
+    settings = dataclasses.replace(
+        SettingsOnlyMG.settings, scheduler=tuple(ScheduleEntry(time(h), "/write risk") for h in (7, 13, 19))
+    )
+
+
+def slot(day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, day, hour, minute)  # noqa: DTZ001
+
+
+def waiting(store: ScheduledStore) -> dict[str, datetime]:
+    return {p.subject: p.when for p in store.pending()}
 
 
 class Publisher:
@@ -65,16 +82,154 @@ def clock() -> datetime:
     return NOW
 
 
-async def test_run_due_publishes_only_due_posts_oldest_first(tmp_path: Path, publisher: Publisher) -> None:
+async def test_run_due_publishes_only_the_oldest_due_post(tmp_path: Path, publisher: Publisher) -> None:
     store = ScheduledStore(tmp_path)
     store.add(NOW - timedelta(days=1), "yesterday", [draft("yesterday")])
     store.add(NOW - timedelta(days=2), "older", [draft("older")])
     store.add(NOW + timedelta(days=1), "tomorrow", [draft("tomorrow")])
     results = await run_due(MG, store, now=clock)  # type: ignore[arg-type]
-    assert [r.post.subject for r in results] == ["older", "yesterday"]
-    assert [c[0][0].text for c in publisher.calls] == ["older", "yesterday"]
+    assert [r.post.subject for r in results] == ["older"]
+    assert [c[0][0].text for c in publisher.calls] == ["older"]
     assert all(r.ok for r in results)
-    assert [p.subject for p in store.pending()] == ["tomorrow"]
+    assert [p.subject for p in store.pending()] == ["yesterday", "tomorrow"]
+
+
+async def test_overdue_posts_move_to_the_next_scheduler_hours_in_order(tmp_path: Path, publisher: Publisher) -> None:
+    store = ScheduledStore(tmp_path)
+    for day, subject in ((8, "a"), (9, "b"), (10, "c"), (11, "d")):
+        store.add(slot(day, 7), subject, [draft(subject)])
+    results = await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert [r.post.subject for r in results] == ["a"]
+    assert waiting(store) == {"b": slot(11, 13), "c": slot(11, 19), "d": slot(12, 7)}
+
+
+async def test_taken_hours_push_their_posts_on_only_until_one_is_free(tmp_path: Path, publisher: Publisher) -> None:
+    store = ScheduledStore(tmp_path)
+    for when, subject in (
+        (slot(9, 7), "a"),
+        (slot(10, 7), "b"),
+        (slot(11, 7), "c"),
+        (slot(11, 13), "f1"),
+        (slot(11, 19), "f2"),
+        (slot(12, 19), "after the gaps"),
+    ):
+        store.add(when, subject, [draft(subject)])
+    await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert waiting(store) == {
+        "b": slot(11, 13),
+        "c": slot(11, 19),
+        "f1": slot(12, 7),
+        "f2": slot(12, 13),
+        "after the gaps": slot(12, 19),
+    }
+
+
+async def test_a_post_saved_for_another_time_is_not_moved(tmp_path: Path, publisher: Publisher) -> None:
+    store = ScheduledStore(tmp_path)
+    store.add(slot(10, 7), "a", [draft("a")])
+    store.add(slot(11, 7), "b", [draft("b")])
+    store.add(slot(11, 12, 30), "by hand", [draft("by hand")])
+    await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert waiting(store) == {"by hand": slot(11, 12, 30), "b": slot(11, 13)}
+
+
+async def test_two_entries_at_the_same_hour_are_one_slot(tmp_path: Path, publisher: Publisher) -> None:
+    entries = tuple(ScheduleEntry(time(h), "/write risk") for h in (7, 7, 19))
+    mg = ScheduledMG()
+    mg.settings = dataclasses.replace(mg.settings, scheduler=entries)
+    store = ScheduledStore(tmp_path)
+    for subject in ("a", "b", "c"):
+        store.add(slot(11, 7), subject, [draft(subject)])
+    await run_due(mg, store, now=clock)  # type: ignore[arg-type]
+    assert waiting(store) == {"b": slot(11, 19), "c": slot(12, 7)}
+
+
+async def test_a_single_due_post_moves_nothing(tmp_path: Path, publisher: Publisher) -> None:
+    store = ScheduledStore(tmp_path)
+    store.add(slot(11, 7), "a", [draft("a")])
+    store.add(slot(11, 13), "next", [draft("next")])
+    await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert waiting(store) == {"next": slot(11, 13)}
+
+
+async def test_the_next_due_post_goes_out_when_the_oldest_cannot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ScheduledStore(tmp_path)
+    for day, subject in ((9, "broken"), (10, "b"), (11, "c")):
+        store.add(slot(day, 7), subject, [draft(subject)])
+
+    async def fake(mg: object, drafts: Any, *, dry_run: bool = False, image: object = None) -> Any:
+        await asyncio.sleep(0)
+        return [(d, [PostResult("linkedin", ok=d.text != "broken", error="refused")]) for d in drafts]
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", fake)
+    results = await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert [(r.post.subject, r.ok) for r in results] == [("broken", False), ("b", True)]
+    assert waiting(store) == {"broken": slot(9, 7), "c": slot(11, 13)}  # the failed one is retried next round
+
+
+async def test_nothing_is_postponed_when_no_post_goes_out(tmp_path: Path, publisher: Publisher) -> None:
+    store = ScheduledStore(tmp_path)
+    store.add(slot(10, 7), "a", [draft("a")])
+    store.add(slot(11, 7), "b", [draft("b")])
+    publisher.fail_platform = True
+    results = await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert [r.post.subject for r in results] == ["a", "b"]
+    assert waiting(store) == {"a": slot(10, 7), "b": slot(11, 7)}
+
+
+async def test_a_post_out_on_one_platform_only_postpones_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ScheduledStore(tmp_path)
+    store.add(slot(10, 7), "a", [Draft("x", "en", "a", 1, 280, ()), draft("a")])
+    store.add(slot(11, 7), "b", [draft("b")])
+
+    async def fake(mg: object, drafts: Any, *, dry_run: bool = False, image: object = None) -> Any:
+        await asyncio.sleep(0)
+        return [(d, [PostResult(d.platform, ok=d.platform == "linkedin", error="down")]) for d in drafts]
+
+    monkeypatch.setattr("mediaguru.pipelines.scheduled_runner.publish_drafts", fake)
+    results = await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert [r.post.subject for r in results] == ["a"]
+    assert waiting(store) == {"a": slot(10, 7), "b": slot(11, 13)}
+
+
+async def test_without_scheduler_hours_the_others_wait_for_the_next_rounds(
+    tmp_path: Path, publisher: Publisher, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = ScheduledStore(tmp_path)
+    store.add(slot(10, 7), "a", [draft("a")])
+    store.add(slot(11, 7), "b", [draft("b")])
+    with caplog.at_level("WARNING", logger="mediaguru.pipelines.scheduled_runner"):
+        await run_due(MG, store, now=clock)  # type: ignore[arg-type]
+    assert waiting(store) == {"b": slot(11, 7)}
+    assert "no scheduler hours" in caplog.text
+    [second] = await run_due(MG, store, now=clock)  # type: ignore[arg-type]
+    assert second.post.subject == "b"
+
+
+async def test_a_postponement_is_logged_and_a_failing_one_does_not_stop_the_others(
+    tmp_path: Path, publisher: Publisher, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = ScheduledStore(tmp_path)
+    for day, subject in ((9, "a"), (10, "b"), (11, "c")):
+        store.add(slot(day, 7), subject, [draft(subject)])
+    real = store.reschedule
+
+    def reschedule(post: Any, when: datetime) -> bool:
+        if post.subject == "b":
+            raise PermissionError("locked")
+        return real(post, when)
+
+    monkeypatch.setattr(store, "reschedule", reschedule)
+    with caplog.at_level("WARNING", logger="mediaguru.pipelines.scheduled_runner"):
+        [result] = await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert result.ok
+    assert waiting(store) == {"b": slot(10, 7), "c": slot(11, 19)}
+    assert "postponed from 2026-12-11 07:00 to 2026-12-11 19:00" in caplog.text
+    assert "cannot postpone" in caplog.text
 
 
 async def test_run_due_attaches_the_image_to_every_draft(tmp_path: Path, publisher: Publisher) -> None:
@@ -168,20 +323,19 @@ async def test_a_thread_that_stopped_half_way_is_not_sent_again(
     assert store.pending() == []
 
 
-async def test_one_crash_does_not_stop_the_others(tmp_path: Path, publisher: Publisher) -> None:
+async def test_a_crashed_post_may_be_public_so_the_others_wait(tmp_path: Path, publisher: Publisher) -> None:
     store = ScheduledStore(tmp_path)
     first = store.add(NOW - timedelta(hours=2), "first", [DRAFT])
     store.add(NOW - timedelta(hours=1), "second", [draft("two")])
     publisher.crash_on = {1}
-    results = await run_due(MG, store, now=clock)  # type: ignore[arg-type]
+    results = await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
     assert results[0].error == "RuntimeError: bug (some platforms may already have been posted: check the accounts)"
     assert not results[0].ok
-    assert results[1].ok
-    assert len(publisher.calls) == 2
+    assert len(results) == len(publisher.calls) == 1
     done = json.loads((tmp_path / "scheduled" / "done" / f"{first.id}.json").read_text(encoding="utf-8"))
     assert done["ok"] is False
     assert done["error"] == results[0].error
-    assert store.pending() == []
+    assert waiting(store) == {"second": slot(11, 13)}
 
 
 async def test_a_mediaguru_error_is_reported_without_a_traceback(
@@ -202,7 +356,9 @@ async def test_a_mediaguru_error_is_reported_without_a_traceback(
     assert [p.subject for p in store.pending()] == ["s"]
 
 
-async def test_two_runners_publish_once(tmp_path: Path, publisher: Publisher, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_two_runners_publish_one_post_between_them(
+    tmp_path: Path, publisher: Publisher, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = ScheduledStore(tmp_path)
     for i in range(3):
         store.add(NOW - timedelta(minutes=i + 1), f"p{i}", [draft(f"t{i}")])
@@ -212,12 +368,12 @@ async def test_two_runners_publish_once(tmp_path: Path, publisher: Publisher, mo
         run_due(MG, store, now=clock),  # type: ignore[arg-type]
         run_due(MG, store, now=clock),  # type: ignore[arg-type]
     )
-    assert len(a) + len(b) == 3
-    assert sorted(c[0][0].text for c in publisher.calls) == ["t0", "t1", "t2"]
-    assert {r.post.id for r in a}.isdisjoint(r.post.id for r in b)
+    assert len(a) + len(b) == 1
+    assert [c[0][0].text for c in publisher.calls] == ["t2"]  # the oldest
+    assert sorted(p.subject for p in store.pending()) == ["p0", "p1"]
 
 
-async def test_a_failing_finish_does_not_stop_the_others(
+async def test_a_failing_finish_still_postpones_the_others(
     tmp_path: Path, publisher: Publisher, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = ScheduledStore(tmp_path)
@@ -233,10 +389,11 @@ async def test_a_failing_finish_does_not_stop_the_others(
         real(post, **kw)
 
     monkeypatch.setattr(store, "finish", finish)
-    results = await run_due(MG, store, now=clock)  # type: ignore[arg-type]
-    assert calls == ["first", "second"]
-    assert [r.post.subject for r in results] == ["first", "second"]
-    assert len(publisher.calls) == 2
+    results = await run_due(ScheduledMG(), store, now=clock)  # type: ignore[arg-type]
+    assert calls == ["first"]
+    assert [r.post.subject for r in results] == ["first"]
+    assert len(publisher.calls) == 1
+    assert waiting(store) == {"second": slot(11, 13)}
 
 
 async def test_a_claim_that_raises_is_skipped(
@@ -391,10 +548,9 @@ async def test_a_hand_edited_aware_time_does_not_stop_the_round(
     raw["when"] = f"2026-12-10T06:00:00{suffix}"  # a day before NOW in any time zone
     path.write_text(json.dumps(raw), encoding="utf-8")
     results = await run_due(MG, store, now=clock)  # type: ignore[arg-type]
-    assert sorted(r.post.subject for r in results) == ["edited", "good"]
-    assert all(r.ok for r in results)
-    assert sorted(c[0][0].text for c in publisher.calls) == ["edited", "good"]
-    assert store.pending() == []
+    assert [r.post.subject for r in results] == ["edited"]  # the older of the two
+    assert results[0].ok
+    assert [p.subject for p in store.pending()] == ["good"]
 
 
 async def test_a_leftover_running_file_is_not_published(tmp_path: Path, publisher: Publisher) -> None:

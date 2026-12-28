@@ -1957,7 +1957,7 @@ def _warn_stale(store: Any) -> None:
 
 
 def _show_due(results: list[Any]) -> None:
-    """Print one line per post a scheduler round published, then one line per platform that failed."""
+    """Print one line per post a scheduler round tried to publish, then one line per platform that failed."""
     for r in results:
         platforms = ", ".join(dict.fromkeys(d.platform for d in r.post.drafts))
         line = Text("OK" if r.ok else "FAILED", style="green" if r.ok else "red")
@@ -1979,9 +1979,9 @@ def _show_due(results: list[Any]) -> None:
 def run_scheduler(
     ctx: typer.Context,
     *,
-    once: Annotated[bool, typer.Option("--once", help="Publish what is due and exit.")] = False,
+    once: Annotated[bool, typer.Option("--once", help="Publish the oldest due post and exit.")] = False,
 ) -> None:
-    """Publish the saved posts when their time comes (once, or keep running until Ctrl+C)."""
+    """Publish the saved posts when their time comes, one per round (once, or keep running until Ctrl+C)."""
     from mediaguru.pipelines.scheduled_runner import CHECK_SECONDS, run_due, run_forever  # noqa: PLC0415
 
     settings = _settings(ctx)

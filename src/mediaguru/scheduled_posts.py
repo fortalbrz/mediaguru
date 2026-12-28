@@ -364,6 +364,50 @@ class ScheduledStore:
             raise
         return True
 
+    def _moved(self, running: Path, post: SavedPost, when: datetime) -> dict[str, object] | None:
+        """The content of the claimed file with its time set to ``when``; None when unreadable or no longer at ``post.when``."""  # noqa: E501
+        try:
+            raw = json.loads(running.read_text(encoding="utf-8-sig"))
+            return {**raw, "when": when.isoformat()} if self._load(running).when == post.when else None
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("not moving unreadable scheduled post %s: %s", running, exc)
+            return None
+
+    def reschedule(self, post: SavedPost, when: datetime) -> bool:
+        """Move a pending post to another time; everything else in its file stays as it is.
+
+        The post is claimed while it is rewritten, so a runner cannot publish it meanwhile. The claimed file is read
+        again: when its time is no longer ``post.when`` (edited by hand, moved by another runner) or it cannot be read,
+        the claim is undone and nothing changes. A failure or interruption puts the claim back, so the post is never
+        left stranded as ``.running``.
+
+        Args:
+            post: The pending post as it was read.
+            when: Naive local time at which to publish it instead.
+
+        Returns:
+            True when moved; False when another runner holds the post, or its file changed or cannot be read.
+
+        Raises:
+            ValidationError: The post id would leave the folder.
+            OSError: The rewrite failed (the post is put back unchanged when it can be).
+        """  # ruff: ignore[docstring-extraneous-exception]
+        if not self.claim(post):
+            return False
+        running = self._path(post, ".running")
+        pending = self._path(post, ".json")
+        try:
+            moved = self._moved(running, post, when)
+            if moved is not None:
+                _write_json(running, moved)
+            running.replace(pending)
+        except BaseException:  # Ctrl+C or a bug too: never leave the post stranded as .running
+            if not pending.exists():
+                with contextlib.suppress(OSError):
+                    running.replace(pending)
+            raise
+        return moved is not None
+
     def finish(  # noqa: PLR0913
         self,
         post: SavedPost,

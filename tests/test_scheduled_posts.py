@@ -473,3 +473,65 @@ def test_replace_drafts_keeps_what_changed_on_disk_since_the_read(tmp_path: Path
     assert again.when == new_when
     assert again.sent == ({"ok": False},)
     assert json.loads(path.read_text(encoding="utf-8"))["last_error"] == "x: 429"
+
+
+LATER = WHEN + timedelta(hours=6)
+
+
+def test_reschedule_changes_only_the_time(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS, alt="an alt")
+    assert store.claim(post)
+    store.release(post, DRAFTS[1:], [{"ok": True}], "linkedin: 500")
+    path = tmp_path / "scheduled" / f"{post.id}.json"
+    before = json.loads(path.read_text(encoding="utf-8"))
+    [current] = store.pending()
+    assert store.reschedule(current, LATER) is True
+    assert json.loads(path.read_text(encoding="utf-8")) == {**before, "when": LATER.isoformat()}
+    assert not list(path.parent.glob("*.running"))
+
+
+def test_reschedule_false_when_claimed(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    assert store.claim(post)
+    assert store.reschedule(post, LATER) is False
+    folder = tmp_path / "scheduled"
+    assert (folder / f"{post.id}.running").exists()  # the other claim is intact
+    assert not (folder / f"{post.id}.json").exists()
+
+
+def test_reschedule_false_when_the_time_was_edited_since_read(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    edited = WHEN + timedelta(days=3)
+    assert store.reschedule(post, edited)
+    assert store.reschedule(post, LATER) is False  # ``post`` still has the old time
+    assert [p.when for p in store.pending()] == [edited]
+    assert not list((tmp_path / "scheduled").glob("*.running"))
+
+
+def test_reschedule_leaves_the_post_pending_when_the_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+
+    def disk_full(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(scheduled_posts, "_write_json", disk_full)
+    with pytest.raises(OSError, match="disk full"):
+        store.reschedule(post, LATER)
+    assert [p.when for p in store.pending()] == [WHEN]
+    assert not list((tmp_path / "scheduled").glob("*.running"))
+
+
+def test_reschedule_leaves_an_unreadable_file_as_it_was(tmp_path: Path) -> None:
+    store = ScheduledStore(tmp_path)
+    post = store.add(WHEN, "s", DRAFTS)
+    path = tmp_path / "scheduled" / f"{post.id}.json"
+    path.write_text("{ not json", encoding="utf-8")
+    assert store.reschedule(post, LATER) is False
+    assert path.read_text(encoding="utf-8") == "{ not json"
+    assert not list(path.parent.glob("*.running"))

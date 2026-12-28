@@ -467,7 +467,7 @@ class TalkSession:
 
         Raises:
             ConfigError: The LLM could not be set up or the request failed.
-        """
+        """  # ruff: ignore[docstring-extraneous-exception]
         if self._chat is None:
             self._chat = (self._factory or default_chat)(self.settings)
             self._chat.set_system_message(TALK_SYSTEM)
@@ -554,7 +554,7 @@ class DraftSession:
         Raises:
             ValidationError: Empty instruction or a model reply that does not follow the format.
             ConfigError: The LLM could not be set up.
-        """  # noqa: E501
+        """  # noqa: E501  # ruff: ignore[docstring-extraneous-exception]
         if not instruction.strip():
             raise ValidationError("instruction must not be empty")  # noqa: TRY003
         chat = self._ask()
@@ -641,7 +641,7 @@ class DraftSession:
 
         Raises:
             ValidationError: The reply does not follow the format.
-        """  # noqa: E501
+        """  # noqa: E501  # ruff: ignore[docstring-extraneous-exception]
         languages, platforms = self.settings.languages, _platforms(self.settings)
         drafts = self._draft(parse_reply(reply, platforms, languages))
         self.image_prompt = parse_image_prompt(reply)

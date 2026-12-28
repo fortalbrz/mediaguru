@@ -135,3 +135,11 @@ def test_docs_do_not_name_constants_that_are_gone() -> None:
     assert "SCHEDULER_POSTS" not in LLMS
     assert "SCHEDULER_POSTS" not in FULL
     assert "SCHEDULER_COMMANDS" in FULL
+
+
+def test_makefile_targets_named_after_a_command_run_that_command() -> None:
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    recipes = dict(re.findall(r"^([\w-]+):.*\n\t\$\(RUN\) mediaguru (\S+)", makefile, re.MULTILINE))
+    names = {c.name or getattr(c.callback, "__name__", "") for c in cli.app.registered_commands}
+    assert {"scheduler", "run_scheduler", "scheduled_list"} <= recipes.keys()
+    assert {t: command for t, command in recipes.items() if t in names and command != t} == {}

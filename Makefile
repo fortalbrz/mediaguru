@@ -63,7 +63,7 @@ scheduler: ## Schedule 7 days of posts
 	$(RUN) mediaguru scheduler 7 --yes
 
 run_scheduler: ## Publish the saved posts when their time comes
-	$(RUN) mediaguru scheduler
+	$(RUN) mediaguru run_scheduler
 
 scheduled_list: ## List the saved posts that are waiting, soonest first.
 	$(RUN) mediaguru scheduled_list

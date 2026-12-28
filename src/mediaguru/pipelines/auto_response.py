@@ -412,7 +412,7 @@ async def preflight(
     Raises:
         ConfigError: The LLM cannot be set up (``mediaguru[llm]`` missing, no usable provider).
         AuthError: X is not authorized or the token cannot be refreshed.
-    """  # noqa: E501
+    """  # noqa: E501  # ruff: ignore[docstring-extraneous-exception]
     (chat_factory or drafting.default_chat)(mg.settings)
 
     async def op(_p: Platform, _http: httpx.AsyncClient, _token: Token) -> None:  # ruff: ignore[unused-async]
@@ -457,10 +457,9 @@ async def run_cycle(  # noqa: PLR0913
     Raises:
         ConfigError: Another ``auto_response`` runs on this data folder, or a real run has a state that does not
             persist.
-    """  # noqa: E501
+    """  # noqa: E501  # ruff: ignore[docstring-extraneous-exception]
     with _guard(state, options):
-        return await _cycle(mg, state, cursor, users, options,
-            chat_factory, sleep, rng, on_outcome, now)
+        return await _cycle(mg, state, cursor, users, options, chat_factory, sleep, rng, on_outcome, now)
 
 
 async def _cycle(  # noqa: PLR0913
@@ -533,9 +532,9 @@ async def run_forever(  # noqa: PLR0913
         on_round: Called with the outcomes of each round.
 
     Raises:
-        ConfigError: Another ``auto_response`` runs on this data folder, or a real run 
+        ConfigError: Another ``auto_response`` runs on this data folder, or a real run
             has a state that does not persist (checked once, before the first round).
-    """
+    """  # ruff: ignore[docstring-extraneous-exception]
     with _guard(state, options):
         await _loop(mg, state, cursor, users, options, chat_factory, sleep, rng, on_outcome, rounds, on_round)
 

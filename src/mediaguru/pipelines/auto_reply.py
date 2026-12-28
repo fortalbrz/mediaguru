@@ -290,7 +290,7 @@ async def compose_reply(
         ReplyRejected: ``"link"``, ``"mention"`` or ``"format"`` (still there after one retry, or in the fitted
             text), ``"empty"`` or ``"too long"`` (cannot be fitted).
         ConfigError: The LLM could not be set up or the request failed.
-    """  # noqa: E501
+    """  # noqa: E501  # ruff: ignore[docstring-extraneous-exception]
     chat = (chat_factory or drafting.default_chat)(settings)
     chat.set_system_message(build_system())
     text = _clean(await _say(chat, _prompt(thread, me_id)))

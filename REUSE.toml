@@ -1,0 +1,32 @@
+version = 1
+
+# Code, scripts, build, CI and configuration files.
+# src/mediaguru/humanizer_prompt.py is third-party (MIT): its own SPDX header takes precedence over this table.
+[[annotations]]
+path = [
+    "src/**",
+    "tests/**",
+    "scripts/**",
+    ".github/**",
+    ".vscode/**",
+    "*.cmd",
+    "Makefile",
+    "pyproject.toml",
+    "ruff.toml",
+    "uv.lock",
+    "config.example.toml",
+    ".env.example",
+    ".gitattributes",
+    ".gitignore",
+    ".pre-commit-config.yaml",
+]
+SPDX-FileCopyrightText = "2026 Jorge Albuquerque"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Everything else: documentation, texts and images.
+# "override": docs/licenses.md quotes sample SPDX headers that must not be read as its own.
+[[annotations]]
+path = ["docs/**", "*.md", "llms.txt", "llms-full.txt", "NOTICE"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Jorge Albuquerque"
+SPDX-License-Identifier = "CC-BY-4.0"

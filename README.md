@@ -718,6 +718,16 @@ Also, check out the [ollama2cpp](https://github.com/fortalbrz/ollama2cpp) projec
 
 ## License
 
-[MIT](LICENSE)
+This repository is licensed by type of file:
 
-The companion project [pyllmrouter](https://github.com/fortalbrz/pyllmrouter) is MIT-licensed too.
+- **Source code** (including scripts, build, CI and configuration files, and the code snippets in the documentation):
+  [Apache License 2.0](LICENSE-APACHE).
+- **Everything else** (documentation, texts, diagrams and images):
+  [Creative Commons Attribution 4.0 International (CC BY 4.0)](LICENSE-CC-BY).
+- **Third-party exception**: [`src/mediaguru/humanizer_prompt.py`](src/mediaguru/humanizer_prompt.py) contains the prompt of
+  [humanizer](https://github.com/blader/humanizer), Copyright (c) 2025 Siqi Chen, under the [MIT License](LICENSES/MIT.txt).
+
+When you reuse or redistribute this project, keep the copyright notices, the [NOTICE](NOTICE) file and the attribution
+to the author with a link to this repository. [REUSE.toml](REUSE.toml) maps every file to its licence.
+
+The companion project [pyllmrouter](https://github.com/fortalbrz/pyllmrouter) is licensed separately (MIT).

@@ -1,7 +1,9 @@
 # ruff: noqa: E501, RUF001
+# SPDX-FileCopyrightText: 2025 Siqi Chen
+# SPDX-License-Identifier: MIT
 """The humanizer prompt: rules that remove the tells of machine-written text, used by the auto-response replies.
 
-Vendored here (MIT licence, humanizer v2.5.1, itself based on Wikipedia's "Signs of AI writing" guide) so that the package
+Vendored here (MIT licence, https://github.com/blader/humanizer v2.5.1, itself based on Wikipedia's "Signs of AI writing" guide) so that the package
 does not depend on any file outside the project. The YAML frontmatter of the original was dropped; the body is verbatim.
 """
 

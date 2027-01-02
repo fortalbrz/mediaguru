@@ -1,0 +1,23 @@
+name: REUSE licence compliance
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reuse-lint:
+    name: Check licences
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: reuse lint
+        uses: fsfe/reuse-action@v6
+
+      - name: Allow only the licences of the project policy
+        run: python3 scripts/check_licenses.py

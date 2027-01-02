@@ -730,4 +730,4 @@ This repository is licensed by type of file:
 When you reuse or redistribute this project, keep the copyright notices, the [NOTICE](NOTICE) file and the attribution
 to the author with a link to this repository. [REUSE.toml](REUSE.toml) maps every file to its licence.
 
-The companion project [pyllmrouter](https://github.com/fortalbrz/pyllmrouter) is licensed separately (MIT).
+The companion project [pyllmrouter](https://github.com/fortalbrz/pyllmrouter) uses the same licenses.

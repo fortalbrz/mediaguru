@@ -7,7 +7,7 @@ Optional (extra `llm`): LLM drafting of one post per platform and language, and 
 Operating model: publishing is a non-stop batch. A failing platform never aborts the others: problems found BEFORE any
 I/O (configuration, missing authorization, invalid post) raise; everything that fails DURING publishing is logged and
 returned as a sentinel `PostResult(ok=False, error=...)`.
-Repository: https://github.com/fortalbrz/mediaguru   License: MIT   Python: >=3.12
+Repository: https://github.com/fortalbrz/mediaguru   License: Apache-2.0 (code), CC-BY-4.0 (docs, images, other content), MIT (vendored `humanizer_prompt.py`)   Python: >=3.12
 </summary>
 
 <install>

@@ -54,6 +54,7 @@ remote failures come back as `PostResult(ok=False, error=...)`.
 | CLI commands and chat commands (`CHAT_COMMANDS`, `/write`, `/schedule [x\|linkedin] [lang ...] HH:MM` = save the drafts for the next HH:MM (`run_scheduler` publishes them), `/scheduler`, ...); free text is a plain `TalkSession` (`drafting.py`), only `/write` drafts | `cli.py` |
 | REST / MCP endpoints, serving, the `serve app` web chat (`webchat.py`, `webpage.py`) | `server/` |
 | settings keys | `config.py` + `config.example.toml` |
+| licensing (code Apache-2.0, the rest CC-BY-4.0, vendored `humanizer_prompt.py` MIT) | `REUSE.toml` (file → licence), `LICENSES/`, `LICENSE-APACHE`, `LICENSE-CC-BY`, `NOTICE`, `license` in `pyproject.toml`, `scripts/check_licenses.py` (allow-list) |
 
 ## Knowledge graph (graphify)
 

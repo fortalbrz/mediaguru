@@ -1,0 +1,14 @@
+repos:
+  - repo: https://github.com/fsfe/reuse-tool
+    rev: v6.3.0
+    hooks:
+      - id: reuse
+
+  - repo: local
+    hooks:
+      - id: check-allowed-licenses
+        name: Allow only the licences of the project policy
+        entry: python scripts/check_licenses.py
+        language: python
+        pass_filenames: false
+        always_run: true

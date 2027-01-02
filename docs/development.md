@@ -112,6 +112,19 @@ Register `http://127.0.0.1:8083/x/auth` and `http://127.0.0.1:8083/linkedin/auth
 Branch `feat/…`, `fix/…`, `chore/…`; conventional commits; never commit to `main`; commit only when asked.
 `notes/` is private scratch space: never read, copy from, or reference it in code or docs.
 
+## Licensing
+
+Code is Apache-2.0, everything else CC-BY-4.0 (README, section License; background in [licenses.md](licenses.md)).
+`REUSE.toml` maps every file to its licence: a new file outside its patterns fails the `reuse` workflow. Third-party
+code keeps its own licence: add an SPDX header to the file, its text to `LICENSES/`, an entry to `NOTICE`, the
+identifier to `license` in `pyproject.toml` and the file name to `ALLOWED_LICENSES` in `scripts/check_licenses.py`.
+
+```bash
+uvx --from "reuse[charset-normalizer]" reuse lint   # every file has a licence and a copyright
+uv run python scripts/check_licenses.py
+uvx pre-commit install                # optional: runs both before each commit
+```
+
 ## Release checklist
 
 1. CI order green, coverage ≥ 90 %.

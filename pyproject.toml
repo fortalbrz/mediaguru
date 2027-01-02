@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +8,8 @@ version = "0.1.8"
 description = "A single lightweight Python package that publishes to X (twitter) and LinkedIn."
 readme = "README.md"
 requires-python = ">=3.12"
+license = "Apache-2.0 AND CC-BY-4.0 AND MIT"
+license-files = ["LICENSE-APACHE", "LICENSE-CC-BY", "NOTICE", "LICENSES/MIT.txt"]
 authors = [{ name = "Jorge Albuquerque" }]
 keywords = ["social-media", "linkedin", "twitter", "x", "oauth", "publisher", "mcp"]
 classifiers = [
